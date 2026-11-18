@@ -6,6 +6,9 @@
 #include <QKeyEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QHelpEvent>
+#include <QToolTip>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
@@ -23,43 +26,170 @@ ChannelGrid::ChannelGrid(QWidget *parent) : QWidget(parent)
 void ChannelGrid::setData(const PipelineSnapshot &snapshot, int selected)
 {
     m_quality = snapshot.quality; m_selected = std::clamp(selected, 0, Channels - 1); m_hasData = !snapshot.latestHeader.isEmpty();
+    m_calibratedRms = snapshot.calibratedRmsDb; m_calibratedAvailable = snapshot.calibratedLevelsAvailable;
     m_disabled = snapshot.disabledProcessingChannels;
     m_fresh = snapshot.listening && snapshot.lastPacketAgeMs >= 0 && snapshot.lastPacketAgeMs < 1500;
     setAccessibleDescription(QStringLiteral("当前通道 %1，%2").arg(m_selected).arg(!m_hasData ? QStringLiteral("等待数据") : m_fresh ? QStringLiteral("实时电平") : QStringLiteral("历史电平")));
     update();
 }
+void ChannelGrid::setGeometry(const Geometry &geometry) { if (m_geometry == geometry) return; m_geometry = geometry; m_positionSize = {}; m_zoom = 1; m_pan = {}; update(); }
+void ChannelGrid::setLayoutMode(int mode) { m_layoutMode = std::clamp(mode, 0, 3); m_positionSize = {}; m_zoom = 1; m_pan = {}; update(); }
+void ChannelGrid::setCalibratedLevels(bool calibrated) { m_calibrated = calibrated; update(); }
+QPointF ChannelGrid::channelPosition(int channel) const
+{
+    if (channel < 0 || channel >= Channels) return {-1000, -1000};
+    if (!m_layoutMode) return {((channel % 16) + .5) * width() / 16, ((channel / 16) + .5) * (height() - 24) / 8};
+    if (!m_geometry.valid()) return {-1000, -1000};
+    if (m_positionSize == size()) return m_positions[channel];
+    auto projected = [this](const MicrophonePosition &p) { return m_layoutMode == 1 ? QPointF(p.xMeters, p.yMeters)
+        : m_layoutMode == 2 ? QPointF(p.xMeters, p.zMeters) : QPointF(p.yMeters, p.zMeters); };
+    double lowX = 1e9, highX = -1e9, lowY = 1e9, highY = -1e9;
+    for (const auto &p : m_geometry.microphones) {
+        const auto v = projected(p); lowX = std::min(lowX, v.x()); highX = std::max(highX, v.x()); lowY = std::min(lowY, v.y()); highY = std::max(highY, v.y());
+    }
+    m_spanMeters = {highX - lowX, highY - lowY};
+    const double scale = m_zoom * std::min(std::max(1, width() - 70) / std::max(highX - lowX, 1e-9), std::max(1, height() - 108) / std::max(highY - lowY, 1e-9));
+    for (int ch = 0; ch < Channels; ++ch) {
+        const auto p = projected(m_geometry.microphones[ch]);
+        m_positions[ch] = QPointF(width() / 2.0 + (p.x() - (lowX + highX) / 2) * scale, height() / 2.0 - 10 - (p.y() - (lowY + highY) / 2) * scale) + m_pan;
+    }
+    m_positionSize = size(); return m_positions[channel];
+}
+double ChannelGrid::pointRadius() const
+{
+    double nearest = 36;
+    if (m_geometry.valid()) for (int ch = 0; ch < Channels; ++ch) for (int other = 0; other < ch; ++other) {
+        const double distance = QLineF(channelPosition(ch), channelPosition(other)).length();
+        if (distance > .1) nearest = std::min(nearest, distance);
+    }
+    return std::clamp(nearest * .43, 3.0, 16.0);
+}
+int ChannelGrid::channelAt(const QPointF &point) const
+{
+    if (!m_layoutMode) {
+        const int col = int(point.x() * 16 / width()), row = int(point.y() * 8 / std::max(1, height() - 24));
+        return point.x() >= 0 && point.y() >= 0 && col >= 0 && col < 16 && row >= 0 && row < 8 ? row * 16 + col : -1;
+    }
+    if (!m_geometry.valid()) return -1;
+    double nearest = std::max(9.0, pointRadius() + 4); int selected = -1;
+    for (int ch = 0; ch < Channels; ++ch) {
+        const double distance = QLineF(point, channelPosition(ch)).length();
+        if (distance < nearest) { nearest = distance; selected = ch; }
+    }
+    return selected;
+}
+QString ChannelGrid::channelDescription(int ch) const
+{
+    QString text = QStringLiteral("CH%1%2 · 原始 RMS %3 dBFS · 校准后 %4\nDATA%5 / %6%7")
+        .arg(ch).arg(m_disabled[ch] ? QStringLiteral("（已屏蔽）") : QString()).arg(m_hasData ? QString::number(m_quality[ch].rmsDb, 'f', 1) : QStringLiteral("—"))
+        .arg(m_calibratedAvailable ? QString::number(m_calibratedRms[ch], 'f', 1) + " dBFS" : QStringLiteral("未知"))
+        .arg(ch / 2).arg(ch % 2 ? "VDD" : "GND", m_fresh ? QString() : QStringLiteral(" · 历史/未知"));
+    if (m_geometry.valid()) {
+        const auto &p = m_geometry.microphones[ch]; text += QStringLiteral("\nX %1 / Y %2 / Z %3 mm").arg(p.xMeters * 1000, 0, 'f', 2).arg(p.yMeters * 1000, 0, 'f', 2).arg(p.zMeters * 1000, 0, 'f', 2);
+    }
+    return text;
+}
+bool ChannelGrid::event(QEvent *event)
+{
+    if (event->type() == QEvent::ToolTip) {
+        auto *help = static_cast<QHelpEvent *>(event); const int ch = channelAt(help->pos());
+        if (ch >= 0) QToolTip::showText(help->globalPos(), channelDescription(ch), this); else QToolTip::hideText();
+        return true;
+    }
+    return QWidget::event(event);
+}
+void ChannelGrid::wheelEvent(QWheelEvent *event)
+{
+    if (!m_layoutMode || !m_geometry.valid()) { event->ignore(); return; }
+    const double next = std::clamp(m_zoom * std::pow(1.25, event->angleDelta().y() / 120.0), 1.0, 6.0);
+    const double ratio = next / m_zoom; const QPointF center(width() / 2.0, height() / 2.0 - 10);
+    m_pan = (event->position() - center) * (1 - ratio) + m_pan * ratio; m_zoom = next;
+    m_positionSize = {}; update(); event->accept();
+}
+void ChannelGrid::mouseMoveEvent(QMouseEvent *event)
+{
+    if (m_panning) { m_pan += event->position() - m_panStart; m_panStart = event->position(); m_positionSize = {}; update(); }
+    else QWidget::mouseMoveEvent(event);
+}
+void ChannelGrid::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::MiddleButton) m_panning = false;
+    else QWidget::mouseReleaseEvent(event);
+}
+void ChannelGrid::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    if (m_layoutMode && event->button() == Qt::LeftButton) { m_zoom = 1; m_pan = {}; m_positionSize = {}; update(); }
+    else QWidget::mouseDoubleClickEvent(event);
+}
 void ChannelGrid::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    const double cw = width() / 16.0, rh = height() / 8.0;
+    p.fillRect(rect(), QColor("#101c29"));
+    if (m_layoutMode && !m_geometry.valid()) {
+        p.setPen(QColor("#a5bacb")); p.drawText(rect(), Qt::AlignCenter, QStringLiteral("未导入真实阵元坐标\n请到“系统配置 → 阵列几何”导入，不使用虚构螺旋布局。")); return;
+    }
+    const double cw = width() / 16.0, rh = (height() - 24) / 8.0;
+    const double radius = m_layoutMode ? pointRadius() : 0;
+    if (m_layoutMode) {
+        p.setPen(QColor("#426275"));
+        p.drawLine(16, height() - 37, width() - 16, height() - 37); p.drawLine(16, height() - 37, 16, 15);
+        const QStringList axes {"", "X / Y", "X / Z", "Y / Z"};
+        p.drawText(24, 17, QStringLiteral("%1 · %2×%3 mm · %4× · 滚轮缩放 / 双击复位").arg(axes[m_layoutMode])
+            .arg(m_spanMeters.width() * 1000, 0, 'f', 0).arg(m_spanMeters.height() * 1000, 0, 'f', 0).arg(m_zoom, 0, 'f', 1));
+        QFont font = p.font(); font.setPixelSize(int(std::clamp(radius * 1.0, 8.0, 12.0))); p.setFont(font);
+    }
+    if (m_layoutMode) { p.save(); p.setClipRect(rect().adjusted(23, 25, -12, -38)); }
     for (int ch = 0; ch < Channels; ++ch) {
         const auto &q = m_quality[ch];
-        const double value = std::clamp((q.rmsDb + 90) / 90, 0.0, 1.0);
+        const bool hasLevel = m_hasData && (!m_calibrated || m_calibratedAvailable);
+        const double db = m_calibrated ? m_calibratedRms[ch] : q.rmsDb;
+        const double value = std::clamp((db + 90) / 90, 0.0, 1.0);
         QRectF box((ch % 16) * cw + 2, (ch / 16) * rh + 2, cw - 4, rh - 4);
+        if (m_layoutMode) { const auto center = channelPosition(ch); box = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2); }
         QColor color = QColor::fromHsvF((1 - value) * 0.60, 0.60, 0.23 + value * 0.55);
-        if (!m_hasData || !m_fresh) color = QColor("#283744");
+        if (!hasLevel || !m_fresh) color = QColor("#283744");
         if (m_fresh && q.clipped) color = QColor("#a44238");
         if (m_disabled[ch]) color = QColor("#283744");
         p.setBrush(color);
         p.setPen(QPen(ch == m_selected ? QColor("#ffe18d") : QColor("#304456"), ch == m_selected ? 2.5 : 0.7));
-        p.drawRoundedRect(box, 4, 4);
+        if (m_layoutMode) p.drawEllipse(box); else p.drawRoundedRect(box, 4, 4);
         p.setPen(Qt::white);
-        p.drawText(box, Qt::AlignCenter, QStringLiteral("%1%2\n%3").arg(ch).arg(m_disabled[ch] ? QStringLiteral(" ×") : QString())
-            .arg(m_hasData ? QString::number(q.rmsDb, 'f', 0) : QStringLiteral("—")));
+        if (!m_layoutMode || radius >= 7) p.drawText(box, Qt::AlignCenter, m_layoutMode ? QString::number(ch)
+            : QStringLiteral("%1%2\n%3").arg(ch).arg(m_disabled[ch] ? QStringLiteral(" ×") : QString()).arg(hasLevel ? QString::number(db, 'f', 0) : QStringLiteral("—")));
+        if (m_layoutMode && m_disabled[ch]) p.drawText(box, Qt::AlignCenter, QStringLiteral("×"));
     }
+    if (m_layoutMode) p.restore();
+    p.setFont(font()); p.setPen(QColor("#b0c4d4"));
+    p.drawText(QRect(4, height() - 22, width() - 8, 22), Qt::AlignVCenter, QStringLiteral("%1 · CH%2 · %3 dBFS · 色阶 −90…0 · × 屏蔽%4")
+        .arg(m_calibrated ? QStringLiteral("校准后") : QStringLiteral("原始")).arg(m_selected)
+        .arg(m_hasData && (!m_calibrated || m_calibratedAvailable) ? QString::number(m_calibrated ? m_calibratedRms[m_selected] : m_quality[m_selected].rmsDb, 'f', 1) : QStringLiteral("—"))
+        .arg(m_fresh ? QString() : QStringLiteral(" · 历史/未知")));
     if (hasFocus()) { p.setBrush(Qt::NoBrush); p.setPen(QPen(QColor("#46bea5"), 2)); p.drawRect(rect().adjusted(1, 1, -1, -1)); }
 }
 void ChannelGrid::mousePressEvent(QMouseEvent *event)
 {
+    if (m_layoutMode && event->button() == Qt::MiddleButton) { m_panning = true; m_panStart = event->position(); return; }
     if (event->button() != Qt::LeftButton) return;
-    const int col = int(event->position().x() * 16 / width()), row = int(event->position().y() * 8 / height());
-    if (col >= 0 && col < 16 && row >= 0 && row < 8) { setFocus(); m_selected = row * 16 + col; emit channelSelected(m_selected); update(); }
+    const int channel = channelAt(event->position());
+    if (channel >= 0) { setFocus(); m_selected = channel; emit channelSelected(m_selected); update(); }
 }
 
 void ChannelGrid::keyPressEvent(QKeyEvent *event)
 {
     int channel = m_selected;
+    if (m_layoutMode && m_geometry.valid() && (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right || event->key() == Qt::Key_Up || event->key() == Qt::Key_Down)) {
+        const QPointF direction = event->key() == Qt::Key_Left ? QPointF(-1, 0) : event->key() == Qt::Key_Right ? QPointF(1, 0)
+            : event->key() == Qt::Key_Up ? QPointF(0, -1) : QPointF(0, 1);
+        double best = 1e30;
+        for (int ch = 0; ch < Channels; ++ch) {
+            const auto delta = channelPosition(ch) - channelPosition(m_selected);
+            const double forward = QPointF::dotProduct(delta, direction), side = delta.x() * direction.y() - delta.y() * direction.x();
+            const double score = forward * forward + side * side * 4;
+            if (forward > .1 && score < best) { channel = ch; best = score; }
+        }
+        m_selected = channel; emit channelSelected(channel); update(); return;
+    }
     switch (event->key()) {
     case Qt::Key_Left: --channel; break;
     case Qt::Key_Right: ++channel; break;

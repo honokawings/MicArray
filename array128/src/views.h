@@ -14,14 +14,36 @@ class ChannelGrid final : public QWidget
 public:
     explicit ChannelGrid(QWidget *parent = nullptr);
     void setData(const PipelineSnapshot &snapshot, int selected);
+    void setGeometry(const Geometry &geometry);
+    void setLayoutMode(int mode); // 0 index, 1 XY, 2 XZ, 3 YZ; true coordinates, no invented spiral.
+    void setCalibratedLevels(bool calibrated);
+    QPointF channelPosition(int channel) const;
 signals:
     void channelSelected(int channel);
 protected:
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
+    bool event(QEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
 private:
+    int channelAt(const QPointF &point) const;
+    double pointRadius() const;
+    QString channelDescription(int channel) const;
     std::array<ChannelQuality, Channels> m_quality;
+    std::array<double, Channels> m_calibratedRms {};
+    Geometry m_geometry;
+    mutable std::array<QPointF, Channels> m_positions;
+    mutable QSize m_positionSize;
+    mutable QSizeF m_spanMeters;
+    double m_zoom = 1;
+    QPointF m_pan, m_panStart;
+    bool m_panning = false;
+    int m_layoutMode = 0;
+    bool m_calibrated = false, m_calibratedAvailable = false;
     std::array<bool, Channels> m_disabled {};
     int m_selected = 0;
     bool m_hasData = false;

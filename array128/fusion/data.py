@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from PIL import Image, ImageEnhance, ImageFilter
 import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
@@ -19,6 +20,10 @@ def validate_dataset(root):
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if metadata.get("status") != "complete":
         raise ValueError("Dataset generation is not complete; partial datasets cannot train a release model")
+    if "geometry_source_file" in metadata:
+        geometry_path = (root / metadata["geometry_source_file"]).resolve()
+        if not geometry_path.is_relative_to(root) or hashlib.sha256(geometry_path.read_bytes()).hexdigest() != metadata.get("geometry_source_sha256"):
+            raise ValueError("Frozen training geometry source differs from dataset provenance")
     if (metadata.get("image_height"), metadata.get("image_width")) != (HEIGHT, WIDTH):
         raise ValueError("Dataset image shape differs from the fixed model contract")
     if metadata.get("heat_resize") != "bilinear align_corners=False":
@@ -60,12 +65,36 @@ def prepare_input(rgb, heat):
     return torch.cat((rgb_tensor, heat_tensor), 0)
 
 
+def augment_training_rgb(rgb, rng):
+    """Photometric/occlusion-only augmentation, independent of source labels.
+
+    No flips, translations or crops: RGB/SRP/ground-truth geometry stays aligned.
+    Validation and held-out test inputs never pass through this function.
+    """
+    image = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
+    if rng.random() < .8:
+        image = ImageEnhance.Brightness(image).enhance(float(np.exp(rng.uniform(np.log(.25), np.log(1.4)))))
+        image = ImageEnhance.Contrast(image).enhance(float(rng.uniform(.7, 1.3)))
+    if rng.random() < .35:
+        image = image.filter(ImageFilter.GaussianBlur(float(rng.uniform(.2, 2.5))))
+    result = np.asarray(image).copy()
+    if rng.random() < .2:
+        width = int(rng.integers(10, 35))
+        left = int(rng.integers(0, WIDTH - width + 1))
+        result[:, left:left + width] = rng.integers(30, 160, 3, dtype=np.uint8)
+    return result
+
+
 class FusionDataset(Dataset):
-    def __init__(self, root, split, ablation="none"):
+    def __init__(self, root, split, ablation="none", augment=False, augmentation_seed=20261022):
         self.root = Path(root).resolve()
         if split not in {"train", "val", "test"}:
             raise ValueError("Unknown dataset split")
         self.split, self.ablation = split, ablation
+        if augment and (split != "train" or ablation != "none"):
+            raise ValueError("Training augmentation cannot modify validation, test or ablation inputs")
+        self.augment = augment
+        self.augmentation_rng = np.random.default_rng(augmentation_seed)
         self.files = sorted((self.root / split).rglob("*.npz"))
         if not self.files:
             manifest = self.root / "manifest.json"
@@ -89,7 +118,8 @@ class FusionDataset(Dataset):
 
     def __getitem__(self, index):
         with np.load(self.files[index], allow_pickle=False) as sample:
-            image = prepare_input(sample["rgb"], sample["heat"])
+            rgb = augment_training_rgb(sample["rgb"], self.augmentation_rng) if self.augment else sample["rgb"]
+            image = prepare_input(rgb, sample["heat"])
             boxes = np.asarray(sample["boxes"], dtype=np.float32).reshape(-1, 4)
             points = np.asarray(sample["points"], dtype=np.float32).reshape(-1, 2)
             classes = np.asarray(sample["classes"], dtype=np.int64).reshape(-1)

@@ -206,6 +206,7 @@ void Sys3Panel::sendCommand(char command)
     }
     if ((m_captureBusy && (command == 'r' || command == 't')) || !m_client.snapshot().commandBlock(command, m_client.now()).isEmpty()) { refresh(); return; }
     if (command == 'r') emit aboutToReset();
+    if (command == 'r' || command == 't') emit acquisitionWillChange();
     m_client.send(command); refresh();
 }
 
@@ -213,6 +214,7 @@ void Sys3Panel::sendAudio(AudioUartAction action)
 {
     AudioUartCommand command; command.action = action; command.channel = m_i2sChannel->value();
     command.evenGain = quint32(std::llround(m_evenGain->value() * 4194304)); command.oddGain = quint32(std::llround(m_oddGain->value() * 4194304));
+    if (action == AudioUartAction::SetGain && m_client.snapshot().audioCommandBlock(command, m_client.now()).isEmpty()) emit acquisitionWillChange();
     m_client.sendAudio(command); refresh();
 }
 

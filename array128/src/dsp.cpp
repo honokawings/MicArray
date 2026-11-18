@@ -21,6 +21,17 @@ bool onlyDirectionChange(const ProcessingSettings &before, const ProcessingSetti
 
 namespace {
 constexpr double Pi = 3.14159265358979323846;
+const std::array<double, LocalizationFft::Size> &localizationWindow()
+{
+    static const auto window = [] {
+        std::array<double, LocalizationFft::Size> values {};
+        for (int n = 0; n < LocalizationFft::Size; ++n)
+            values[n] = 0.5 - 0.5 * std::cos(2 * Pi * n / (LocalizationFft::Size - 1));
+        return values;
+    }();
+    return window;
+}
+
 std::array<double, 3> unit(const ScanDirection &direction)
 {
     const double az = direction.azimuthDegrees * Pi / 180, el = direction.elevationDegrees * Pi / 180;
@@ -57,7 +68,7 @@ LocalizationResult localize(const QVector<QVector<float>> &channels, const Proce
         result.reason = QStringLiteral("缺少真实阵元坐标或连续音频窗口");
         return result;
     }
-    constexpr int N = 2048;
+    constexpr int N = LocalizationFft::Size;
     const int enabledCount = Channels - result.disabledChannels;
     if (enabledCount < 16) { result.reason = QStringLiteral("屏蔽后启用通道少于 16，无法可靠进行二维多目标定位"); return result; }
     for (int ch = 0; ch < Channels; ++ch) {
@@ -70,18 +81,21 @@ LocalizationResult localize(const QVector<QVector<float>> &channels, const Proce
         }
     }
     using Complex = std::complex<double>;
-    QVector<QVector<Complex>> spectra(Channels);
-    QVector<double> energies(Channels);
+    std::array<QVector<Complex>, Channels> spectra;
+    std::array<double, Channels> energies {};
+    const auto &window = localizationWindow();
     for (int ch = 0; ch < Channels; ++ch) {
         if (settings.disabledChannels[ch]) continue; // Never inspect, transform or normalize a masked input.
         if (channels[ch].size() < N) { result.reason = QStringLiteral("窗口不足 2048 样本"); return result; }
         spectra[ch].resize(N);
-        if (!std::all_of(channels[ch].cbegin(), channels[ch].cbegin() + N, [](float v) { return std::isfinite(v); })) continue;
-        double mean = std::accumulate(channels[ch].cbegin(), channels[ch].cbegin() + N, 0.0) / N;
+        const auto *input = channels[ch].constData();
+        if (!std::all_of(input, input + N, [](float v) { return std::isfinite(v); })) continue;
+        const double mean = std::accumulate(input, input + N, 0.0) / N;
+        auto *spectrum = spectra[ch].data(); // Detach once, outside the sample loop.
         for (int n = 0; n < N; ++n) {
-            const double x = channels[ch][n] - mean;
+            const double x = input[n] - mean;
             energies[ch] += x * x / N;
-            spectra[ch][n] = x * (0.5 - 0.5 * std::cos(2 * Pi * n / (N - 1)));
+            spectrum[n] = x * window[n];
         }
         LocalizationFft::transform(&spectra[ch], false);
     }
@@ -149,19 +163,23 @@ LocalizationResult localize(const QVector<QVector<float>> &channels, const Proce
         const double maxLag = std::sqrt(dot(pair.displacement, {pair.displacement.xMeters, pair.displacement.yMeters, pair.displacement.zMeters})) * SampleRate / settings.soundSpeed;
         if (maxLag < .001 || maxLag >= N / 2 - 1) continue; // Circular GCC cannot resolve an excessive baseline.
         QVector<Complex> cross(N);
+        auto *crossData = cross.data();
+        const auto *spectrumA = spectra[a].constData(), *spectrumB = spectra[b].constData();
         double maxCross = 0;
-        for (int k = 11; k <= 341; ++k) maxCross = std::max(maxCross, std::abs(spectra[a][k] * std::conj(spectra[b][k])));
+        for (int k = 11; k <= 341; ++k) maxCross = std::max(maxCross, std::abs(spectrumA[k] * std::conj(spectrumB[k])));
         for (int k = 11; k <= 341; ++k) {
-            Complex value = spectra[a][k] * std::conj(spectra[b][k]);
+            const Complex value = spectrumA[k] * std::conj(spectrumB[k]);
             double magnitude = std::abs(value);
             if (magnitude > maxCross * 1e-4 && magnitude > 1e-18) {
-                cross[k] = value / magnitude;
-                cross[N - k] = std::conj(cross[k]);
+                crossData[k] = value / magnitude;
+                crossData[N - k] = std::conj(crossData[k]);
             }
         }
         LocalizationFft::transform(&cross, true);
         pair.correlation.resize(N);
-        for (int n = 0; n < N; ++n) pair.correlation[n] = cross[n].real();
+        auto *correlation = pair.correlation.data();
+        crossData = cross.data();
+        for (int n = 0; n < N; ++n) correlation[n] = crossData[n].real();
         pairs.append(std::move(pair));
         covered[a] = covered[b] = true;
     }
@@ -170,7 +188,11 @@ LocalizationResult localize(const QVector<QVector<float>> &channels, const Proce
         result.reason = QStringLiteral("有效基线不足或无法覆盖全部有效阵元"); return result;
     }
     auto correlationAt = [](const Pair &pair, double lag) {
-        const int lower = int(std::floor(lag));
+        // Valid baselines bound finite lags to (-N/2, N/2). Truncation plus
+        // the negative-fraction correction is exactly floor, without millions
+        // of general-purpose floating-point floor operations per heatmap.
+        const int truncated = int(lag);
+        const int lower = truncated - int(lag < truncated);
         const double f = lag - lower;
         const int index = (lower + N) & (N - 1);
         return pair.correlation[index] * (1 - f) + pair.correlation[(index + 1) & (N - 1)] * f;

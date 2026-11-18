@@ -83,6 +83,7 @@ QJsonObject PipelineSnapshot::json() const
             {"io_bank", dataBank(ch)}, {"fpga_pad", dataPin(ch)}, {"excluded_from_processing", disabledProcessingChannels[ch]},
             {"excluded_from_quality_gate", disabledProcessingChannels[ch]}, {"pcm_saturation_latched", clippedChannels[ch]},
             {"rms_dbfs", q.rmsDb}, {"ac_rms_dbfs", q.acRmsDb},
+            {"host_calibrated_rms_dbfs", calibratedLevelsAvailable ? QJsonValue(calibratedRmsDb[ch]) : QJsonValue(QJsonValue::Null)},
             {"peak_dbfs", q.peakDb}, {"dc_full_scale", q.dc}, {"clipped", QString::number(q.clipped)},
             {"zeros", QString::number(q.zeros)}, {"unchanged_adjacent", QString::number(q.unchanged)}});
     }
@@ -99,6 +100,9 @@ QJsonObject PipelineSnapshot::json() const
         {"packet_sequence", packetSequence}, {"frame_sequence", frameSequence},
         {"discontinuities", QString::number(discontinuities)}, {"selftest", selftest.json()},
         {"acoustic_status", acousticStatus}, {"channels", channels}, {"error", error},
+        {"channel_calibration_applied", channelCalibrationApplied}, {"channel_calibration_delay_samples", channelCalibrationDelaySamples},
+        {"channel_calibration_measurement", QJsonObject{{"stage", int(calibrationMeasurement.stage)}, {"frames", calibrationMeasurement.frames},
+            {"message", calibrationMeasurement.message}, {"result", calibrationMeasurement.result.json()}}},
         {"disabled_processing_channels", disabled},
         {"srp_localization", QJsonObject{{"generation", QString::number(localization.generation)},
             {"run", QString::number(localization.run)}, {"last_frame", QString::number(localization.lastFrame)},
@@ -115,6 +119,7 @@ struct Pipeline::State
     mutable QMutex mutex;
     QWaitCondition packetReady;
     QWaitCondition analysisReady;
+    QWaitCondition calibrationReady;
     std::deque<Datagram> queue;
     PipelineSnapshot status;
     ProcessingSettings settings;
@@ -125,6 +130,13 @@ struct Pipeline::State
     std::unique_ptr<QThread> networkThread;
     std::unique_ptr<QThread> processingThread;
     std::unique_ptr<QThread> analysisThread;
+    std::unique_ptr<QThread> calibrationThread;
+    bool quitCalibration = false, calibrationWorkerBusy = false;
+    ChannelCalibrationRequest calibrationRequest;
+    Geometry calibrationGeometry;
+    QVector<QVector<float>> calibrationWindow;
+    quint64 calibrationJobToken = 0;
+    qint64 calibrationStartNs = 0;
     Recorder recorder;
     QElapsedTimer clock;
     qint64 lastArrivalNs = -1;
@@ -164,6 +176,36 @@ struct Pipeline::State
         }));
         analysisThread->setObjectName("M128Localization");
         analysisThread->start();
+        calibrationThread.reset(QThread::create([this] {
+            for (;;) {
+                QVector<QVector<float>> raw; Geometry geometry; ChannelCalibrationRequest request; quint64 token;
+                {
+                    QMutexLocker lock(&mutex);
+                    while (calibrationWindow.isEmpty() && !quitCalibration) calibrationReady.wait(&mutex);
+                    if (quitCalibration) break;
+                    raw = std::move(calibrationWindow); calibrationWindow.clear();
+                    geometry = calibrationGeometry; request = calibrationRequest; token = calibrationJobToken;
+                }
+                auto result = measureChannelCalibration(raw, geometry, request);
+                raw.clear();
+                QMutexLocker lock(&mutex); calibrationWorkerBusy = false;
+                auto &measurement = status.calibrationMeasurement;
+                if (measurement.token != token || measurement.stage != ChannelCalibrationMeasurement::Stage::Analyzing) continue;
+                measurement.result = std::move(result);
+                const int accepted = int(std::count_if(measurement.result.values.begin(), measurement.result.values.end(), [](const auto &v) { return v.accepted; }));
+                measurement.stage = measurement.result.valid ? ChannelCalibrationMeasurement::Stage::Ready : ChannelCalibrationMeasurement::Stage::Failed;
+                measurement.message = measurement.result.valid ? QStringLiteral("测量完成：%1 路通过；请核对逐通道结果后点击“应用结果”。").arg(accepted)
+                    : QStringLiteral("测量未通过：%1 / %2 路合格。请查看逐通道原因，排查或屏蔽故障通道后重新测量。").arg(accepted).arg(Channels - std::count(request.disabled.begin(), request.disabled.end(), true));
+            }
+        }));
+        calibrationThread->setObjectName("M128ChannelCalibration"); calibrationThread->start();
+    }
+
+    void invalidateCalibrationLocked(const QString &reason)
+    {
+        auto &measurement = status.calibrationMeasurement;
+        if (!measurement.busy()) return;
+        ++measurement.token; measurement.stage = ChannelCalibrationMeasurement::Stage::Failed; measurement.message = reason;
     }
 
     void receive(const NetworkSettings &config)
@@ -230,7 +272,14 @@ struct Pipeline::State
         quint64 baselineDrops = 0;
         bool hasPrevious = false, lastSelftest = false;
         Denoiser denoiser;
+        ChannelCalibrationFilter calibrationFilter;
+        QVector<QVector<float>> calibrationCapture;
+        quint64 captureToken = ~quint64(0), captureDrops = 0, captureRun = 0;
+        ChannelCalibrationRequest captureRequest;
+        bool capturing = false;
         QVector<QVector<float>> block(Channels), window(Channels);
+        std::array<double, Channels> calibratedSquare {};
+        quint64 calibratedFrames = 0;
         std::array<double, Channels> sum {}, sumSquare {}, peak {};
         std::array<qint32, Channels> previousSample {};
         std::array<ChannelQuality, Channels> quality;
@@ -241,9 +290,9 @@ struct Pipeline::State
         auto clearAcoustic = [&] {
             for (auto &c : block) c.clear();
             for (auto &c : window) c.clear();
-            denoiser.reset(); ++acousticId;
+            denoiser.reset(); calibrationFilter.reset(); calibratedSquare = {}; calibratedFrames = 0; ++acousticId;
             QMutexLocker lock(&mutex);
-            status.localization = {}; pendingWindow.clear(); monitor.clear(); ++acousticToken;
+            status.localization = {}; pendingWindow.clear(); monitor.clear(); status.calibratedLevelsAvailable = false; ++acousticToken;
         };
         auto appendMonitor = [&](const QVector<float> &samples) {
             if (!config.monitor) return;
@@ -275,10 +324,26 @@ struct Pipeline::State
                     applied = revision; config = settings; changed = true;
                 }
                 drops = status.queueDrops + status.invalid;
+                const auto &measurement = status.calibrationMeasurement;
+                if (measurement.stage == ChannelCalibrationMeasurement::Stage::Capturing && measurement.token != captureToken) {
+                    captureToken = measurement.token; captureRequest = calibrationRequest;
+                    calibrationCapture = QVector<QVector<float>>(Channels);
+                    for (auto &channel : calibrationCapture) channel.reserve(ChannelCalibrationFrames);
+                    captureDrops = drops; captureRun = status.runs; capturing = true;
+                } else if (measurement.token != captureToken || measurement.stage != ChannelCalibrationMeasurement::Stage::Capturing) {
+                    capturing = false; calibrationCapture.clear();
+                }
+                if (capturing && (drops != captureDrops || clock.nsecsElapsed() - calibrationStartNs > 8000000000ll)) {
+                    invalidateCalibrationLocked(QStringLiteral("测量中断：存在主机丢弃或采集超过 8 秒，请重新测量"));
+                    capturing = false; calibrationCapture.clear();
+                }
                 while (!queue.empty() && batch.size() < 128) { batch.append(std::move(queue.front())); queue.pop_front(); }
                 status.queued = int(queue.size());
             }
-            if (changed) { denoiser.configure(config); if (!directionsOnly) clearAcoustic(); }
+            if (changed) {
+                denoiser.configure(config);
+                if (!directionsOnly) { clearAcoustic(); calibrationFilter.configure(config.channelCalibration, config.channelCalibrationEnabled); }
+            }
             if (audit.frames && drops != baselineDrops) audit.hostLoss = true;
             QVector<CaptureRecord> capture;
             QVector<float> rawMonitor;
@@ -288,6 +353,7 @@ struct Pipeline::State
                 if (!decoded) {
                     { QMutexLocker lock(&mutex); ++status.invalid; status.error = error; }
                     ++drops;
+                    { QMutexLocker lock(&mutex); invalidateCalibrationLocked(QStringLiteral("测量中断：发现非法报文")); }
                     audit.hostLoss = audit.hostLoss || audit.frames > 0;
                     clearAcoustic();
                     continue;
@@ -302,6 +368,10 @@ struct Pipeline::State
                     continue;
                 }
                 if (!hasPrevious || newEpoch || idleRestart || packet.selftest() != lastSelftest) {
+                    if (config.channelCalibrationEnabled && config.channelCalibrationRun != run + 1) {
+                        config.channelCalibrationEnabled = false; calibrationFilter.configure(config.channelCalibration, false);
+                        QMutexLocker lock(&mutex); status.channelCalibrationApplied = false; status.calibratedLevelsAvailable = false;
+                    }
                     ++run; epoch = packet.epoch; latched = 0; clippedChannels = {}; packets = {}; frames = {};
                     audit = SelftestAudit(selftestReference()); baselineDrops = drops;
                     hasPrevious = false; quality = {}; qualityFrames = 0; sum = {}; sumSquare = {}; peak = {};
@@ -327,6 +397,10 @@ struct Pipeline::State
                 audit.observe(packet, packetContinuous, drops != baselineDrops);
                 capture.append({packet, datagram.arrivalNs, run, packetContinuous && hasPrevious});
                 const bool usable = !packet.selftest() && !effectiveAcousticFaults(latched, clippedChannels, config.disabledChannels) && !oldPacket;
+                if (capturing && (!usable || !packetContinuous || run != captureRun)) {
+                    QMutexLocker lock(&mutex); invalidateCalibrationLocked(QStringLiteral("测量中断：会话、模式、采样连续性或通道质量发生变化"));
+                    capturing = false; calibrationCapture.clear();
+                }
                 // A completed 512-sample block can be empty while an analysis
                 // window/result is still live. A fault must invalidate both.
                 if (!usable && (!block[0].isEmpty() || !window[0].isEmpty())) clearAcoustic();
@@ -341,11 +415,27 @@ struct Pipeline::State
                         quality[ch].zeros += sample == 0;
                         quality[ch].unchanged += qualityFrames > 0 && previousSample[ch] == sample;
                         previousSample[ch] = sample;
-                        if (usable && config.geometry.valid() && (config.denoise || config.localization)) block[ch].append(float(value));
+                        if (capturing) calibrationCapture[ch].append(float(value));
+                        if (usable && config.geometry.valid() && (config.denoise || config.localization || config.channelCalibrationEnabled)) block[ch].append(float(value));
                         if (ch == config.monitorChannel) rawMonitor.append(float(value));
                     }
                     ++qualityFrames;
+                    if (capturing && calibrationCapture[0].size() == ChannelCalibrationFrames) {
+                        QMutexLocker lock(&mutex); auto &measurement = status.calibrationMeasurement;
+                        if (measurement.token == captureToken && measurement.stage == ChannelCalibrationMeasurement::Stage::Capturing) {
+                            calibrationWindow = std::move(calibrationCapture); measurement.frames = ChannelCalibrationFrames;
+                            calibrationJobToken = captureToken; calibrationWorkerBusy = true;
+                            measurement.stage = ChannelCalibrationMeasurement::Stage::Analyzing; measurement.message = QStringLiteral("采集完成，正在后台估计幅度、相对时延和极性…");
+                            calibrationReady.wakeOne();
+                        }
+                        capturing = false; calibrationCapture.clear();
+                    }
                     if (block[0].size() >= 512) {
+                        calibrationFilter.process(&block);
+                        if (config.channelCalibrationEnabled) {
+                            for (int ch = 0; ch < Channels; ++ch) for (float sample : block[ch]) calibratedSquare[ch] += double(sample) * sample;
+                            calibratedFrames += block[0].size();
+                        }
                         if (config.denoise) {
                             const auto stages = denoiser.process(block);
                             recorder.enqueueStages({stages[3], stages[4], stages[5], stages[6]}, acousticId, packet.frameIds[r]);
@@ -360,7 +450,8 @@ struct Pipeline::State
                             if (applied == revision) {
                                 if (!pendingWindow.isEmpty()) ++status.analysisReplaced;
                                 pendingWindow = window; pendingSettings = config; pendingRun = run; pendingFrame = packet.frameIds[r]; pendingToken = acousticToken;
-                                pendingObservationNs = qint64(datagram.arrivalNs) - qint64((1023.5 + 2 - r) * 1e9 / 48000.0);
+                                pendingObservationNs = qint64(datagram.arrivalNs) - qint64((1023.5 + 2 - r
+                                    + (config.channelCalibrationEnabled ? config.channelCalibration.commonDelaySamples() : 0)) * 1e9 / 48000.0);
                                 lastAnalysisFrame = packet.frameIds[r]; analysisReady.wakeOne();
                             }
                         }
@@ -396,6 +487,14 @@ struct Pipeline::State
                 }
                 QMutexLocker lock(&mutex);
                 status.quality = quality; status.selftest = audit;
+                status.channelCalibrationApplied = config.channelCalibrationEnabled;
+                status.channelCalibrationDelaySamples = config.channelCalibrationEnabled ? config.channelCalibration.commonDelaySamples() : 0;
+                if (calibratedFrames) {
+                    for (int ch = 0; ch < Channels; ++ch) status.calibratedRmsDb[ch] = 10 * std::log10(std::max(calibratedSquare[ch] / calibratedFrames, 1e-12));
+                    status.calibratedLevelsAvailable = true;
+                }
+                calibratedSquare = {}; calibratedFrames = 0;
+                if (capturing) status.calibrationMeasurement.frames = calibrationCapture[0].size();
                 status.packetSequence = packets.json(); status.frameSequence = frames.json();
                 status.valid = observed;
                 status.discontinuities = discontinuities; status.staleEpochPackets = stale;
@@ -403,6 +502,8 @@ struct Pipeline::State
                 if (lastArrivalNs >= 0 && clock.nsecsElapsed() - lastArrivalNs > 1500000000ll) {
                     status.localization = {}; pendingWindow.clear(); monitor.clear(); ++acousticToken;
                     status.acousticStatus = QStringLiteral("接收超时：声学结果已清空");
+                    status.calibratedLevelsAvailable = false;
+                    invalidateCalibrationLocked(QStringLiteral("测量中断：实采输入超时"));
                 }
             }
         }
@@ -424,12 +525,15 @@ Pipeline::~Pipeline()
     stop();
     { QMutexLocker lock(&m_state->mutex); m_state->quitAnalysis = true; m_state->analysisReady.wakeAll(); }
     m_state->analysisThread->wait();
+    { QMutexLocker lock(&m_state->mutex); m_state->quitCalibration = true; m_state->calibrationReady.wakeAll(); }
+    m_state->calibrationThread->wait();
 }
 
 void Pipeline::start(const NetworkSettings &settings)
 {
     stop();
     auto &s = *m_state;
+    cancelChannelCalibration();
     { QMutexLocker lock(&s.mutex); s.status = PipelineSnapshot(); s.status.selftest = SelftestAudit(selftestReference());
         s.status.disabledProcessingChannels = s.settings.disabledChannels;
         s.queue.clear(); s.lastArrivalNs = -1; s.lastSourceArrivalNs = -1; s.stopping = false; }
@@ -444,7 +548,8 @@ void Pipeline::stop()
 {
     auto &s = *m_state;
     s.stopping = true;
-    { QMutexLocker lock(&s.mutex); s.packetReady.wakeAll(); s.pendingWindow.clear(); s.monitor.clear(); }
+    { QMutexLocker lock(&s.mutex); s.packetReady.wakeAll(); s.pendingWindow.clear(); s.monitor.clear();
+        s.invalidateCalibrationLocked(QStringLiteral("测量已取消：接收停止")); }
     if (s.networkThread) { s.networkThread->wait(); s.networkThread.reset(); }
     if (s.processingThread) { s.processingThread->wait(); s.processingThread.reset(); }
     {
@@ -462,7 +567,21 @@ void Pipeline::configure(const ProcessingSettings &settings)
     auto &s = *m_state;
     QMutexLocker lock(&s.mutex);
     const bool directionsOnly = onlyDirectionChange(s.settings, settings);
+    if (s.settings.geometry != settings.geometry || s.settings.disabledChannels != settings.disabledChannels || s.settings.soundSpeed != settings.soundSpeed)
+        s.invalidateCalibrationLocked(QStringLiteral("测量已取消：阵列坐标、通道屏蔽或声速变化"));
+    const auto previousProfile = s.settings.channelCalibration;
+    const bool previousCalibrationEnabled = s.settings.channelCalibrationEnabled;
+    const quint64 previousCalibrationRun = s.settings.channelCalibrationRun;
     s.settings = settings;
+    s.settings.channelCalibrationEnabled = settings.channelCalibrationEnabled && settings.channelCalibrationRun == s.status.runs
+        && settings.channelCalibration.compatible(settings.geometry, settings.disabledChannels);
+    const auto recording = s.recorder.snapshot();
+    if (recording.active || recording.finishing) {
+        s.settings.channelCalibration = previousProfile;
+        s.settings.channelCalibrationRun = previousCalibrationRun;
+        s.settings.channelCalibrationEnabled = previousCalibrationEnabled && previousCalibrationRun == s.status.runs && previousProfile.compatible(settings.geometry, settings.disabledChannels);
+    }
+    s.status.channelCalibrationApplied = s.settings.channelCalibrationEnabled;
     s.status.disabledProcessingChannels = settings.disabledChannels;
     s.settings.monitorChannel = std::clamp(settings.monitorChannel, 0, 127);
     s.settings.bufferMs = std::clamp(settings.bufferMs, 50, 1000);
@@ -470,7 +589,7 @@ void Pipeline::configure(const ProcessingSettings &settings)
     std::sort(order.begin(), order.end());
     if (order != QVector<int>({0, 1, 2})) s.settings.postOrder = {0, 1, 2};
     ++s.revision;
-    if (!directionsOnly) { s.status.localization = {}; s.pendingWindow.clear(); s.monitor.clear(); ++s.acousticToken; }
+    if (!directionsOnly) { s.status.localization = {}; s.pendingWindow.clear(); s.monitor.clear(); s.status.calibratedLevelsAvailable = false; ++s.acousticToken; }
     if (s.status.listening && s.lastArrivalNs >= 0 && s.clock.nsecsElapsed() - s.lastArrivalNs < 1500000000ll)
         s.status.acousticStatus = acousticDataStatus(s.status, settings.geometry.valid());
 }
@@ -498,5 +617,27 @@ QByteArray Pipeline::takeMonitorPcm()
 }
 
 Recorder &Pipeline::recorder() { return m_state->recorder; }
+
+bool Pipeline::beginChannelCalibration(const ChannelCalibrationRequest &request, QString *error)
+{
+    auto &s = *m_state; QMutexLocker lock(&s.mutex);
+    QString reason = validateChannelCalibrationRequest(s.settings.geometry, request);
+    const auto recording = s.recorder.snapshot();
+    if (reason.isEmpty() && (s.stopping || !s.status.listening || s.lastArrivalNs < 0 || s.clock.nsecsElapsed() - s.lastArrivalNs > 1500000000ll)) reason = QStringLiteral("请先开始接收有效实采数据");
+    if (reason.isEmpty() && (s.status.flags & 0x10 || s.status.acousticFaultFlags())) reason = QStringLiteral("自测或质量故障不能用于声学校准");
+    if (reason.isEmpty() && request.disabled != s.settings.disabledChannels) reason = QStringLiteral("通道屏蔽状态已变化，请重试");
+    if (reason.isEmpty() && (recording.active || recording.finishing || s.status.calibrationMeasurement.busy() || s.calibrationWorkerBusy)) reason = QStringLiteral("请先结束录制或等待上一测量结束");
+    if (!reason.isEmpty()) { if (error) *error = reason; return false; }
+    auto &measurement = s.status.calibrationMeasurement;
+    const auto token = measurement.token + 1; measurement = {}; measurement.token = token;
+    measurement.stage = ChannelCalibrationMeasurement::Stage::Capturing; measurement.message = QStringLiteral("正在采集 2.048 秒原始音频，请保持声源静止…");
+    s.calibrationRequest = request; s.calibrationGeometry = s.settings.geometry; s.calibrationStartNs = s.clock.nsecsElapsed();
+    s.packetReady.wakeOne(); if (error) error->clear(); return true;
+}
+
+void Pipeline::cancelChannelCalibration()
+{
+    auto &s = *m_state; QMutexLocker lock(&s.mutex); s.invalidateCalibrationLocked(QStringLiteral("测量已取消，未应用任何新系数"));
+}
 
 } // namespace MicArray::Array128

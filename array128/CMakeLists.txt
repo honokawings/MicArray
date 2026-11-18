@@ -12,9 +12,9 @@ set(CMAKE_INSTALL_BINDIR ".")
 set(SHARED_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 add_library(Array128Core STATIC
     src/protocol.cpp src/diagnostics.cpp src/hardwareprofile.cpp src/geometry.cpp src/dsp.cpp src/localizationfft.cpp
-    src/recorder.cpp src/pipeline.cpp src/mainwindow.cpp src/mainwindowfusion.cpp src/views.cpp src/cameraprofile.cpp src/channelmaskwidget.cpp src/fusionmodel.cpp
-    src/fusionworker.cpp src/fusioncontext.cpp
-    src/sys3protocol.cpp src/audiouartprotocol.cpp src/sys3client.cpp src/sys3panel.cpp
+    src/recorder.cpp src/pipeline.cpp src/mainwindow.cpp src/mainwindowfusion.cpp src/mainwindowcalibration.cpp src/views.cpp src/cameraprofile.cpp src/channelmaskwidget.cpp src/fusionmodel.cpp
+    src/fusionworker.cpp src/fusioncontext.cpp src/fusionpackagecheck.cpp
+    src/sys3protocol.cpp src/audiouartprotocol.cpp src/sys3client.cpp src/sys3panel.cpp src/channelcalibration.cpp
     ${SHARED_ROOT}/analysis/radix2fft.cpp
     ${SHARED_ROOT}/analysis/arraygeometry.cpp
     ${SHARED_ROOT}/analysis/directionprojection.cpp
@@ -56,12 +56,16 @@ qt_add_executable(test_array128_fusionpipeline tests/test_fusionpipeline.cpp)
 target_link_libraries(test_array128_fusionpipeline PRIVATE Array128Core Qt6::Test)
 add_test(NAME array128_fusionpipeline COMMAND test_array128_fusionpipeline)
 set_tests_properties(array128_fusionpipeline PROPERTIES TIMEOUT 20)
-set_tests_properties(array128_imaging PROPERTIES TIMEOUT 60)
+# These suites include synthetic signal generation, calibration and real-time
+# UDP/recording checks, not just one localization call. Leave room for slower
+# hosts and the optional 30-second soak; keep the per-frame 100 ms gate intact.
+# Do not let ctest -j (or CTEST_PARALLEL_LEVEL) make these CPU budgets compete.
+set_tests_properties(array128_imaging PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 get_target_property(M128_QT_CORE Qt6::Core IMPORTED_LOCATION_RELEASE)
 get_filename_component(M128_QT_BIN "${M128_QT_CORE}" DIRECTORY)
 set_tests_properties(array128_core PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=${M128_QT_BIN}/../plugins/platforms"
-    TIMEOUT 45)
+    TIMEOUT 120 RUN_SERIAL TRUE)
 # Set the runtime search path per test, not only in the launching shell. CTest
 # restores environment variables between tests; inherited Path/PATH variants on
 # Windows can otherwise select an unrelated MSYS/Qt runtime for the next test.

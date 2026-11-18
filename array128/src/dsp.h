@@ -1,6 +1,7 @@
 #pragma once
 
 #include "geometry.h"
+#include "channelcalibration.h"
 #include "media/wienernoisereducer.h"
 #include "media/bandpassfilter.h"
 #include "media/logmmseprocessor.h"
@@ -13,6 +14,9 @@ namespace MicArray::Array128 {
 struct ProcessingSettings
 {
     Geometry geometry;
+    ChannelCalibrationProfile channelCalibration;
+    bool channelCalibrationEnabled = false;
+    quint64 channelCalibrationRun = 0; // Volatile operator consent for this acquisition run; never part of portable coefficients.
     bool localization = false;
     double confidenceThreshold = 0.35;
     std::array<bool, 128> disabledChannels {};

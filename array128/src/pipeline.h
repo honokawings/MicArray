@@ -63,6 +63,11 @@ struct PipelineSnapshot
     QJsonObject frameSequence;
     SelftestAudit selftest;
     std::array<ChannelQuality, Channels> quality;
+    std::array<double, Channels> calibratedRmsDb {};
+    bool calibratedLevelsAvailable = false;
+    bool channelCalibrationApplied = false;
+    double channelCalibrationDelaySamples = 0;
+    ChannelCalibrationMeasurement calibrationMeasurement;
     QVector<float> waveform;
     QByteArray latestHeader;
     QString acousticStatus = QStringLiteral("尚未收到数据");
@@ -86,6 +91,8 @@ public:
     qint64 monotonicNowNs() const;
     QByteArray takeMonitorPcm();
     Recorder &recorder();
+    bool beginChannelCalibration(const ChannelCalibrationRequest &request, QString *error = nullptr);
+    void cancelChannelCalibration();
 private:
     struct State;
     std::unique_ptr<State> m_state;

@@ -78,7 +78,8 @@ def position_pair(scene: dict, separation: float) -> None:
     scene["near_pair"] = all(item["active"] for item in scene["objects"][:2])
 
 
-def make_challenge(spec: dict, master_seed: int = MASTER_SEED) -> dict:
+def make_challenge(spec: dict, master_seed: int = MASTER_SEED,
+                   geometry: dict | None = None, geometry_source_sha256: str | None = None) -> dict:
     family, value, replicate = spec["family"], spec["value"], spec["replicate"]
     if family not in FAMILIES or value not in FAMILIES[family][1]:
         raise ValueError("unknown predeclared intervention")
@@ -90,7 +91,8 @@ def make_challenge(spec: dict, master_seed: int = MASTER_SEED) -> dict:
     seed_index = 10000 + list(FAMILIES).index(seed_family) * 1000 + replicate
     scene = make_scene("test", seed_index, master_seed,
                        active_count=int(value) if family == "reference" else 2,
-                       difficulty="mixed" if family == "reference" else "ideal")
+                       difficulty="mixed" if family == "reference" else "ideal",
+                       geometry=geometry, geometry_source_sha256=geometry_source_sha256)
     scene.update(scene_id=spec["scene_id"], challenge=copy.deepcopy(spec))
     if family == "reference":
         return scene
@@ -127,7 +129,7 @@ def make_challenge(spec: dict, master_seed: int = MASTER_SEED) -> dict:
     elif family in ("mask", "unmasked"):
         count = 0 if value == "none" else int("".join(c for c in value if c.isdigit()))
         if str(value).startswith("sector"):
-            points = geometry_points()
+            points = geometry_points(scene.get("geometry"))
             order = np.argsort(np.arctan2(points[:, 1], points[:, 0]))
             order = np.roll(order, int(rng.integers(128)))
         else:

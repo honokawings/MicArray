@@ -1,4 +1,5 @@
 #include "fusionmodel.h"
+#include "fusionpackagecheck.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -68,6 +69,24 @@ class FusionTest : public QObject
 {
     Q_OBJECT
 private slots:
+    void incompletePackageNeverReportsInferenceSuccess()
+    {
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto missing = verifyFusionPackage(directory.path());
+        QVERIFY(!missing["passed"].toBool());
+        QCOMPARE(missing["phase"].toString(), QString("metadata"));
+        QVERIFY(!missing["error"].toString().isEmpty());
+        QVERIFY(!missing["hardware_started"].toBool());
+        QVERIFY(!missing["settings_modified"].toBool());
+        QVERIFY(QDir(directory.path()).mkdir("fusion"));
+        QFile invalid(directory.path() + "/fusion/fusion.json");
+        QVERIFY(invalid.open(QIODevice::WriteOnly)); invalid.write("{}"); invalid.close();
+        const auto malformed = verifyFusionPackage(directory.path());
+        QVERIFY(!malformed["passed"].toBool());
+        QVERIFY(!malformed["error"].toString().isEmpty());
+        QVERIFY(!malformed.contains("output_values"));
+    }
+
     void exactChannelOrderAndHalfPixelResize()
     {
         QImage video(2, 2, QImage::Format_RGB888);

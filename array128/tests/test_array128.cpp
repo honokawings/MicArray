@@ -37,6 +37,7 @@
 #include <QtEndian>
 
 #include <cmath>
+#include <limits>
 
 using namespace MicArray::Array128;
 
@@ -44,6 +45,50 @@ class Array128Test : public QObject
 {
     Q_OBJECT
 private:
+    Geometry calibrationGeometry()
+    {
+        Geometry geometry; geometry.name = "independent calibration fixture";
+        for (int ch = 0; ch < Channels; ++ch) geometry.microphones.append({(ch % 16 - 7.5) * .015, (ch / 16 - 3.5) * .015, 0});
+        return geometry;
+    }
+    ChannelCalibrationRequest calibrationRequest()
+    {
+        ChannelCalibrationRequest request; request.source = {.13, -.08, 2}; return request;
+    }
+    QVector<QVector<float>> calibrationPcm(bool mismatch = true, int frames = ChannelCalibrationFrames,
+        std::array<double, 3> source = {.13, -.08, 2})
+    {
+        const auto geometry = calibrationGeometry();
+        QVector<QVector<float>> audio(Channels);
+        for (int ch = 0; ch < Channels; ++ch) {
+            const auto &p = geometry.microphones[ch];
+            const double radius = std::sqrt(std::pow(p.xMeters - source[0], 2) + std::pow(p.yMeters - source[1], 2) + std::pow(p.zMeters - source[2], 2));
+            const double delay = radius * SampleRate / 343 + (mismatch && ch ? (ch % 7 - 3) * .3 : 0);
+            const double gain = mismatch ? std::pow(10, (ch % 5 - 2) * 1.5 / 20.0) * (ch % 13 == 7 ? -1 : 1) : 1;
+            QVector<float> period(2048);
+            for (int i = 0; i < period.size(); ++i) {
+                double value = 0;
+                // Analytic spherical propagation, NOT the production calibration/filter implementation.
+                for (int k = 13; k <= 249; k += 4) value += std::sin(6.283185307179586 * k * (i - delay) / 2048 + k * k * .13);
+                period[i] = float(.005 * gain / radius * value);
+            }
+            audio[ch].resize(frames);
+            for (int i = 0; i < frames; ++i) audio[ch][i] = period[i % period.size()];
+        }
+        return audio;
+    }
+    QByteArray realCalibrationPacket(const QVector<QVector<float>> &audio, quint64 sequence, quint32 epoch = 1)
+    {
+        auto bytes = fixture(); qToBigEndian(sequence, bytes.data() + 16); qToBigEndian(epoch, bytes.data() + 24); qToBigEndian<quint32>(0, bytes.data() + 28);
+        for (int r = 0; r < 3; ++r) {
+            const quint64 frame = sequence * 3 + r; qToBigEndian(frame, bytes.data() + 32 + r * 392);
+            for (int ch = 0; ch < Channels; ++ch) {
+                const quint32 value = quint32(qint32(std::lround(audio[ch][int(frame % quint64(audio[ch].size()))] * 8388608)));
+                char *p = bytes.data() + 40 + r * 392 + ch * 3; p[0] = char(value); p[1] = char(value >> 8); p[2] = char(value >> 16);
+            }
+        }
+        return bytes;
+    }
     QByteArray uartWords(const std::array<quint32, 34> &words)
     {
         QByteArray line("SYS3");
@@ -96,6 +141,179 @@ private slots:
         // The test main redirects these settings to its own temporary directory.
         // Each case starts clean; production operator settings are never touched.
         QSettings settings(QSettings::IniFormat, QSettings::UserScope, "MicArray", "MicArray128Tests"); settings.clear();
+    }
+    void channelCalibrationRecoversGainDelayAndPolarity()
+    {
+        const auto raw = calibrationPcm(); const auto geometry = calibrationGeometry();
+        const auto profile = measureChannelCalibration(raw, geometry, calibrationRequest());
+        for (int ch = 0; ch < Channels; ++ch) {
+            const auto &v = profile.values[ch]; QVERIFY2(v.accepted, qPrintable(QString("CH%1: %2 fit %3 delay %4").arg(ch).arg(v.reason).arg(v.fit).arg(v.delaySamples)));
+            QVERIFY(std::abs(v.gainDb + (ch % 5 - 2) * 1.5) < .05);
+            QVERIFY(std::abs(v.delaySamples - (ch ? (ch % 7 - 3) * .3 : 0)) < .025);
+            QCOMPARE(v.inverted, ch % 13 == 7); QVERIFY(v.coherence > .999); QVERIFY(v.fit > .999);
+        }
+        QVERIFY(profile.valid); QVERIFY(profile.compatible(geometry, {}));
+        auto corrected = calibrationPcm(true, 4096); const auto original = corrected;
+        ChannelCalibrationFilter whole; whole.configure(profile, true); whole.process(&corrected);
+        ChannelCalibrationFilter chunks; chunks.configure(profile, true);
+        for (int start = 0; start < 4096; start += 512) {
+            QVector<QVector<float>> block(Channels);
+            for (int ch = 0; ch < Channels; ++ch) block[ch] = original[ch].mid(start, 512);
+            chunks.process(&block);
+            for (int ch = 0; ch < Channels; ++ch) for (int i = 0; i < 512; ++i) QCOMPARE(block[ch][i], corrected[ch][start + i]);
+        }
+        const auto ideal = calibrationPcm(false, 4096); const int common = int(profile.commonDelaySamples());
+        double error = 0, power = 0;
+        for (int ch = 0; ch < Channels; ++ch) for (int i = 100; i < 4096; ++i) {
+            error += std::pow(corrected[ch][i] - ideal[ch][i - common], 2); power += std::pow(ideal[ch][i - common], 2);
+        }
+        QVERIFY2(std::sqrt(error / power) < .025, qPrintable(QString::number(std::sqrt(error / power))));
+        // A different source position must retain its physical steering phase after correction.
+        auto second = calibrationPcm(true, 4096, {-.4, .25, 2.2});
+        whole.reset(); whole.process(&second);
+        QVector<QVector<float>> window(Channels); for (int ch = 0; ch < Channels; ++ch) window[ch] = second[ch].mid(2048, 2048);
+        ProcessingSettings config; config.geometry = geometry; config.gridColumns = 24; config.gridRows = 15;
+        const auto located = localize(window, config);
+        QVERIFY2(located.trusted, qPrintable(located.reason));
+        QVERIFY(std::abs(located.direction.azimuthDegrees - std::atan2(-.4, 2.2) * 180 / 3.14159265358979323846) < 1);
+        ChannelCalibrationFilter bypass; bypass.configure(profile, false); auto unchanged = original; bypass.process(&unchanged); QCOMPARE(unchanged, original);
+    }
+    void channelCalibrationRejectsUnsafeSignalsAndFiles()
+    {
+        const auto geometry = calibrationGeometry(); auto request = calibrationRequest(); const auto raw = calibrationPcm();
+        auto profile = measureChannelCalibration(raw, geometry, request); QVERIFY(profile.valid);
+        ChannelCalibrationProfile loaded; QString error;
+        QVERIFY(ChannelCalibrationProfile::load(QJsonDocument(profile.json()).toJson(), &loaded, &error));
+        QCOMPARE(loaded, profile);
+        for (int failure = 0; failure < 6; ++failure) {
+            auto json = profile.json(); auto rows = json["channels"].toArray(); auto row = rows[7].toObject();
+            if (failure == 0) row["gain_db"] = 30;
+            if (failure == 1) row["electrical_delay_samples"] = 10;
+            if (failure == 2) row["coherence"] = .1;
+            if (failure == 3) row["channel"] = 6;
+            if (failure == 4) row["phase_fit"] = QJsonValue(QJsonValue::Null);
+            if (failure == 5) json["source_m"] = QJsonArray{0, "bad", 2};
+            rows[7] = row; json["channels"] = rows; const auto before = loaded;
+            QVERIFY(!ChannelCalibrationProfile::load(QJsonDocument(json).toJson(), &loaded, &error)); QCOMPARE(loaded, before);
+        }
+        auto other = geometry; other.microphones[1].xMeters += .0001; QVERIFY(!profile.compatible(other, {}));
+        for (int failure = 0; failure < 6; ++failure) {
+            auto bad = raw;
+            if (failure == 0) bad[7].fill(0);
+            if (failure == 1) for (int i = 0; i < ChannelCalibrationFrames; ++i) bad[7][i] = float(.1 * std::sin(i * 6.283185307179586 * 1000 / SampleRate));
+            if (failure == 2) bad[7][100] = 1;
+            if (failure == 3) for (int i = ChannelCalibrationFrames / 2; i < ChannelCalibrationFrames; ++i) bad[7][i] *= .5;
+            if (failure == 4) bad[7][100] = std::numeric_limits<float>::quiet_NaN();
+            if (failure == 5) {
+                quint32 random = 0x1234;
+                for (auto &v : bad[7]) { random ^= random << 13; random ^= random >> 17; random ^= random << 5; v = float((random / 4294967295.0 - .5) * .1); }
+            }
+            const auto failed = measureChannelCalibration(bad, geometry, request);
+            QVERIFY(!failed.valid); QVERIFY(!failed.values[7].accepted); QVERIFY(!failed.values[7].reason.isEmpty());
+        }
+        auto bad = raw; bad[7].fill(0); request.disabled[7] = true;
+        const auto masked = measureChannelCalibration(bad, geometry, request); QVERIFY(masked.valid); QVERIFY(masked.compatible(geometry, request.disabled));
+        QVERIFY(!masked.compatible(geometry, {}));
+        const auto wav = channelCalibrationTestWav(); QCOMPARE(wav.first(4), QByteArray("RIFF")); QCOMPARE(qFromLittleEndian<quint32>(wav.constData() + 24), 48000u);
+        QCOMPARE(wav.size(), 44 + 6 * 48000 * 2); QCOMPARE(qFromLittleEndian<qint16>(wav.constData() + 44), 0);
+    }
+    void physicalChannelLayoutUsesRealCoordinatesAndPersists()
+    {
+        const auto geometry = calibrationGeometry(); ChannelGrid grid; grid.resize(640, 360); grid.setGeometry(geometry); grid.setLayoutMode(1); grid.show();
+        PipelineSnapshot state; state.listening = true; state.lastPacketAgeMs = 0; state.latestHeader = "M128";
+        for (int ch = 0; ch < Channels; ++ch) state.quality[ch].rmsDb = -60 + ch * .3;
+        grid.setData(state, 0); QSignalSpy selected(&grid, &ChannelGrid::channelSelected);
+        QVERIFY(grid.channelPosition(15).x() > grid.channelPosition(0).x()); QVERIFY(grid.channelPosition(112).y() < grid.channelPosition(0).y());
+        for (int ch : {0, 15, 64, 127}) { QTest::mouseClick(&grid, Qt::LeftButton, Qt::NoModifier, grid.channelPosition(ch).toPoint()); QCOMPARE(selected.last()[0].toInt(), ch); }
+        const auto before = grid.channelPosition(127); grid.resize(800, 500); QVERIFY(grid.channelPosition(127) != before);
+        const auto fitted = grid.channelPosition(127);
+        QWheelEvent zoom(QPointF(400, 250), grid.mapToGlobal(QPoint(400, 250)), {}, QPoint(0, 240), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(&grid, &zoom); QVERIFY(grid.channelPosition(127) != fitted);
+        QTest::mouseDClick(&grid, Qt::LeftButton, Qt::NoModifier, QPoint(400, 250)); QCOMPARE(grid.channelPosition(127), fitted);
+        grid.setGeometry({}); const int calls = selected.size(); QTest::mouseClick(&grid, Qt::LeftButton, Qt::NoModifier, QPoint(300, 200)); QCOMPARE(selected.size(), calls);
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "MicArray", "MicArray128Tests"); settings.setValue("geometry", QJsonDocument(geometry.json()).toJson());
+        const auto directory = qEnvironmentVariable("M128_CHANNEL_CALIBRATION_SCREENSHOTS");
+        QFile physical(QStringLiteral(M128_TEST_ROOT "/geometry/geometry_pcb1_2026_10_08.json")); QVERIFY(physical.open(QIODevice::ReadOnly));
+        Geometry pcb; QString geometryError; QVERIFY2(Geometry::load(physical.readAll(), &pcb, &geometryError), qPrintable(geometryError));
+        settings.setValue("geometry", QJsonDocument(pcb.json()).toJson());
+        for (bool dark : {false, true}) {
+            settings.setValue("dark", dark); MainWindow window; window.resize(1120, 700); window.show();
+            auto *layout = window.findChild<QComboBox *>("channelLevelLayout"); QVERIFY(layout); layout->setCurrentIndex(1);
+            window.findChild<QTabWidget *>("mainPages")->setCurrentIndex(int(MainWindow::Page::Monitor)); QTest::qWait(100);
+            QCOMPARE(window.size(), QSize(1120, 700));
+            if (!directory.isEmpty()) QVERIFY(window.grab().save(directory + (dark ? "/physical-levels-dark.png" : "/physical-levels-light.png")));
+            window.findChild<QPushButton *>("channelCalibrationShortcut")->click();
+            QCOMPARE(window.findChild<QTabWidget *>("configurationTabs")->currentWidget()->objectName(), QStringLiteral("channelCalibrationPanel"));
+            auto *table = window.findChild<QTableWidget *>("channelCalibrationTable"); QCOMPARE(table->rowCount(), 128); QVERIFY(table->height() > 150);
+            QVERIFY(!window.findChild<QPushButton *>("channelCalibrationMeasure")->isEnabled());
+            QVERIFY(!window.findChild<QCheckBox *>("channelCalibrationEnabled")->isChecked());
+            QTest::qWait(100); if (!directory.isEmpty()) QVERIFY(window.grab().save(directory + (dark ? "/channel-calibration-dark.png" : "/channel-calibration-light.png")));
+        }
+        MainWindow restored; QCOMPARE(restored.findChild<QComboBox *>("channelLevelLayout")->currentIndex(), 1);
+    }
+    void channelCalibrationUdpWorkflowAndCancellation()
+    {
+        const auto audio = calibrationPcm(); const auto geometry = calibrationGeometry();
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "MicArray", "MicArray128Tests"); settings.setValue("geometry", QJsonDocument(geometry.json()).toJson());
+        MainWindow window; window.resize(1120, 700); window.show();
+        QUdpSocket sender, reservation; QVERIFY(sender.bind(QHostAddress::LocalHost, 0)); QVERIFY(reservation.bind(QHostAddress::LocalHost, 0));
+        const auto port = reservation.localPort(); reservation.close(); window.pipeline().start({"127.0.0.1", port, "127.0.0.1", sender.localPort()});
+        QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().snapshot().listening, 1000);
+        quint64 sequence = 0; quint32 epoch = 1;
+        auto send = [&] { for (int i = 0; i < 128; ++i) sender.writeDatagram(realCalibrationPacket(audio, sequence++, epoch), QHostAddress::LocalHost, port); };
+        QTimer stream; connect(&stream, &QTimer::timeout, &window, send); stream.start(8);
+        QString packetError; QVERIFY2(decodeDatagram(realCalibrationPacket(audio, 0), &packetError), qPrintable(packetError));
+        QTRY_VERIFY2_WITH_TIMEOUT(window.pipeline().snapshot().valid > 0, qPrintable([&] {
+            const auto s = window.pipeline().snapshot(); return QString("received %1 valid %2 rejected %3 invalid %4 queue %5 seq %6 sender %7 port %8: %9")
+                .arg(s.received).arg(s.valid).arg(s.rejectedSource).arg(s.invalid).arg(s.queued).arg(sequence).arg(sender.localPort()).arg(port).arg(s.error);
+        }()), 2000);
+        auto *prepared = window.findChild<QCheckBox *>("channelCalibrationPrepared"); prepared->setChecked(true);
+        window.findChild<QDoubleSpinBox *>("channelCalibrationSourceX")->setValue(.13);
+        window.findChild<QDoubleSpinBox *>("channelCalibrationSourceY")->setValue(-.08);
+        auto *measure = window.findChild<QPushButton *>("channelCalibrationMeasure");
+        QTRY_VERIFY_WITH_TIMEOUT(measure->isEnabled(), 1000); measure->click();
+        QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().snapshot().calibrationMeasurement.frames > 1000, 1000);
+        ++epoch;
+        QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().snapshot().calibrationMeasurement.stage == ChannelCalibrationMeasurement::Stage::Failed, 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(measure->isEnabled(), 1000); measure->click();
+        QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().snapshot().calibrationMeasurement.stage == ChannelCalibrationMeasurement::Stage::Ready, 10000);
+        auto *apply = window.findChild<QPushButton *>("channelCalibrationApply"); QTRY_VERIFY_WITH_TIMEOUT(apply->isEnabled(), 1000); apply->click();
+        auto *enabled = window.findChild<QCheckBox *>("channelCalibrationEnabled"); QVERIFY(enabled->isChecked());
+        QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().snapshot().calibratedLevelsAvailable, 1000);
+        const auto snapshot = window.pipeline().snapshot(); QVERIFY(snapshot.channelCalibrationApplied);
+        QVERIFY(snapshot.quality[0].rmsDb < snapshot.calibratedRmsDb[0] - 2.8);
+        QTemporaryDir recordingDirectory; QVERIFY(recordingDirectory.isValid());
+        RecordingSettings recordingSettings; recordingSettings.directory = recordingDirectory.path();
+        QVERIFY(window.pipeline().recorder().begin(recordingSettings));
+        QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().recorder().snapshot().frames > 100, 1000);
+        enabled->setChecked(false); QVERIFY(enabled->isChecked()); // Immediate guard, even before the next UI timer tick.
+        QString calibrationBlock; QVERIFY(!window.pipeline().beginChannelCalibration(calibrationRequest(), &calibrationBlock));
+        window.pipeline().recorder().finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!window.pipeline().recorder().snapshot().finishing, 2000);
+        const auto recorded = window.pipeline().recorder().snapshot(); QVERIFY(recorded.error.isEmpty());
+        QFile wav(recorded.directory + "/part0001_CH000.wav"), evidence(recorded.directory + "/packets.m128");
+        QVERIFY(wav.open(QIODevice::ReadOnly)); QVERIFY(evidence.open(QIODevice::ReadOnly));
+        const auto wavBytes = wav.read(47), packetBytes = evidence.read(67);
+        QCOMPARE(wavBytes.mid(44, 3), packetBytes.mid(64, 3)); // Raw recording is bit-identical despite +3 dB host compensation.
+        const auto directory = qEnvironmentVariable("M128_CHANNEL_CALIBRATION_SCREENSHOTS");
+        if (!directory.isEmpty()) {
+            window.findChild<QPushButton *>("channelCalibrationShortcut")->click(); QTest::qWait(100); QVERIFY(window.grab().save(directory + "/channel-calibration-live.png"));
+            window.findChild<QComboBox *>("channelLevelSource")->setCurrentIndex(1);
+            window.findChild<QComboBox *>("channelLevelLayout")->setCurrentIndex(1);
+            window.findChild<QTabWidget *>("mainPages")->setCurrentIndex(int(MainWindow::Page::Monitor)); QTest::qWait(100); QVERIFY(window.grab().save(directory + "/physical-levels-calibrated.png"));
+        }
+        ++epoch; QTRY_VERIFY_WITH_TIMEOUT(!enabled->isChecked(), 1000);
+        QVERIFY(!window.pipeline().snapshot().channelCalibrationApplied);
+        enabled->setChecked(true); QTRY_VERIFY_WITH_TIMEOUT(window.pipeline().snapshot().calibratedLevelsAvailable, 1000);
+        // UART acquisition changes synchronously bypass host coefficients before any command TX.
+        auto *serial = window.findChild<Sys3Panel *>(); QVERIFY(QMetaObject::invokeMethod(serial, "acquisitionWillChange", Qt::DirectConnection));
+        QVERIFY(!enabled->isChecked()); QVERIFY(!window.pipeline().snapshot().channelCalibrationApplied);
+        stream.stop(); window.pipeline().stop();
+        // Saved coefficients are recovered, but enabling them requires an operator check each launch.
+        MainWindow restored; QVERIFY(!restored.findChild<QCheckBox *>("channelCalibrationEnabled")->isChecked());
+        QVERIFY(restored.findChild<QCheckBox *>("channelCalibrationEnabled")->isEnabled());
+        restored.findChild<QCheckBox *>("channelCalibrationEnabled")->setChecked(true);
+        QTRY_VERIFY_WITH_TIMEOUT(restored.findChild<QLabel *>("channelCalibrationStatus")->text().contains(QStringLiteral("已应用")), 1000);
     }
     void channelMaskParsingIsAtomic()
     {

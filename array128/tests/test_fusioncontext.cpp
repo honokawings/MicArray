@@ -1,6 +1,8 @@
 #include "fusioncontext.h"
 
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QFile>
 #include <QTest>
 
 #include <array>
@@ -70,6 +72,51 @@ private slots:
         settings.geometry.microphones.removeLast();
         QVERIFY(!fusionDomainError(metadata, settings).isEmpty());
         QVERIFY(!fusionDomainError({}, matchingSettings()).isEmpty());
+    }
+
+    void pcbGeometryRejectsLegacyModelAndChannelPermutation()
+    {
+        QFile pcb(QFINDTESTDATA("../geometry/geometry_pcb1_2026_10_08.json"));
+        QVERIFY(pcb.open(QIODevice::ReadOnly));
+        auto settings = matchingSettings(); QString error;
+        QVERIFY2(Geometry::load(pcb.readAll(), &settings.geometry, &error), qPrintable(error));
+        const auto pcbMetadata = matchingMetadata(settings);
+        QVERIFY(fusionDomainError(pcbMetadata, settings).isEmpty());
+        QFile legacy(QFINDTESTDATA("../simulation/geometry_fermat_v5.json"));
+        QVERIFY(legacy.open(QIODevice::ReadOnly));
+        auto oldSettings = settings;
+        QVERIFY2(Geometry::load(legacy.readAll(), &oldSettings.geometry, &error), qPrintable(error));
+        QVERIFY(!fusionDomainError(matchingMetadata(oldSettings), settings).isEmpty());
+        for (int ch : {0, 17, 63, 127}) {
+            auto changed = settings;
+            changed.geometry.microphones[ch].xMeters += .000001;
+            QVERIFY2(!fusionDomainError(pcbMetadata, changed).isEmpty(), "Micrometre coordinate changes must not bypass geometry binding");
+        }
+        std::swap(settings.geometry.microphones[0], settings.geometry.microphones[127]);
+        QVERIFY(!fusionDomainError(pcbMetadata, settings).isEmpty());
+    }
+
+    void actualModelAcceptsRequestedHardwareGeometry()
+    {
+        const auto path = qEnvironmentVariable("M128_FUSION_GEOMETRY_PATH");
+        if (path.isEmpty()) QSKIP("Set M128_FUSION_GEOMETRY_PATH to require a specific physical-array model contract");
+        const auto directory = qEnvironmentVariable("M128_FUSION_MODEL_DIR");
+        QVERIFY2(!directory.isEmpty(), "Actual model directory is required with the geometry acceptance path");
+        QFile geometryFile(path), metadataFile(directory + "/fusion.json");
+        QVERIFY(geometryFile.open(QIODevice::ReadOnly)); QVERIFY(metadataFile.open(QIODevice::ReadOnly));
+        auto settings = matchingSettings(); QString error;
+        QVERIFY2(Geometry::load(geometryFile.readAll(), &settings.geometry, &error), qPrintable(error));
+        const auto metadata = QJsonDocument::fromJson(metadataFile.readAll()).object();
+        QVERIFY(metadata["geometry_channel_mapping_confirmed"].toBool());
+        QVERIFY(metadata["geometry_axis_mapping_confirmed"].toBool());
+        QVERIFY2(fusionDomainError(metadata, settings).isEmpty(), qPrintable(fusionDomainError(metadata, settings)));
+        for (int ch = 0; ch < 128; ++ch) {
+            auto changed = settings; changed.geometry.microphones[ch].yMeters += .000001;
+            QVERIFY2(!fusionDomainError(metadata, changed).isEmpty(), qPrintable(QString("Coordinate binding lost at CH%1").arg(ch)));
+        }
+        std::swap(settings.geometry.microphones[0], settings.geometry.microphones[127]);
+        QVERIFY(!fusionDomainError(metadata, settings).isEmpty());
+        qInfo() << "Actual model accepted all 128 hardware coordinates; all coordinate perturbations and channel permutation rejected";
     }
 
     void malformedOrNonfiniteGeometryFailsClosed()

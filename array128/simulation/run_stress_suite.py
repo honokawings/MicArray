@@ -136,6 +136,7 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--seed", type=int, default=MASTER_SEED)
     parser.add_argument("--limit-replicates", type=int, help="smoke tests only; omit for the formal plan")
+    parser.add_argument("--geometry", type=Path, help="explicit geometry; otherwise use the frozen training source when present")
     args = parser.parse_args()
     model, executable, output = args.model.resolve(), args.srp_exe.resolve(), args.output.resolve()
     metadata_path = model.with_suffix(".json")
@@ -144,14 +145,22 @@ def main() -> None:
         raise ValueError("model domain/hash differs from frozen metadata")
     if file_hash(executable) != metadata["srp_executable_sha256"]:
         raise ValueError("use the exact frozen C++ SRP producer from model provenance")
-    if canonical_hash(geometry_document()) != metadata["geometry_reference_hash"]:
+    training_provenance = metadata["training_configuration"]["dataset_provenance"]
+    geometry_path = args.geometry
+    if geometry_path is None and "geometry_source_file" in training_provenance:
+        geometry_path = args.prior_dataset / training_provenance["geometry_source_file"]
+    geometry = geometry_document(geometry_path) if geometry_path is not None else None
+    geometry_digest = file_hash(geometry_path) if geometry_path is not None else None
+    if geometry_digest is not None and geometry_digest != metadata["geometry_coordinates_source_sha256"]:
+        raise ValueError("geometry source changed from model training")
+    if canonical_hash(geometry if geometry is not None else geometry_document()) != metadata["geometry_reference_hash"]:
         raise ValueError("geometry changed from model training")
     if metadata["training_srp_grid"] != [72, 45] or metadata["training_srp_settings"] != {
             "max_sources": 4, "minimum_source_separation_deg": 4.0, "sound_speed_m_s": 343.0, "window_samples": 2048}:
         raise ValueError("unsupported SRP contract")
     prior = previous_data_audit(args.prior_dataset.resolve(), metadata)
     specs = make_plan(args.limit_replicates)
-    scenes = [make_challenge(spec, args.seed) for spec in specs]
+    scenes = [make_challenge(spec, args.seed, geometry, geometry_digest) for spec in specs]
     if output.exists():
         raise ValueError("output exists; preserve previous evidence")
     if shutil.disk_usage(output.parent).free < len(specs) * 1400000 + 200000000:
@@ -177,6 +186,8 @@ def main() -> None:
             "threshold_selection": "unchanged_from_prior_validation_only", "match_tolerance_deg": 2.0,
             "example_selection": "first case, first missed case, first false-positive case, first fully correct nonempty case per family",
             "scope": "New seeds; paired interventions, simulation only. No test-time tuning, training or physical acceptance."}
+    if geometry is not None:
+        plan.update(geometry_source_sha256=geometry_digest, geometry_reference_hash=canonical_hash(geometry))
     write_json(output / "plan.json", plan)  # Must exist BEFORE the first inference.
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4

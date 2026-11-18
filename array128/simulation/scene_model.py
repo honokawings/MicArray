@@ -2,7 +2,8 @@
 
 The renderer does not inspect whether an object is speaking. Acoustic truth is
 established before SRP, using source-to-microphone Euclidean distances. The
-geometry is a research template: its channel order is NOT confirmed PCB wiring.
+default geometry is a research template. Explicit PCB geometry is validated and
+carried through PCM synthesis and the actual C++ steering input together.
 """
 
 from __future__ import annotations
@@ -30,7 +31,37 @@ def seed_for(split: str, index: int, purpose: int, master_seed: int = 128202610)
                .generate_state(1, dtype=np.uint64)[0])
 
 
-def geometry_document() -> dict:
+def geometry_document(path: Path | None = None) -> dict:
+    if path is not None:
+        source = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if source.get("format") != "micarray128-geometry-v1" or source.get("units") != "m":
+            raise ValueError("geometry must use micarray128-geometry-v1 and metres")
+        points = source.get("microphones", [])
+        if not isinstance(points, list) or len(points) != CHANNELS:
+            raise ValueError("geometry must contain all 128 channels")
+        for point in points:
+            channel = point.get("channel")
+            if type(channel) is not int or channel not in range(CHANNELS):
+                raise ValueError("geometry channel must be an integer in 0..127")
+            for key in ("x", "y", "z"):
+                value = point.get(key)
+                if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 2:
+                    raise ValueError("geometry coordinates must be finite numbers within +/-2 metres")
+        points = sorted(points, key=lambda point: point["channel"])
+        if [point["channel"] for point in points] != list(range(CHANNELS)):
+            raise ValueError("geometry channels must be a bijection of 0..127")
+        xyz = np.asarray([[point[key] for key in ("x", "y", "z")] for point in points])
+        distances = np.linalg.norm(xyz[:, None] - xyz[None, :], axis=2)
+        if np.min(distances[np.triu_indices(CHANNELS, 1)]) < 1e-5:
+            raise ValueError("geometry has duplicate microphone positions")
+        singular = np.linalg.svd(xyz - xyz.mean(axis=0), compute_uv=False)
+        if singular[1] < 1e-5:
+            raise ValueError("geometry is collinear; two-dimensional localization is unobservable")
+        result = {"format": source["format"], "units": "m", "name": source.get("name", ""),
+                  "microphones": [{key: point[key] for key in ("channel", "x", "y", "z")} for point in points]}
+        if "metadata" in source:
+            result["metadata"] = source["metadata"]
+        return result
     source = json.loads(Path(__file__).with_name("fermat_v5_coordinates.json").read_text(encoding="utf-8"))
     if source["candidate_hash"] != GEOMETRY_CANDIDATE:
         raise ValueError("unexpected geometry candidate")
@@ -89,7 +120,8 @@ def project(vector: np.ndarray, camera: dict) -> tuple[float, float]:
 
 
 def make_scene(split: str, index: int, master_seed: int = 128202610,
-               active_count: int | None = None, difficulty: str = "mixed") -> dict:
+               active_count: int | None = None, difficulty: str = "mixed",
+               geometry: dict | None = None, geometry_source_sha256: str | None = None) -> dict:
     """Scene and waveform random streams are independent and split-isolated."""
     scenario_seed = seed_for(split, index, 0, master_seed)
     waveform_seed = seed_for(split, index, 1, master_seed)
@@ -172,7 +204,7 @@ def make_scene(split: str, index: int, master_seed: int = 128202610,
             reflections.append({"source_id": item["source_id"], "azimuth_deg": az,
                                 "elevation_deg": el, "extra_delay_s": float(rng.uniform(.002, .02)),
                                 "gain": float(rng.uniform(.06, .25)), "reflection_index": reflection_index})
-    return {
+    scene = {
         "format": "micarray128-simulation-scene-v1", "scene_id": f"{split}-{index:06d}",
         "split": split, "index": index, "scenarioSeed": scenario_seed,
         "waveformSeed": waveform_seed, "master_seed": master_seed, "camera": camera,
@@ -187,6 +219,11 @@ def make_scene(split: str, index: int, master_seed: int = 128202610,
         "propagation": "spherical-distance direct paths + statistical far-field specular reflections",
         "visual_domain": "procedural synthetic people/speakers, NOT real-camera semantic validation",
     }
+    if geometry is not None:
+        scene.update(geometry=geometry, geometry_candidate=canonical_hash(geometry),
+                     geometry_source_sha256=geometry_source_sha256,
+                     geometry_channel_mapping_confirmed=geometry.get("metadata", {}).get("channel_mapping_confirmed") is True)
+    return scene
 
 
 def render_rgb(scene: dict) -> np.ndarray:
@@ -235,7 +272,7 @@ def synthesize_audio(scene: dict, points: np.ndarray | None = None,
     propagated using its Euclidean distance to each mic. It is not made from
     steering code, SRP output, labels drawn from a peak, or image luminance.
     """
-    points = geometry_points() if points is None else np.asarray(points, dtype=np.float64)
+    points = geometry_points(scene.get("geometry")) if points is None else np.asarray(points, dtype=np.float64)
     if points.shape != (CHANNELS, 3) or not np.isfinite(points).all():
         raise ValueError("expected finite 128x3 geometry")
     length = max(8192, 4 * num_samples)
@@ -289,7 +326,7 @@ def scene_input(scene: dict, pcm_path: str, columns: int = 72, rows: int = 45) -
         "format": "micarray128-srp-input-v1", "scene_id": scene["scene_id"],
         "pcm": {"path": pcm_path, "format": "f32le-interleaved", "channels": CHANNELS,
                 "sample_rate": SAMPLE_RATE, "frames": FRAME_COUNT},
-        "geometry": geometry_document(), "camera": scene["camera"],
+        "geometry": scene["geometry"] if "geometry" in scene else geometry_document(), "camera": scene["camera"],
         "disabled_channels": scene["disabled_channels"], "grid": {"columns": columns, "rows": rows},
         "sound_speed_m_s": scene["steering_sound_speed_m_s"], "confidence_threshold": .35,
         "max_sources": 4, "minimum_source_separation_deg": 4.0,

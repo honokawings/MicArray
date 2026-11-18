@@ -324,6 +324,51 @@ function Get-FusionPackage {
     $modelHash = (Get-Sha256 $modelPath).ToLowerInvariant()
     if ($metadata.model_sha256 -isnot [string] -or $metadata.model_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or $modelHash -cne $metadata.model_sha256.ToLowerInvariant()) { throw 'Fusion model SHA-256 does not match fusion.json.' }
     Assert-OnnxContract $modelPath
+    $geometryCopy = $null
+    if ($null -ne $metadata.geometry_channel_mapping_confirmed -and $metadata.geometry_channel_mapping_confirmed -isnot [bool]) {
+        throw 'Geometry channel mapping confirmation must be a JSON boolean.'
+    }
+    if ($metadata.geometry_channel_mapping_confirmed -eq $true) {
+        $geometryName = $metadata.geometry_coordinates_source_name
+        if ($geometryName -isnot [string] -or $geometryName -notmatch '^[A-Za-z0-9_.-]+\.json$') {
+            throw 'Confirmed geometry requires a plain JSON source filename inside the model directory.'
+        }
+        $geometryPath = Join-Path $modelRoot $geometryName
+        if (-not (Test-Path -LiteralPath $geometryPath -PathType Leaf) -or (Get-Item -LiteralPath $geometryPath).Length -gt 1MB) {
+            throw 'Confirmed geometry source is missing or exceeds 1 MiB.'
+        }
+        if ((Get-Sha256 $geometryPath).ToLowerInvariant() -cne $metadata.geometry_coordinates_source_sha256.ToLowerInvariant()) {
+            throw 'Confirmed geometry source SHA-256 differs from model metadata.'
+        }
+        $geometry = Get-Content -LiteralPath $geometryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($geometry.format -cne 'micarray128-geometry-v1' -or $geometry.units -cne 'm' -or @($geometry.microphones).Count -ne 128 -or
+            $geometry.metadata.channel_mapping_confirmed -isnot [bool] -or -not $geometry.metadata.channel_mapping_confirmed -or
+            $geometry.metadata.axis_mapping_confirmed -isnot [bool] -or -not $geometry.metadata.axis_mapping_confirmed -or
+            $metadata.geometry_axis_mapping_confirmed -isnot [bool] -or -not $metadata.geometry_axis_mapping_confirmed) {
+            throw 'Confirmed geometry requires 128 metre coordinates and explicit channel/axis confirmations.'
+        }
+        $geometrySeen = New-Object 'bool[]' 128
+        foreach ($point in $geometry.microphones) {
+            $channel = $point.channel
+            if ($channel -isnot [ValueType] -or $channel -is [bool] -or [double]::IsNaN([double]$channel) -or
+                [double]::IsInfinity([double]$channel) -or $channel -lt 0 -or $channel -gt 127 -or
+                [Math]::Floor([double]$channel) -ne [double]$channel -or $geometrySeen[[int]$channel]) {
+                throw 'Confirmed geometry channel numbering must contain 0..127 exactly once.'
+            }
+            $geometrySeen[[int]$channel] = $true
+            $axisIndex = 0
+            foreach ($axis in @('x', 'y', 'z')) {
+                $value = $point.$axis
+                if ($value -isnot [ValueType] -or $value -is [bool] -or [double]::IsNaN([double]$value) -or
+                    [double]::IsInfinity([double]$value) -or
+                    [Math]::Abs([double]$value - [double]$metadata.geometry_coordinates_m[[int]$channel][$axisIndex]) -gt 1e-12) {
+                    throw 'Confirmed geometry coordinates differ from the trained model.'
+                }
+                ++$axisIndex
+            }
+        }
+        $geometryCopy = [pscustomobject]@{ Source = $geometryPath; Destination = 'geometry/geometry.json' }
+    }
     # Only explicit flat or official release lib/ layouts are accepted. There
     # is no recursive discovery, PATH search, virtualenv scan or DLL execution.
     $flatRuntime = Join-Path $runtimeRoot 'onnxruntime.dll'; $officialRuntime = Join-Path $runtimeRoot 'lib/onnxruntime.dll'
@@ -348,6 +393,7 @@ function Get-FusionPackage {
         [pscustomobject]@{ Source = $yoloLicense; Destination = 'licenses/yolox/LICENSE' },
         [pscustomobject]@{ Source = $yoloNotice; Destination = 'licenses/yolox/THIRD_PARTY.md' }
     )
+    if ($geometryCopy) { $copies += $geometryCopy }
     $sharedProvider = Join-Path (Split-Path -Parent $runtimePath) 'onnxruntime_providers_shared.dll'
     if (Test-Path -LiteralPath $sharedProvider -PathType Leaf) {
         $sharedInfo = Assert-X64Runtime $sharedProvider
@@ -361,6 +407,7 @@ function Get-FusionPackage {
     }
     return [pscustomobject]@{
         Plan = [ordered]@{ Enabled = $true; Domain = 'simulation_only'; ModelSHA256 = $modelHash; RuntimeVersion = $runtimeVersion
+            GeometryFile = if ($geometryCopy) { $geometryCopy.Destination } else { $null }
             TrainingSrpGrid = @(72, 45); TrainingSrpSettings = $expectedSrp
             Files = @($copies | ForEach-Object { $_.Destination }); Capability = 'EXPERIMENTAL SIMULATION ONLY. Real-world semantics, hardware mapping and physical super-resolution are not certified.'
             Prerequisite = 'Microsoft Visual C++ 2015-2022 (or newer compatible) x64 Redistributable is required for ONNX Runtime. It is not downloaded, installed or copied from the system by this script.'
@@ -514,6 +561,27 @@ try {
         Copy-Item -LiteralPath $copy.Source -Destination $destination
         if ((Get-Sha256 $destination) -ne $copy.SHA256) { throw 'Fusion package copy failed its SHA-256 verification.' }
     }
+    if ($fusionPackage.Plan.Enabled -and $fusionPackage.Plan.GeometryFile) {
+        Write-Host '==> Verify actual packaged application, hardware geometry and real ONNX inference'
+        $packageVerificationPath = $env:PATH
+        try {
+            # Only deployed files and Windows prerequisites may satisfy native
+            # imports. This mode uses QCoreApplication, no camera/socket/UI or
+            # platform plugin, and never writes operator preferences.
+            $env:PATH = $packagePath + ';' + (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
+            $verificationReport = Join-Path $packagePath 'FUSION-VERIFY.json'
+            # PowerShell may return immediately from a WIN32 subsystem EXE and
+            # leave LASTEXITCODE unchanged. Explicitly wait for this GUI binary
+            # even though the selected mode uses no windows or hardware.
+            $verificationProcess = Start-Process -FilePath (Join-Path $packagePath "$appName.exe") `
+                -ArgumentList @('--verify-fusion-package', ('"' + $verificationReport + '"')) `
+                -WindowStyle Hidden -Wait -PassThru
+            if ($verificationProcess.ExitCode -ne 0) { throw "Packaged application verification failed (exit $($verificationProcess.ExitCode))." }
+            if (-not (Test-Path -LiteralPath $verificationReport -PathType Leaf)) { throw 'Packaged application did not produce its verification report.' }
+            $verification = Get-Content -LiteralPath $verificationReport -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($verification.passed -isnot [bool] -or -not $verification.passed) { throw 'Packaged application model/runtime/geometry verification failed.' }
+        } finally { $env:PATH = $packageVerificationPath }
+    }
     $testStatus = if ($SkipTests) { 'SKIPPED (caller requested -SkipTests)' } else { 'PASSED (all variant CTest targets)' }
     $manifest = @("$appName Release Package", "Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')",
         "Variant: $Variant", "Configuration: $Configuration", "SourceDir: $sourcePath", "BuildDir: $buildPath",
@@ -538,6 +606,11 @@ try {
                 $fusionPackage.Plan.Prerequisite,
                 'If ONNX Runtime cannot load, verify this prerequisite and all DLLs; SRP remains available without neural fusion.',
                 'Licenses: licenses/yolox (Apache-2.0); licenses/onnxruntime (MIT and ThirdPartyNotices).')
+            if ($fusionPackage.Plan.GeometryFile) {
+                $manifest += @("Operator-confirmed mechanical geometry: $($fusionPackage.Plan.GeometryFile).",
+                    'Import manually when required; existing geometry/settings are never overwritten. Electrical/acoustic acceptance remains separate.',
+                    'Packaged EXE load/inference and geometry-guard verification: FUSION-VERIFY.json (synthetic input, not an accuracy test).')
+            }
             $fusionPackage.Plan | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $packagePath 'FUSION-PACKAGE.json') -Encoding UTF8
         } else {
             $manifest += @('', 'No neural model or ONNX Runtime is included. SRP localization remains available.',

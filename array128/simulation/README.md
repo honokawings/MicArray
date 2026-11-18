@@ -12,6 +12,12 @@
 原文件 SHA-256 为 `249a2191fa8bb2f7b8ca2a088af23d77d489c4ad86b3aac94e4ba26356435a12`。
 最小间距 17.733398467 mm。设计序号尚未证明对应 FPGA CH，禁止自动用于实际设备或视作制造布线表。
 
+真实 PCB1 坐标为 `array128/geometry/geometry_pcb1_2026_10_08.json`，通道顺序由操作员确认
+`U1–U128 → CH0–CH127`，保留原始 XY 原点、Z=0，不自动居中或换轴。
+`generate_dataset.py --geometry <json>` 使用显式坐标进行传播合成及真实 C++ SRP；源 JSON 原样
+冻结为数据目录的 `geometry.json`，另记录源 SHA-256、规范化几何散列及确认状态。默认不传
+`--geometry` 时仍使用旧研究模板，避免改变历史实验的可复现性。
+
 面阵位于 xy 平面，朝 +z；+x 向右，+y 向上。此工具使用上位机的球面方位/俯仰：
 `[sin(az)cos(el), sin(el), cos(az)cos(el)]`，与研究项目的独立 H/V 正切角定义有别。
 摄像机采用针孔投影，含中心方位、俯仰和 roll，真值为连续的发声点投影，不是边框中心或 SRP 峰。
@@ -31,6 +37,17 @@ $simulationPython = './build-array128/fusion-env/Scripts/python.exe'
 & $simulationPython -B -m unittest discover -s array128/simulation -p 'test_*.py' -v
 & $simulationPython -B array128/simulation/audit_dataset.py --dataset build-array128/av-data-001 --output build-array128/av-data-audit-001.json
 ```
+
+PCB1 新实验应使用新目录，例如：
+
+```powershell
+& $simulationPython -B array128/simulation/generate_dataset.py --srp-exe build-array128/m128_srp_export.exe --geometry array128/geometry/geometry_pcb1_2026_10_08.json --output build-array128/pcb1-new/dataset --seed 12820261022 --train 2000 --val 300 --test 300
+& $simulationPython -B array128/simulation/audit_dataset.py --dataset build-array128/pcb1-new/dataset --exclude-dataset build-array128/av-data-20261002-03 --regenerate 15 --output build-array128/pcb1-new/audit.json
+```
+
+`--exclude-dataset` 可重复指定，除本次分割隔离外，还检查与迁移权重旧数据的种子及 RGB/PCM
+内容散列无重叠。审计同时逐场景核对物理真值、实际 SRP 输入及冻结的几何来源，不能用修改
+标签/元数据绕过真实传播坐标的匹配。
 
 仅缺少评价依赖时，可在已满足 NumPy/Pillow 版本的隔离环境中执行
 `& $simulationPython -m pip install scipy==1.18.0`。SciPy 的 `linear_sum_assignment`
@@ -90,6 +107,12 @@ python array128/simulation/evaluate.py --dataset build-array128/av-data-001 --pr
 近邻超分辨另采用严格判据：两目标各自误差不超过 `min(2°, 真实间隔/3)`，预测点间隔至少为
 真实间隔的一半，防止把同一个点重复输出两次、恰好都落入 2°匹配窗而误称双源分辨。
 
+真实几何适配实验可在训练前写入 `verification-plan.json`，冻结数据数量/种子、训练轮次、
+球面匹配容差及精确率/召回率/角误差/静默虚警上限。`verify_adaptation.py` 在所有独立评价与
+压力场景完成后核对计划、模型/元数据/数据清单散列、完整测试样本集合、阈值来源和分割审计，
+输出机器可读通过/失败结果；目标未达到时返回非零，不自动降低标准，也不将压力组混入常规
+准确率。此报告不代替 C++ 数值对照、部署自检或真实声学验收。
+
 ## 冻结模型的新场景压力测试
 
 `run_stress_suite.py` 不训练模型、不挑选新阈值；在第一次推理前写入固定 `plan.json`，
@@ -123,6 +146,8 @@ python array128/simulation/evaluate.py --dataset build-array128/av-data-001 --pr
 
 采用训练时冻结的真实 C++ SRP 导出器并核对 SHA-256；源文件、模型和元数据也记录散列，
 运行期间变化立即判失败。与原 train/val/test 的场景/波形种子及 RGB/PCM 散列检查隔离。
+真实坐标数据集会自动提供冻结几何，也可显式传入 `--geometry`，两种情况下均要求源文件
+散列和规范化几何散列与模型一致；扇区坏通道根据这张真实表选择，不再套用 Fermat 索引布局。
 每个场景保留 PCM、原始 RGB、纯数值 SRP、网络原始输出、预测与物理真值，完整批次约需
 0.8 GiB 磁盘。目录须不存在，旧证据不覆盖。`--limit-replicates 1 --seed 12820261004`
 可跑不同种子的小批流程自检，不作正式效果结论。
@@ -134,6 +159,9 @@ python array128/simulation/evaluate.py --dataset build-array128/av-data-001 --pr
 严格近邻率提供 Wilson 95% 区间；误差分位数只针对正确匹配项。
 
 ## 变更记录
+
+- 2026-10-22：增加显式真实 PCB 坐标的数据生成、传播/SRP/导出同源绑定、源文件冻结、
+  迁移旧数据排除审计及真实几何压力测试；验证/测试集不使用训练时视觉增强。
 
 - 2026-10-03：增加冻结模型的 9 类、43 档、628 样本配对压力测试；保留原始与门控后指标、
   弱源召回、近邻置信区间和完整输入/输出证据，生成中文 HTML/PNG 报告；新增 15 项回归。

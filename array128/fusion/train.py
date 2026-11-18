@@ -49,6 +49,7 @@ def main():
     parser.add_argument("--seed", type=int, default=20261002)
     parser.add_argument("--learning-rate", type=float, default=0.001)
     parser.add_argument("--resume")
+    parser.add_argument("--augment-visual", action="store_true", help="training-only brightness/contrast/blur/occlusion; no geometric transforms")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1 or args.threads < 1:
         parser.error("Epochs, batch size and CPU threads must be positive")
@@ -61,7 +62,7 @@ def main():
     if (output / "training.json").exists():
         raise ValueError("Refusing to overwrite an existing training run; choose a new output")
     dataset_provenance = validate_dataset(args.dataset)
-    training = FusionDataset(args.dataset, "train")
+    training = FusionDataset(args.dataset, "train", augment=args.augment_visual, augmentation_seed=args.seed)
     validation = FusionDataset(args.dataset, "val")
     if set(training.files) & set(validation.files):
         raise ValueError("Training and validation samples overlap")
@@ -69,10 +70,15 @@ def main():
                         num_workers=0, collate_fn=collate)
     val_loader = DataLoader(validation, batch_size=args.batch_size, collate_fn=collate)
     model = FusionYoloXNano()
+    initialization = {"method": "random_initialization"}
     if args.resume:
         if (Path(args.resume).parent / "NOT_FOR_PERFORMANCE.txt").exists():
             raise ValueError("Rejected development/interface-only weights cannot initialize a release training run")
-        model.load_state_dict(torch.load(args.resume, map_location="cpu", weights_only=True)["model"])
+        initial_checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        model.load_state_dict(initial_checkpoint["model"])
+        initialization = {"method": "weights_only_transfer_new_optimizer", "source_sha256": hashlib.sha256(Path(args.resume).read_bytes()).hexdigest(),
+                          "source_epoch": initial_checkpoint.get("epoch"),
+                          "source_geometry_hash": initial_checkpoint.get("configuration", {}).get("dataset_provenance", {}).get("geometryHash")}
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.learning_rate * 0.05)
     history, best = [], None
@@ -81,6 +87,7 @@ def main():
                                  "train_samples": len(training), "val_samples": len(validation),
                                  "test_samples_used_for_training_or_selection": 0,
                                  "domain": "simulation_only", "parameters": sum(p.numel() for p in model.parameters()),
+                                 "initialization": initialization,
                                  "dataset_provenance": dataset_provenance,
                                  "training_source_sha256": {
                                      name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()

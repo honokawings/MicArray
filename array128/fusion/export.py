@@ -13,10 +13,28 @@ import torch
 
 from .data import FusionDataset, validate_dataset
 from .model import FusionYoloXNano, HEIGHT, OUTPUT_LAYOUT, WIDTH
+from ..simulation.scene_model import canonical_hash, geometry_document
 
 
 def geometry_metadata(dataset, provenance):
     """Bind model coordinates to the exact channel-ordered training geometry."""
+    if "geometry_source_file" in provenance:
+        root = Path(dataset).resolve()
+        path = (root / provenance["geometry_source_file"]).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Geometry source must remain inside the training dataset")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != provenance.get("geometry_source_sha256"):
+            raise ValueError("Geometry coordinate source differs from the training dataset")
+        geometry = geometry_document(path)
+        if canonical_hash(geometry) != provenance.get("geometryHash"):
+            raise ValueError("Geometry content differs from the training dataset")
+        return {"geometry_coordinates_m": [[point[key] for key in ("x", "y", "z")] for point in geometry["microphones"]],
+                "geometry_coordinates_source_sha256": digest,
+                "geometry_coordinates_source_name": path.name,
+                "geometry_candidate_hash": canonical_hash(geometry),
+                "geometry_channel_mapping_confirmed": geometry.get("metadata", {}).get("channel_mapping_confirmed") is True,
+                "geometry_axis_mapping_confirmed": geometry.get("metadata", {}).get("axis_mapping_confirmed") is True}
     filename = "fermat_v5_coordinates.json"
     path = Path(dataset) / filename
     if not path.exists():
@@ -40,7 +58,7 @@ def geometry_metadata(dataset, provenance):
             "geometry_channel_mapping_confirmed": False}
 
 
-def srp_settings_metadata(dataset):
+def srp_settings_metadata(dataset, coordinates=None):
     """Read frozen training inputs, never test labels, to bind SRP preprocessing."""
     root = Path(dataset).resolve()
     manifest = (root / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
@@ -57,6 +75,12 @@ def srp_settings_metadata(dataset):
             raise ValueError("Frozen SRP input path must stay inside the dataset")
         data = path.read_bytes()
         document = json.loads(data)
+        if coordinates is not None:
+            points = sorted(document["geometry"]["microphones"], key=lambda point: point["channel"])
+            actual = [[point[key] for key in ("x", "y", "z")] for point in points]
+            if ([point["channel"] for point in points] != list(range(128))
+                    or not np.array_equal(np.asarray(actual), np.asarray(coordinates))):
+                raise ValueError("Actual training SRP input geometry differs from the model coordinates")
         settings = {"max_sources": document["max_sources"],
                     "minimum_source_separation_deg": document["minimum_source_separation_deg"],
                     "sound_speed_m_s": document["sound_speed_m_s"],
@@ -95,7 +119,7 @@ def main():
         if provenance.get(key) != current[key]:
             raise ValueError("Export dataset differs from the checkpoint's training dataset")
     geometry = geometry_metadata(args.dataset, provenance)
-    srp_settings = srp_settings_metadata(args.dataset)
+    srp_settings = srp_settings_metadata(args.dataset, geometry["geometry_coordinates_m"])
     model = FusionYoloXNano().eval()
     model.load_state_dict(checkpoint["model"])
     output = Path(args.output)
@@ -167,6 +191,10 @@ def main():
                         "Sub-grid regression is implemented; improved physical resolution requires independent evaluation"],
     } | geometry | srp_settings
     (output / "fusion.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    if "geometry_source_file" in provenance:
+        geometry_bytes = (Path(args.dataset) / provenance["geometry_source_file"]).read_bytes()
+        with (output / geometry["geometry_coordinates_source_name"]).open("xb") as handle:
+            handle.write(geometry_bytes)
     print(json.dumps({"model": str(model_path), "sha256": metadata["model_sha256"],
                       "equivalence_samples": len(comparisons), "cpu_ms_median": metadata["onnx_cpu_ms_median"]}), flush=True)
 

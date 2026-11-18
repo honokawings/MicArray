@@ -27,6 +27,7 @@ public:
     bool acquisitionChangePending() const;
 signals:
     void aboutToReset();
+    void acquisitionWillChange();
 private:
     void refresh();
     void refreshPorts();

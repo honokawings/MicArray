@@ -204,6 +204,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     connect(fullscreen, &QPushButton::clicked, this, [this] { if (isFullScreen()) showNormal(); else showFullScreen(); });
     connect(new QShortcut(QKeySequence(Qt::Key_Escape), this), &QShortcut::activated, this, [this] { if (isFullScreen()) showNormal(); });
     loadSettings();
+    connect(m_serial, &Sys3Panel::acquisitionWillChange, this, [this] {
+        m_pipeline.cancelChannelCalibration();
+        if (m_channelCalEnabled->isChecked()) {
+            m_channelCalEnabled->setChecked(false);
+            showError(QStringLiteral("串口采集配置即将改变，通道补偿已旁路；请核对或重新校准后再启用。"));
+        }
+    });
     updateGeometryTable();
     updateCalibrationTable();
     m_loading = false; applySettings();
@@ -265,12 +272,23 @@ QWidget *MainWindow::buildMonitorPage()
     m_monitorView = new FieldView; split->addWidget(m_monitorView);
     auto *levels = new QWidget; auto *levelLayout = new QVBoxLayout(levels);
     levelLayout->setContentsMargins(0, 0, 0, 0); levelLayout->setSpacing(4);
-    levelLayout->addWidget(label(QStringLiteral("通道电平 · RMS (dBFS) · 索引排列")));
+    auto *levelControls = new QHBoxLayout;
+    m_channelLayout = new NoWheelCombo; m_channelLayout->setObjectName("channelLevelLayout");
+    m_channelLayout->addItems({QStringLiteral("索引排列"), QStringLiteral("实际几何 XY"), QStringLiteral("实际几何 XZ"), QStringLiteral("实际几何 YZ")});
+    m_channelLayout->setToolTip(QStringLiteral("读取已导入坐标并等比例投影，+X 右、+Y 上；不推测阵列几何。滚轮缩放、中键平移、双击复位；悬停查看通道电平和 XYZ。可切换投影检查非共面阵列。"));
+    m_channelLevelSource = new NoWheelCombo; m_channelLevelSource->setObjectName("channelLevelSource");
+    m_channelLevelSource->addItems({QStringLiteral("原始电平"), QStringLiteral("校准后电平")});
+    auto *calibrate = new QPushButton(QStringLiteral("通道校准")); calibrate->setObjectName("channelCalibrationShortcut");
+    levelControls->addWidget(m_channelLayout); levelControls->addWidget(m_channelLevelSource); levelControls->addStretch(); levelControls->addWidget(calibrate);
+    levelLayout->addLayout(levelControls);
     m_channelGrid = new ChannelGrid; levelLayout->addWidget(m_channelGrid, 1); split->addWidget(levels);
     split->setSizes({600, 640}); layout->addWidget(split, 3);
     auto *plots = new QHBoxLayout; m_wave = new WaveView; m_spectrum = new WaveView; m_spectrum->setSpectrum(true);
     plots->addWidget(m_wave); plots->addWidget(m_spectrum); layout->addLayout(plots, 1);
     connect(m_channelGrid, &ChannelGrid::channelSelected, m_monitorChannel, &QSpinBox::setValue);
+    connect(m_channelLayout, &QComboBox::currentIndexChanged, this, [this](int mode) { m_channelGrid->setLayoutMode(mode); if (!m_loading) saveSettings(); });
+    connect(m_channelLevelSource, &QComboBox::currentIndexChanged, this, [this](int mode) { m_channelGrid->setCalibratedLevels(mode == 1); if (!m_loading) saveSettings(); });
+    connect(calibrate, &QPushButton::clicked, this, [this] { navigate(Page::Configuration); m_configTabs->setCurrentWidget(m_channelCalTable->parentWidget()); });
     for (auto *spin : {m_monitorChannel, m_bufferMs}) connect(spin, &QSpinBox::valueChanged, this, &MainWindow::applySettings);
     connect(m_monitorGain, &QDoubleSpinBox::valueChanged, this, &MainWindow::applySettings);
     connect(m_monitorSource, &QComboBox::currentIndexChanged, this, &MainWindow::applySettings);
@@ -656,6 +674,7 @@ QWidget *MainWindow::buildGeometryPage()
     for (int r = 0; r < rows.size(); ++r) for (int c = 0; c < 3; ++c) { auto *item = new QTableWidgetItem(rows[r][c]); item->setToolTip(rows[r][c]); specTable->setItem(r, c, item); }
     specTable->resizeRowsToContents(); specLayout->addWidget(specTable, 1);
     m_configTabs->addTab(specifications, QStringLiteral("硬件规格"));
+    m_configTabs->addTab(buildChannelCalibrationPanel(), QStringLiteral("通道校准"));
     return page;
 }
 
@@ -730,9 +749,23 @@ void MainWindow::applySettings()
 {
     if (m_loading) return;
     const auto previous = m_processing;
+    const auto recordingState = m_pipeline.recorder().snapshot();
+    if ((recordingState.active || recordingState.finishing) && previous.channelCalibrationRun == m_pipeline.snapshot().runs
+        && (m_channelCalEnabled->isChecked() != previous.channelCalibrationEnabled || m_channelProfile != previous.channelCalibration)) {
+        const QSignalBlocker block(m_channelCalEnabled); m_channelCalEnabled->setChecked(previous.channelCalibrationEnabled); m_channelProfile = previous.channelCalibration;
+        showError(QStringLiteral("录制或写盘期间不能改变通道校准，请先停止录制。"));
+    }
+    if (m_monitorEnabled->isChecked() && m_pipeline.snapshot().calibrationMeasurement.busy()) m_pipeline.cancelChannelCalibration();
     m_processing.localization = m_localEnabled->isChecked(); m_processing.confidenceThreshold = m_threshold->value();
     m_processing.soundSpeed = m_soundSpeed->value(); m_processing.gridColumns = m_gridColumns->value(); m_processing.gridRows = m_gridRows->value();
     m_processing.disabledChannels = m_channelMask->mask();
+    if (m_channelCalEnabled->isChecked() && (!m_channelProfile.compatible(m_processing.geometry, m_processing.disabledChannels) || m_channelCalibrationRun != m_pipeline.snapshot().runs)) {
+        const QSignalBlocker blocker(m_channelCalEnabled); m_channelCalEnabled->setChecked(false);
+        showError(QStringLiteral("坐标或启用通道与校准文件不匹配，主机补偿已旁路；请重新测量或载入匹配文件。"));
+    }
+    m_processing.channelCalibration = m_channelProfile; m_processing.channelCalibrationEnabled = m_channelCalEnabled->isChecked();
+    m_processing.channelCalibrationRun = m_channelCalibrationRun;
+    m_channelGrid->setGeometry(m_processing.geometry);
     m_processing.maxSources = m_maxSources->value(); m_processing.minimumSourceSeparationDegrees = m_sourceSeparation->value();
     const int disabledCount = int(std::count(m_processing.disabledChannels.cbegin(), m_processing.disabledChannels.cend(), true));
     m_maskStatus->setText(QStringLiteral("启用 %1 / 128 路").arg(128 - disabledCount));
@@ -821,6 +854,15 @@ void MainWindow::loadSettings()
     }
     m_recordSource->setCurrentIndex(std::clamp(m_store.value("record/source", 0).toInt(), 0, 1));
     populateRecordingTracks();
+    m_channelLayout->setCurrentIndex(std::clamp(m_store.value("monitor/levelLayout", 0).toInt(), 0, 3));
+    m_channelLevelSource->setCurrentIndex(std::clamp(m_store.value("monitor/levelSource", 0).toInt(), 0, 1));
+    const auto channelProfile = m_store.value("channelCalibration/profile").toByteArray();
+    if (!channelProfile.isEmpty()) {
+        if (ChannelCalibrationProfile::load(channelProfile, &m_channelProfile, &error)) m_displayedChannelProfile = m_channelProfile;
+        else showError(QStringLiteral("已保存的通道校准损坏，已保持旁路：") + error);
+    }
+    // A saved calibration cannot prove the same FPGA settings/microphones are still present.
+    m_channelCalEnabled->setChecked(false);
 }
 
 void MainWindow::saveSettings()
@@ -843,6 +885,8 @@ void MainWindow::saveSettings()
     m_store.setValue("dsp/lowHz", m_lowHz->value()); m_store.setValue("dsp/highHz", m_highHz->value());
     QVariantList order; for (int i = 0; i < m_order->count(); ++i) order.append(m_order->item(i)->data(Qt::UserRole)); m_store.setValue("dsp/order", order);
     m_store.setValue("monitor/channel", m_monitorChannel->value()); m_store.setValue("monitor/buffer", m_bufferMs->value()); m_store.setValue("monitor/gain", m_monitorGain->value());
+    m_store.setValue("monitor/levelLayout", m_channelLayout->currentIndex()); m_store.setValue("monitor/levelSource", m_channelLevelSource->currentIndex());
+    if (m_channelProfile.valid) m_store.setValue("channelCalibration/profile", QJsonDocument(m_channelProfile.json()).toJson(QJsonDocument::Compact));
     for (int i = 0; i < 5; ++i) m_store.setValue(QString("camera/%1").arg(i), m_cameraValues[i]->value());
     for (int i = 0; i < 6; ++i) m_store.setValue(QString("direction/%1").arg(i), m_directionValues[i]->value());
     m_store.setValue("record/directory", m_recordDirectory->text()); m_store.setValue("record/layout", m_recordLayout->currentIndex());
@@ -866,6 +910,7 @@ void MainWindow::startReceiving()
         navigate(Page::Configuration); m_configTabs->setCurrentIndex(0); return;
     }
     m_lastError.clear(); m_notice->hide();
+    if (m_channelCalEnabled->isChecked()) m_channelCalEnabled->setChecked(false);
     applySettings();
     m_pipeline.start({m_bind->text(), quint16(m_port->value()), m_source->text(), quint16(m_sourcePort->value())});
     m_receiving = true; m_connect->setText(QStringLiteral("停止接收"));
@@ -910,6 +955,8 @@ void MainWindow::toggleRecording()
         {"dual_reference", m_processing.dual}, {"b1_coefficient", m_processing.coefficientB1}, {"b2_coefficient", m_processing.coefficientB2}};
     QJsonArray disabled; for (int ch = 0; ch < 128; ++ch) if (m_processing.disabledChannels[ch]) disabled.append(ch);
     settings.metadata["disabled_processing_channels"] = disabled;
+    settings.metadata["channel_calibration_enabled"] = m_processing.channelCalibrationEnabled;
+    settings.metadata["channel_calibration"] = m_processing.channelCalibration.json();
     QJsonArray directions; for (const auto &direction : m_processing.directions) directions.append(QJsonObject{{"azimuth", direction.azimuthDegrees}, {"elevation", direction.elevationDegrees}});
     settings.metadata["directions"] = directions;
     QJsonArray order; for (int node : m_processing.postOrder) order.append(node); settings.metadata["post_order"] = order;
@@ -922,6 +969,7 @@ void MainWindow::toggleRecording()
 
 QString MainWindow::recordingBlock(const PipelineSnapshot &state) const
 {
+    if (state.calibrationMeasurement.busy()) return QStringLiteral("通道校准测量进行中，请先结束或取消测量。");
     if (m_serial && m_serial->acquisitionChangePending()) return QStringLiteral("等待串口采集控制完成（复位、自测切换或增益配置）后再启动录制。");
     int selected = 0;
     for (int i = 0; i < m_recordTracks->count(); ++i) selected += m_recordTracks->item(i)->checkState() == Qt::Checked;
@@ -1021,6 +1069,10 @@ void MainWindow::pumpAudio()
 void MainWindow::refresh()
 {
     const auto s = m_pipeline.snapshot(); const auto recording = m_pipeline.recorder().snapshot();
+    if (m_processing.channelCalibrationEnabled && s.runs != m_channelCalibrationRun) {
+        m_channelCalEnabled->setChecked(false);
+        showError(QStringLiteral("采集会话或模式变化，通道补偿已旁路；请核对现场条件后再启用。"));
+    }
     if (m_receiving && s.receiverFailed) {
         m_pipeline.stop(); m_receiving = false; resetAudio();
     }
@@ -1094,7 +1146,8 @@ void MainWindow::refresh()
     }
     refreshFusion(s);
     const bool locked = recording.active || recording.finishing;
-    m_serial->setCaptureBusy(locked);
+    m_serial->setCaptureBusy(locked || s.calibrationMeasurement.busy());
+    refreshChannelCalibration(s);
     const QVector<QWidget *> recordingWidgets {m_recordSource, m_recordLayout, m_recordTracks, m_recordDirectory, m_recordBrowse, m_recordAll, m_recordNone};
     for (QWidget *widget : recordingWidgets) widget->setEnabled(!locked);
     m_recordButton->setText(recording.active ? QStringLiteral("停止录制") : recording.finishing ? QStringLiteral("正在完成写盘…") : QStringLiteral("开始录制"));
@@ -1168,6 +1221,8 @@ void MainWindow::saveDiagnosticReport(const QString &path)
     report["exported_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
     report["source_ip"] = m_source->text(); report["source_port"] = m_sourcePort->value();
     report["geometry"] = m_processing.geometry.json();
+    report["channel_calibration_enabled"] = m_processing.channelCalibrationEnabled;
+    report["channel_calibration_profile"] = m_processing.channelCalibration.json();
     report["sys3_uart"] = m_serial->json();
     report["audiovisual_fusion"] = fusionDiagnostics();
     QSaveFile file(path); if (!file.open(QIODevice::WriteOnly)) { showError(file.errorString()); return; }
@@ -1221,6 +1276,11 @@ void MainWindow::applyTheme(bool dark)
         "QHeaderView::section {background:%1;color:%3;padding:7px;border:1px solid %4;}"
         "QProgressBar {border:1px solid %4;text-align:center;height:20px;} QProgressBar::chunk {background:#248f7d;}")
         .arg(bg, card, text, border, dark ? "#9ab0c2" : "#50697c"));
+    auto *levels = m_channelGrid->parentWidget();
+    levels->ensurePolished(); levels->layout()->activate();
+    const int minimumHeight = std::max(280, levels->layout()->minimumSize().height());
+    levels->setMinimumHeight(minimumHeight);
+    if (auto *split = qobject_cast<QSplitter *>(levels->parentWidget())) split->setMinimumHeight(minimumHeight);
 }
 
 } // namespace MicArray::Array128

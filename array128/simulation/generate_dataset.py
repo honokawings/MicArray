@@ -41,8 +41,10 @@ def validate_heat(result: dict, scene_id: str, columns: int, rows: int) -> np.nd
 
 def generate_sample(output: Path, split: str, index: int, executable: Path,
                     master_seed: int, keep_pcm: bool, difficulty: str = "mixed",
-                    runtime_directory: Path | None = None) -> dict:
-    scene = make_scene(split, index, master_seed, difficulty=difficulty)
+                    runtime_directory: Path | None = None, geometry: dict | None = None,
+                    geometry_source_sha256: str | None = None) -> dict:
+    scene = make_scene(split, index, master_seed, difficulty=difficulty, geometry=geometry,
+                       geometry_source_sha256=geometry_source_sha256)
     case_dir = output / "scenes" / scene["scene_id"]
     case_dir.mkdir(parents=True, exist_ok=False)
     rgb = render_rgb(scene)
@@ -51,7 +53,7 @@ def generate_sample(output: Path, split: str, index: int, executable: Path,
     audio.tofile(pcm_path)
     scene["pcm_sha256"] = hashlib.sha256(audio.tobytes()).hexdigest()
     scene["rgb_sha256"] = hashlib.sha256(rgb.tobytes()).hexdigest()
-    scene["geometryHash"] = canonical_hash(geometry_document())
+    scene["geometryHash"] = canonical_hash(geometry if geometry is not None else geometry_document())
     scene["sample_rate"] = 48000
     scene["frames"] = FRAME_COUNT
     write_json(input_path, scene_input(scene, "audio.f32"))
@@ -110,6 +112,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=128202610)
     parser.add_argument("--keep-pcm", action="store_true")
     parser.add_argument("--difficulty", choices=("mixed", "ideal", "stress"), default="mixed")
+    parser.add_argument("--geometry", type=Path, help="explicit channel-ordered micarray128 geometry; frozen with dataset")
     args = parser.parse_args()
     executable, output = args.srp_exe.resolve(), args.output.resolve()
     if not executable.is_file():
@@ -118,7 +121,12 @@ def main() -> None:
         parser.error("split sizes must be nonnegative and at least one sample is required")
     if output.exists():
         parser.error("output already exists; use a new directory to preserve evidence")
+    geometry = geometry_document(args.geometry) if args.geometry else None
+    geometry_bytes = args.geometry.read_bytes() if args.geometry else None
+    geometry_digest = hashlib.sha256(geometry_bytes).hexdigest() if geometry_bytes is not None else None
     output.mkdir(parents=True)
+    if geometry_bytes is not None:
+        (output / "geometry.json").write_bytes(geometry_bytes)
     # Freeze the DSP program once: another developer may rebuild its original
     # target while a long dataset run is in progress. DLLs are resolved from
     # the original build/runtime directory, never from an arbitrary download.
@@ -135,8 +143,12 @@ def main() -> None:
                 "srp_source_executable": str(source_executable),
                 "generator_sha256": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
                                      for name in ("scene_model.py", "generate_dataset.py", "fermat_v5_coordinates.json")},
-                "geometryHash": canonical_hash(geometry_document()), "geometry_channel_mapping_confirmed": False,
+                "geometryHash": canonical_hash(geometry if geometry is not None else geometry_document()),
+                "geometry_channel_mapping_confirmed": geometry is not None and geometry.get("metadata", {}).get("channel_mapping_confirmed") is True,
                 "scope": "procedural visual domain and simulated acoustics; not real camera or physical-array acceptance"}
+    if geometry is not None:
+        metadata.update(geometry_source_file="geometry.json", geometry_source_sha256=geometry_digest,
+                        geometry_source_original=str(args.geometry.resolve()))
     write_json(output / "dataset.json", metadata)
     started = time.monotonic()
     completed = 0
@@ -145,7 +157,7 @@ def main() -> None:
             for split in ("train", "val", "test"):
                 for index in range(getattr(args, split)):
                     row = generate_sample(output, split, index, executable, args.seed, args.keep_pcm, args.difficulty,
-                                          source_executable.parent)
+                                          source_executable.parent, geometry, geometry_digest)
                     manifest.write(json.dumps(row, allow_nan=False) + "\n")
                     manifest.flush()
                     completed += 1

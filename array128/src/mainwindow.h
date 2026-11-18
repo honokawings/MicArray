@@ -72,6 +72,8 @@ private:
     QString recordingBlock(const PipelineSnapshot &state) const;
     void populateRecordingTracks();
     QWidget *buildFusionPanel();
+    QWidget *buildChannelCalibrationPanel();
+    void refreshChannelCalibration(const PipelineSnapshot &state);
     void configureFusion();
     void resetFusion();
     void refreshFusion(const PipelineSnapshot &state);
@@ -112,6 +114,19 @@ private:
     QVideoSink *m_videoSink = nullptr;
     FieldView *m_monitorView = nullptr, *m_localView = nullptr, *m_noiseView = nullptr;
     ChannelGrid *m_channelGrid = nullptr;
+    QComboBox *m_channelLayout = nullptr, *m_channelLevelSource = nullptr;
+    ChannelCalibrationProfile m_channelProfile, m_displayedChannelProfile;
+    QCheckBox *m_channelCalEnabled = nullptr, *m_channelCalPrepared = nullptr;
+    std::array<QDoubleSpinBox *, 3> m_channelCalSource {};
+    QSpinBox *m_channelCalReference = nullptr;
+    QLabel *m_channelCalStatus = nullptr, *m_channelCalScope = nullptr;
+    QProgressBar *m_channelCalProgress = nullptr;
+    QTableWidget *m_channelCalTable = nullptr;
+    QPushButton *m_channelCalMeasure = nullptr, *m_channelCalCancel = nullptr, *m_channelCalApply = nullptr;
+    QPushButton *m_channelCalLoad = nullptr, *m_channelCalSave = nullptr;
+    quint64 m_channelCalShownToken = ~quint64(0);
+    quint64 m_channelCalibrationRun = 0;
+    bool m_channelCalTableDirty = true;
     WaveView *m_wave = nullptr, *m_spectrum = nullptr;
     QSpinBox *m_monitorChannel = nullptr, *m_bufferMs = nullptr;
     QCheckBox *m_monitorEnabled = nullptr;

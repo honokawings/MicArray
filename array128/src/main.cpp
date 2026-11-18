@@ -1,16 +1,27 @@
 #include "mainwindow.h"
+#include "fusionpackagecheck.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QSaveFile>
 #include <QTimer>
 #include <algorithm>
+#include <memory>
 
 int main(int argc, char *argv[])
 {
     Q_INIT_RESOURCE(reference);
-    QApplication app(argc, argv);
+    const bool packageCheck = argc == 3
+        && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--verify-fusion-package");
+    std::unique_ptr<QCoreApplication> app;
+    if (packageCheck)
+        app = std::make_unique<QCoreApplication>(argc, argv);
+    else
+        app = std::make_unique<QApplication>(argc, argv);
     QApplication::setApplicationName("MicArray128");
     QApplication::setOrganizationName("MicArray");
     QCommandLineParser parser;
@@ -23,7 +34,28 @@ int main(int argc, char *argv[])
     parser.addOption({"capture-array", QStringLiteral("配合定时诊断，录制 128 个独立原始音轨及 UDP 证据到新的子目录"), "directory"});
     parser.addOption({"smoke-seconds", QStringLiteral("仅启动界面，指定秒数后退出；不自动接收或打开摄像头"), "seconds"});
     parser.addOption({"screenshot", QStringLiteral("定时退出前保存界面快照"), "path"});
-    parser.process(app);
+    parser.addOption({"verify-fusion-package", QStringLiteral("仅校验包内模型/运行库/几何并执行合成输入推理；不启动硬件或修改设置"), "report.json"});
+    parser.process(*app);
+    if (parser.isSet("verify-fusion-package"))
+    {
+        if (parser.optionNames().size() != 1)
+        {
+            qCritical() << "Package verification must run by itself";
+            return 2;
+        }
+        const auto path = parser.value("verify-fusion-package");
+        if (QFileInfo::exists(path))
+        {
+            qCritical() << "Refusing to overwrite verification report";
+            return 2;
+        }
+        const auto report = MicArray::Array128::verifyFusionPackage(QCoreApplication::applicationDirPath());
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly)) return 2;
+        const auto bytes = QJsonDocument(report).toJson();
+        if (file.write(bytes) != bytes.size() || !file.commit()) return 2;
+        return report["passed"].toBool() ? 0 : 2;
+    }
     // Smoke runs may select virtual ports. Keep those preferences isolated
     // from the operator's production profile, just like the Qt UI tests.
     if (parser.isSet("smoke-seconds")) QCoreApplication::setApplicationName("MicArray128SmokeTests");
@@ -53,8 +85,8 @@ int main(int argc, char *argv[])
             if (parser.isSet("diagnose-seconds") || parser.isSet("report"))
                 window.saveDiagnosticReport(parser.value("report").isEmpty() ? "m128-diagnostics.json" : parser.value("report"));
             if (parser.isSet("screenshot")) window.grab().save(parser.value("screenshot"));
-            app.quit();
+            app->quit();
         });
     }
-    return app.exec();
+    return app->exec();
 }

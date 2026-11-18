@@ -236,6 +236,57 @@ class FusionPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Windows PE DLL", result.stderr)
 
+    def confirmed_geometry_fixture(self):
+        geometry = {"format": "micarray128-geometry-v1", "units": "m", "name": "test confirmed geometry",
+                    "metadata": {"channel_mapping_confirmed": True, "axis_mapping_confirmed": True},
+                    "microphones": [{"channel": index, "x": point[0], "y": point[1], "z": point[2]}
+                                    for index, point in enumerate(self.description["geometry_coordinates_m"])]}
+        path = self.model / "geometry.json"
+        path.write_text(json.dumps(geometry), encoding="utf-8")
+        self.description.update(geometry_channel_mapping_confirmed=True, geometry_axis_mapping_confirmed=True,
+                                geometry_coordinates_source_name=path.name,
+                                geometry_coordinates_source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.write_metadata()
+        return path, geometry
+
+    def test_confirmed_geometry_hash_coordinates_and_path_are_checked(self):
+        path, geometry = self.confirmed_geometry_fixture()
+        path.unlink()
+        result = self.fusion()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("geometry source is missing", result.stderr)
+        path.write_text(json.dumps(geometry), encoding="utf-8")
+        self.description["geometry_coordinates_source_sha256"] = "1" * 64
+        self.write_metadata()
+        result = self.fusion()
+        self.assertIn("geometry source SHA-256", result.stderr)
+        geometry["microphones"][0]["x"] += .000001
+        path.write_text(json.dumps(geometry), encoding="utf-8")
+        self.description["geometry_coordinates_source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.write_metadata()
+        result = self.fusion()
+        self.assertIn("geometry coordinates differ", result.stderr)
+        self.description["geometry_coordinates_source_name"] = "../geometry.json"
+        self.write_metadata()
+        result = self.fusion()
+        self.assertIn("plain JSON source filename", result.stderr)
+
+    def test_confirmed_hardware_geometry_is_included_in_package_plan(self):
+        paths = [os.environ.get(name) for name in (
+            "M128_PACKAGE_RUNTIME_DLL", "M128_PACKAGE_RUNTIME_LICENSE", "M128_PACKAGE_RUNTIME_NOTICES")]
+        if not all(paths):
+            self.skipTest("Set explicit runtime paths to validate the complete hardware-geometry package plan")
+        path, _ = self.confirmed_geometry_fixture()
+        for source, name in zip(paths, ("onnxruntime.dll", "LICENSE", "ThirdPartyNotices.txt")):
+            shutil.copy2(source, self.runtime / name)
+        result = self.fusion()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        plan = json.loads(result.stdout)["Fusion"]
+        self.assertEqual(plan["GeometryFile"], "geometry/geometry.json")
+        self.assertIn("geometry/geometry.json", plan["Files"])
+        record = next(row for row in plan["FileSHA256"] if row["File"] == "geometry/geometry.json")
+        self.assertEqual(record["SHA256"].lower(), hashlib.sha256(path.read_bytes()).hexdigest())
+
     def test_explicit_official_runtime_plan_is_allowlisted(self):
         """Optional full positive fixture: three explicit paths, never discovery."""
         paths = [os.environ.get(name) for name in (
