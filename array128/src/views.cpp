@@ -244,6 +244,13 @@ FieldView::FieldView(QWidget *parent) : QWidget(parent)
     setFocusPolicy(Qt::StrongFocus);
 }
 void FieldView::setImage(const QImage &image) { m_image = image; update(); }
+void FieldView::setImageRegistration(bool registered, const QString &status)
+{
+    if (m_imageRegistered == registered && m_registrationStatus == status) return;
+    m_imageRegistered = registered; m_registrationStatus = status;
+    if (!registered) m_dragging = false;
+    setAccessibleDescription(status); update();
+}
 void FieldView::setFusionDetections(const QVector<FusionDetection> &detections) { m_fusion = detections; update(); }
 void FieldView::setCameraView(const CameraViewSettings &camera) { m_camera = camera; update(); }
 void FieldView::setTargets(const std::array<ScanDirection, 3> &targets, bool show, int active)
@@ -282,9 +289,10 @@ void FieldView::paintEvent(QPaintEvent *)
             p.drawLine(QPointF(box.left() + box.width() * i / 8, box.top()), QPointF(box.left() + box.width() * i / 8, box.bottom()));
             p.drawLine(QPointF(box.left(), box.top() + box.height() * i / 8), QPointF(box.right(), box.top() + box.height() * i / 8));
         }
-        p.setPen(QColor("#9eb8cc")); p.drawText(box.adjusted(8, 8, -8, -8), Qt::AlignTop | Qt::AlignLeft, QStringLiteral("无视频 · 方向网格\n可打开 USB 视频或导入图像"));
+        p.setPen(QColor("#9eb8cc")); p.drawText(box.adjusted(8, 8, -8, -8), Qt::AlignTop | Qt::AlignLeft, QStringLiteral("无视频 · 方向网格\n可显式接收 MVID / 本机视频或导入图像"));
     }
-    if (!m_heat.isNull()) p.drawImage(box, m_heat);
+    const bool overlayAllowed = m_image.isNull() || m_imageRegistered;
+    if (overlayAllowed && !m_heat.isNull()) p.drawImage(box, m_heat);
     auto point = [&](const ScanDirection &d) {
         SoundSourceDirection s; s.azimuthDegrees = d.azimuthDegrees; s.elevationDegrees = d.elevationDegrees;
         const auto projection = projectDirection(s, m_camera);
@@ -298,11 +306,11 @@ void FieldView::paintEvent(QPaintEvent *)
         p.drawLine(center + QPointF(0, -22), center + QPointF(0, 22));
         p.drawText(center + QPointF(16, -16), name);
     };
-    if (m_result.sources.isEmpty() && m_result.trusted) drawSource(m_result.direction, "S1");
-    for (int i = 0; i < m_result.sources.size(); ++i)
+    if (overlayAllowed && m_result.sources.isEmpty() && m_result.trusted) drawSource(m_result.direction, "S1");
+    for (int i = 0; overlayAllowed && i < m_result.sources.size(); ++i)
         if (m_result.sources[i].trusted) drawSource(m_result.sources[i].direction, QStringLiteral("S%1").arg(i + 1));
     p.save(); p.setClipRect(box); p.setBrush(Qt::NoBrush);
-    for (int i = 0; i < m_fusion.size(); ++i) {
+    for (int i = 0; overlayAllowed && i < m_fusion.size(); ++i) {
         const auto &detection = m_fusion[i];
         const QRectF bounds(box.x() + detection.box.x() * box.width(), box.y() + detection.box.y() * box.height(),
             detection.box.width() * box.width(), detection.box.height() * box.height());
@@ -312,7 +320,7 @@ void FieldView::paintEvent(QPaintEvent *)
         p.drawText(source + QPointF(8, 18), QStringLiteral("Y%1 · 仿真模型").arg(i + 1));
     }
     p.restore();
-    if (m_showTargets) {
+    if (overlayAllowed && m_showTargets) {
         const QColor colors[] {QColor("#75efb8"), QColor("#ffb660"), QColor("#dba3ff")};
         const QStringList names {"A", "B1", "B2"};
         for (int i = 0; i < 3; ++i) {
@@ -327,10 +335,16 @@ void FieldView::paintEvent(QPaintEvent *)
         QPointF center(box.left() + box.width() * n.x(), box.top() + box.height() * n.y());
         p.drawEllipse(center, 6, 6); p.drawText(center + QPointF(8, -8), QString::number(i + 1));
     }
+    if (!m_image.isNull()) {
+        const QRectF banner(box.left(), box.top(), box.width(), 48);
+        p.fillRect(banner, QColor(25, 26, 30, 225)); p.setPen(QColor("#ffe29b"));
+        p.drawText(banner.adjusted(8, 3, -8, -3), Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, m_registrationStatus);
+    }
     if (hasFocus()) { p.setBrush(Qt::NoBrush); p.setPen(QPen(QColor("#46bea5"), 2)); p.drawRect(rect().adjusted(1, 1, -1, -1)); }
 }
 void FieldView::moveTarget(const QPointF &position, bool final)
 {
+    if (!m_image.isNull() && !m_imageRegistered) return;
     const auto box = imageRect();
     const QPointF normalized(std::clamp((position.x() - box.x()) / box.width(), 0.0, 1.0),
         std::clamp((position.y() - box.y()) / box.height(), 0.0, 1.0));
@@ -342,6 +356,7 @@ void FieldView::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() != Qt::LeftButton || !imageRect().contains(event->position())) return;
     setFocus();
+    if (m_showTargets && !m_image.isNull() && !m_imageRegistered) return;
     if (m_showTargets) {
         // A click on an existing marker selects that marker, not the previously
         // selected target. Empty-space clicks still reposition the active one.
@@ -370,7 +385,7 @@ void FieldView::mouseReleaseEvent(QMouseEvent *event)
 
 void FieldView::keyPressEvent(QKeyEvent *event)
 {
-    if (!m_showTargets) { QWidget::keyPressEvent(event); return; }
+    if (!m_showTargets || (!m_image.isNull() && !m_imageRegistered)) { QWidget::keyPressEvent(event); return; }
     auto direction = m_targets[m_active];
     const double step = event->modifiers().testFlag(Qt::ShiftModifier) ? 1.0 : .1;
     switch (event->key()) {

@@ -133,6 +133,19 @@ class FusionPackageTests(unittest.TestCase):
         self.assertIn("test_array128_fusionworker", plan["TestTargets"])
         self.assertEqual(len(plan["TestTargets"]), 6)
 
+    def test_av_protocol_targets_are_included_when_declared(self):
+        cmake = self.root / "array128/CMakeLists.txt"
+        extra = ("test_array128_camera_contract", "test_array128_mvid", "test_array128_avtransport")
+        with cmake.open("a", encoding="utf-8") as output:
+            for target in extra:
+                output.write(f"qt_add_executable({target} tests/{target}.cpp)\n")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout.lstrip("\ufeff"))
+        self.assertEqual(len(plan["TestTargets"]), 9)
+        for target in extra:
+            self.assertIn(target, plan["TestTargets"])
+
     def test_legacy_still_has_six_tests_and_rejects_fusion_options(self):
         plan = self.invoke("-Variant", "Legacy48")
         self.assertEqual(plan.returncode, 0, plan.stderr)

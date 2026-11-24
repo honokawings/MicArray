@@ -1,5 +1,6 @@
 #include "fusioncontext.h"
 #include "fusionworker.h"
+#include "mvidreceiver.h"
 #include "pipeline.h"
 
 #include <QDir>
@@ -8,6 +9,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMap>
+#include <QSet>
 #include <QTest>
 #include <QUdpSocket>
 #include <QtEndian>
@@ -42,18 +44,25 @@ class LocalFusionStream
 {
 public:
     explicit LocalFusionStream(QElapsedTimer &deadline) : m_deadline(deadline) {}
+    ~LocalFusionStream() { videoReceiver.stop(); }
 
     ProcessingSettings settings;
     Pipeline pipeline;
     FusionWorker worker;
     FusionVideoBuffer videoBuffer;
+    MvidReceiver videoReceiver;
+    bool withholdVideoEnd = true;
+    bool videoStreaming = true;
+    quint64 completedVideo = 0;
+    quint64 omittedVideoEnds = 0;
     quint32 epoch = 1;
     quint32 flags = 0;
     int clippedChannel = -1;
     QString error;
 
-    void open(const QString &fixture, const QString &modelDirectory, const QString &runtime)
+    void open(const QString &fixture, const QString &modelDirectory, const QString &runtime, bool mvid = false)
     {
+        m_useMvid = mvid;
         QJsonParseError parse;
         const auto document = QJsonDocument::fromJson(readFile(fixture + "/input.json"), &parse);
         require(parse.error == QJsonParseError::NoError && document.isObject(), "Invalid fixture input JSON");
@@ -124,6 +133,12 @@ public:
             "Timed out opening actual pipeline/runtime");
         require(worker.snapshot().ready, worker.snapshot().error);
         require(!worker.snapshot().runtimeVersion.isEmpty(), "Actual runtime version is missing");
+        if (m_useMvid) {
+            // Explicit synthetic camera/geometry contract, not a physical calibration.
+            require(fusionDomainError(worker.snapshot().metadata, settings).isEmpty(),
+                "Synthetic fixture geometry/camera is outside the model's declared domain");
+            openVideo();
+        }
         m_pacing.start();
     }
 
@@ -132,6 +147,7 @@ public:
         QElapsedTimer phase; phase.start();
         while (phase.elapsed() < timeoutMs && m_deadline.elapsed() < 15000) {
             if (stream && !sendDuePackets()) return false;
+            if (m_useMvid && (!error.isEmpty() || !sendDueVideoPackets())) return false;
             refresh();
             if (condition()) return true;
             QTest::qWait(1);
@@ -163,7 +179,18 @@ public:
             "Production SRP heat shape changed");
         require(*std::max_element(submitted.heat.cbegin(), submitted.heat.cend()) > 0,
             "Fixture produced no numerical SRP response");
-        require(submitted.video == m_image.convertToFormat(QImage::Format_RGB888), "Buffered pixels changed before inference");
+        if (m_useMvid) {
+            require(m_submittedVideo.contains(result.frame), "Neural result has no completed MVID frame provenance");
+            const auto video = m_submittedVideo[result.frame];
+            require(video.streamId == VideoStream && m_sentVideoEnds.contains(video.frameId),
+                "Neural result used a wrong stream or an END-less frame");
+            require(submitted.video == video.image.convertToFormat(QImage::Format_RGB888),
+                "Paired RGB did not originate in the completed MVID frame");
+            require(!videoReceiver.snapshot()["device_timestamps_used_for_pairing"].toBool(),
+                "Opaque device ticks were used for host-time pairing");
+        } else {
+            require(submitted.video == m_image.convertToFormat(QImage::Format_RGB888), "Buffered pixels changed before inference");
+        }
         require(pipeline.snapshot().invalid == 0 && pipeline.snapshot().queueDrops == 0 && pipeline.snapshot().discontinuities == 0,
             "Local test lost or malformed UDP packets");
     }
@@ -181,10 +208,95 @@ public:
     void invalidate()
     {
         worker.invalidate(settings.generation, pipeline.snapshot().runs);
-        videoBuffer.clear(); m_submissions.clear(); m_lastSubmitted = 0;
+        videoBuffer.clear(); m_submissions.clear(); m_submittedVideo.clear(); m_lastSubmitted = 0;
     }
 
 private:
+    static constexpr quint32 VideoStream = 421;
+
+    void openVideo()
+    {
+        require(m_videoSender.bind(QHostAddress::LocalHost, 0), m_videoSender.errorString());
+        QUdpSocket reservation;
+        require(reservation.bind(QHostAddress::LocalHost, 0), reservation.errorString());
+        m_videoPort = reservation.localPort(); reservation.close();
+        MvidReceiverConfig config;
+        config.bindAddress = QHostAddress::LocalHost; config.bindPort = m_videoPort;
+        config.sourceAddress = QHostAddress::LocalHost; config.sourcePort = m_videoSender.localPort();
+        config.monotonicNowNs = [this] { return pipeline.monotonicNowNs(); };
+        QObject::connect(&videoReceiver, &MvidReceiver::frameReady, &videoReceiver, [this](const MvidFrame &frame) {
+            if (frame.streamId != VideoStream || !m_sentVideoEnds.contains(frame.frameId)
+                || frame.image.size() != m_image.size() || frame.firstArrivalNs < 0
+                || frame.lastArrivalNs < frame.firstArrivalNs || frame.lastArrivalNs > pipeline.monotonicNowNs()
+                || frame.timestampTicks != quint64(frame.frameId) * 987654321 || frame.timestampFrequencyHz != 0) {
+                error = "MVID complete-frame identity, extent or clock contract changed"; return;
+            }
+            // The first RGB565 pixel independently tags each frame. The rest is
+            // quantized synthetic RGB; it is not compared to the float golden.
+            const quint16 tag = quint16(frame.frameId);
+            const auto pixel = frame.image.pixel(0, 0);
+            const int red = (tag >> 11) & 31, green = (tag >> 5) & 63, blue = tag & 31;
+            if (qRed(pixel) != ((red << 3) | (red >> 2)) || qGreen(pixel) != ((green << 2) | (green >> 4))
+                || qBlue(pixel) != ((blue << 3) | (blue >> 2))) {
+                error = "MVID frame pixel tag does not match its header identity"; return;
+            }
+            ++completedVideo;
+            m_completedVideo.insert(frame.frameId, frame);
+            while (m_completedVideo.size() > 32) m_completedVideo.erase(m_completedVideo.begin());
+            // Same production seam as MainWindow::acceptVideoFrame: complete
+            // decoded pixels and last arrival on this Pipeline instance's clock.
+            videoBuffer.append(frame.image, frame.lastArrivalNs);
+        });
+        QObject::connect(&videoReceiver, &MvidReceiver::errorOccurred, &videoReceiver,
+            [this](const QString &message) { error = message; });
+        require(videoReceiver.start(config, &error), error);
+        const auto rgb = m_image.convertToFormat(QImage::Format_RGB888);
+        m_videoPixels.resize(rgb.width() * rgb.height() * 2);
+        for (int y = 0; y < rgb.height(); ++y) for (int x = 0; x < rgb.width(); ++x) {
+            const auto *pixel = rgb.constScanLine(y) + x * 3;
+            const quint16 value = quint16((quint16(pixel[0] >> 3) << 11)
+                | (quint16(pixel[1] >> 2) << 5) | quint16(pixel[2] >> 3));
+            qToBigEndian(value, m_videoPixels.data() + (y * rgb.width() + x) * 2);
+        }
+        m_videoOffset = int(m_videoPixels.size());
+    }
+
+    bool sendDueVideoPackets()
+    {
+        if (!videoStreaming || !m_pacing.isValid()) return true;
+        if (m_videoOffset == m_videoPixels.size()) {
+            if (m_pacing.elapsed() - m_lastVideoSendMs < 33) return true;
+            ++m_videoFrame; m_videoOffset = 0; m_lastVideoSendMs = m_pacing.elapsed();
+            m_dropCurrentVideoEnd = withholdVideoEnd;
+            qToBigEndian(quint16(m_videoFrame), m_videoPixels.data());
+        }
+        // At most 16 video chunks per event-loop iteration. Audio remains paced
+        // independently at 16 kpackets/s, with unchanged zero-loss assertions.
+        for (int count = 0; count < 16 && m_videoOffset < m_videoPixels.size(); ++count) {
+            const int size = std::min(1152, int(m_videoPixels.size()) - m_videoOffset);
+            const bool end = m_videoOffset + size == m_videoPixels.size();
+            QByteArray bytes(48, 0);
+            bytes.replace(0, 4, "MV01"); bytes[4] = 1; bytes[5] = 48; bytes[6] = 1;
+            bytes[7] = char((m_videoOffset == 0 ? 1 : 0) | (end ? 2 : 0));
+            qToBigEndian(VideoStream, bytes.data() + 8); qToBigEndian(m_videoFrame, bytes.data() + 12);
+            qToBigEndian<quint64>(quint64(m_videoFrame) * 987654321, bytes.data() + 16);
+            qToBigEndian<quint16>(quint16(m_image.width()), bytes.data() + 24);
+            qToBigEndian<quint16>(quint16(m_image.height()), bytes.data() + 26);
+            qToBigEndian<quint16>(quint16(m_image.width() * 2), bytes.data() + 28);
+            qToBigEndian<quint16>(quint16(size), bytes.data() + 30);
+            qToBigEndian<quint32>(quint32(m_videoOffset), bytes.data() + 32);
+            qToBigEndian<quint32>(quint32(m_videoPixels.size()), bytes.data() + 36);
+            bytes.append(m_videoPixels.mid(m_videoOffset, size));
+            m_videoOffset += size;
+            if (end && m_dropCurrentVideoEnd) { ++omittedVideoEnds; continue; }
+            if (m_videoSender.writeDatagram(bytes, QHostAddress::LocalHost, m_videoPort) != bytes.size()) {
+                error = m_videoSender.errorString(); return false;
+            }
+            if (end) m_sentVideoEnds.insert(m_videoFrame);
+        }
+        return true;
+    }
+
     bool sendDuePackets()
     {
         if (!m_pacing.isValid()) return true;
@@ -214,7 +326,7 @@ private:
             invalidate(); neural = worker.snapshot();
         }
         const auto now = pipeline.monotonicNowNs();
-        if (now - m_lastVideoNs >= 16000000) {
+        if (!m_useMvid && now - m_lastVideoNs >= 16000000) {
             videoBuffer.append(m_image, now); m_lastVideoNs = now;
         }
         if (!audio.listening || audio.flags & 0x10 || audio.acousticFaultFlags() || audio.lastPacketAgeMs < 0
@@ -226,6 +338,13 @@ private:
             || audio.localization.lastFrame == m_lastSubmitted) return;
         const auto paired = videoBuffer.nearest(audio.localization.observationTimeNs, now);
         if (!paired.error.isEmpty()) return;
+        MvidFrame pairedMvid;
+        if (m_useMvid) {
+            const auto matched = std::find_if(m_completedVideo.cbegin(), m_completedVideo.cend(),
+                [&](const MvidFrame &frame) { return frame.image == paired.image; });
+            require(matched != m_completedVideo.cend(), "Paired image did not pass through MvidReceiver");
+            pairedMvid = *matched;
+        }
         FusionPacket packet;
         packet.video = paired.image; packet.heat = audio.localization.heat;
         packet.columns = audio.localization.columns; packet.rows = audio.localization.rows;
@@ -236,7 +355,9 @@ private:
         if (worker.submit(packet)) {
             m_lastSubmitted = packet.frame;
             m_submissions.insert(packet.frame, packet);
+            if (m_useMvid) m_submittedVideo.insert(packet.frame, pairedMvid);
             while (m_submissions.size() > 32) m_submissions.erase(m_submissions.begin());
+            while (m_submittedVideo.size() > 32) m_submittedVideo.erase(m_submittedVideo.begin());
         }
     }
 
@@ -250,6 +371,17 @@ private:
     quint64 m_lastSubmitted = 0;
     qint64 m_lastVideoNs = -16000000;
     QMap<quint64, FusionPacket> m_submissions;
+    bool m_useMvid = false;
+    QUdpSocket m_videoSender;
+    quint16 m_videoPort = 0;
+    QByteArray m_videoPixels;
+    int m_videoOffset = 0;
+    quint32 m_videoFrame = 0;
+    qint64 m_lastVideoSendMs = -33;
+    bool m_dropCurrentVideoEnd = true;
+    QSet<quint32> m_sentVideoEnds;
+    QMap<quint32, MvidFrame> m_completedVideo;
+    QMap<quint64, MvidFrame> m_submittedVideo;
 };
 }
 
@@ -257,6 +389,68 @@ class FusionPipelineTest : public QObject
 {
     Q_OBJECT
 private slots:
+    void realMvidAndAudioUdpEnterProductionPairingAndOrt()
+    {
+        const auto fixtures = qEnvironmentVariable("M128_FUSION_PIPELINE_FIXTURES");
+        const auto model = qEnvironmentVariable("M128_FUSION_MODEL_DIR");
+        const auto runtime = qEnvironmentVariable("M128_ONNXRUNTIME");
+        if (fixtures.isEmpty() || model.isEmpty() || runtime.isEmpty()) {
+            if (qEnvironmentVariableIntValue("M128_REQUIRE_FUSION_RUNTIME"))
+                QFAIL("Actual model/runtime and M128_FUSION_PIPELINE_FIXTURES are mandatory for this run");
+            QSKIP("Set actual runtime and synthetic fixtures for dual-UDP MVID/audio fusion testing");
+        }
+        QElapsedTimer deadline; deadline.start();
+        try {
+            LocalFusionStream stream(deadline);
+            stream.open(QDir(fixtures).filePath("val-000001"), model, runtime, true);
+            require(stream.waitUntil([&] {
+                return stream.omittedVideoEnds > 0 && !stream.pipeline.snapshot().localization.heat.isEmpty();
+            }, 1500), "No audio SRP alongside deliberately incomplete MVID frame: " + stream.error);
+            require(stream.completedVideo == 0 && stream.worker.snapshot().submitted == 0 && !stream.hasResult(),
+                "Incomplete MVID frame entered production pairing or inference");
+
+            stream.withholdVideoEnd = false;
+            require(stream.waitUntil([&] { return stream.hasResult(); }, 1500),
+                "No dual-UDP MVID/audio SRP/ORT result after complete-frame recovery: " + stream.error);
+            stream.verifyResult();
+            require(stream.completedVideo > 0 && stream.pipeline.snapshot().valid > 0,
+                "Both UDP receivers must contribute to the result");
+            stream.changeConfiguration();
+            require(!stream.worker.snapshot().result.valid && stream.pipeline.snapshot().localization.heat.isEmpty(),
+                "Configuration change retained a result paired from the preceding generation");
+            require(stream.waitUntil([&] { return stream.hasResult(); }, 1500),
+                "MVID/audio fusion did not recover after configuration invalidation: " + stream.error);
+            stream.verifyResult();
+
+            const auto beforePause = stream.pipeline.snapshot().valid;
+            stream.videoStreaming = false;
+            require(stream.waitUntil([&] {
+                return !stream.worker.snapshot().result.valid
+                    && !stream.videoReceiver.snapshot()["last_frame_is_current"].toBool();
+            }, 1200), "Stopped video retained a stale neural result while audio continued");
+            require(stream.pipeline.snapshot().valid > beforePause && !stream.pipeline.snapshot().localization.heat.isEmpty(),
+                "Stopping video also stopped the independent audio/SRP path");
+            stream.videoStreaming = true;
+            require(stream.waitUntil([&] { return stream.hasResult(); }, 1500),
+                "Dual-UDP fusion did not recover after resumed MVID: " + stream.error);
+            stream.verifyResult();
+            const auto video = stream.videoReceiver.snapshot();
+            for (const char *key : {"malformed_datagrams", "source_filtered_datagrams", "oversized_datagrams"})
+                require(video[QString::fromLatin1(key)].toString().toULongLong() == 0,
+                    QString("Unexpected video transport failure: %1").arg(QString::fromLatin1(key)));
+            require(video["frames_dropped"].toString().toULongLong() > 0,
+                "Deliberately END-less video frame was not recorded as dropped");
+            stream.videoReceiver.stop(); stream.pipeline.stop(); stream.invalidate();
+            require(!stream.hasResult() && !stream.videoReceiver.isActive(), "Stopped AV receivers retained a fusion result");
+            stream.worker.shutdown(); require(stream.worker.waitForStopped(1000), "Dual-UDP fusion worker did not stop");
+            require(deadline.elapsed() < 15000, "Dual-UDP structural test exceeded its 15 s deadline");
+            qInfo() << "MVID complete frames" << stream.completedVideo << "deliberately omitted ENDs" << stream.omittedVideoEnds
+                    << "M128 UDP + MVID UDP -> production SRP/FusionVideoBuffer -> real ORT passed; synthetic geometry/RGB, not hardware calibration or accuracy";
+        } catch (const std::exception &error) {
+            QFAIL(error.what());
+        }
+    }
+
     void realUdpSrpRgbAndOrtKeepIdentityAndInvalidate()
     {
         const auto fixtures = qEnvironmentVariable("M128_FUSION_PIPELINE_FIXTURES");

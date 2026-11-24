@@ -4,6 +4,8 @@
 #include "views.h"
 #include "fusionworker.h"
 #include "fusioncontext.h"
+#include "videosource.h"
+#include "mvidreceiver.h"
 #include "media/audiomonitorbuffer.h"
 
 #include <QMainWindow>
@@ -45,6 +47,7 @@ public:
     void startReceiving();
     void saveDiagnosticReport(const QString &path);
     void openSerial(const QString &port);
+    bool startMvidLoopback(quint16 listenPort, quint16 sourcePort, QString *error = nullptr);
 protected:
     void closeEvent(QCloseEvent *event) override;
 private:
@@ -61,6 +64,12 @@ private:
     void saveSettings();
     void toggleRecording();
     void toggleCamera();
+    void invalidateCameraBinding(bool discardSamples = true);
+    void acceptVideoFrame(const QImage &image, qint64 arrivalNs);
+    bool videoActive() const;
+    bool mvidConfig(MvidReceiverConfig *destination, QString *error = nullptr) const;
+    bool startMvidCapture(QString *error = nullptr);
+    void updateVideoSourceHeader();
     void applyTheme(bool dark);
     void resetAudio();
     void pumpAudio();
@@ -108,6 +117,18 @@ private:
     QWidget *m_notice = nullptr;
     QLabel *m_noticeText = nullptr;
     QComboBox *m_cameras = nullptr;
+    QLabel *m_mvidSourceHeader = nullptr;
+    QComboBox *m_videoTransport = nullptr;
+    VideoSourceContract m_videoSource;
+    CameraProfile m_cameraProfile;
+    QByteArray m_calibrationDeviceId;
+    QSize m_calibrationFrameSize;
+    QLabel *m_videoSourceStatus = nullptr;
+    MvidReceiver m_mvidReceiver;
+    QLineEdit *m_mvidBind = nullptr, *m_mvidBindPort = nullptr, *m_mvidSource = nullptr, *m_mvidSourcePort = nullptr;
+    QString m_mvidSourceEndpoint;
+    QJsonObject m_mvidLastFrame;
+    qint64 m_videoLastArrivalNs = -1;
     QPushButton *m_cameraButton = nullptr;
     std::unique_ptr<QCamera> m_camera;
     QMediaCaptureSession m_captureSession;

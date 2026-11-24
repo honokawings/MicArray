@@ -70,6 +70,7 @@ class FieldView final : public QWidget
 public:
     explicit FieldView(QWidget *parent = nullptr);
     void setImage(const QImage &image);
+    void setImageRegistration(bool registered, const QString &status);
     void setResponse(const LocalizationResult &result, double focus);
     void setFusionDetections(const QVector<FusionDetection> &detections);
     void setCameraView(const CameraViewSettings &camera);
@@ -98,6 +99,8 @@ private:
     bool m_showTargets = false;
     int m_active = 0;
     bool m_dragging = false;
+    bool m_imageRegistered = false;
+    QString m_registrationStatus = QStringLiteral("未标定；方向叠加已停用");
 };
 
 } // namespace MicArray::Array128

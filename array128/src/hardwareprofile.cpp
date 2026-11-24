@@ -4,7 +4,8 @@
 
 namespace MicArray::Array128 {
 namespace {
-// README 2026-09-20: FPGA package pads for DATA0..63, not connector pin numbers.
+// 64/64 pads match the archived Mini200K passthrough board_pins.fdc.
+// These are document references, not current wiring or firmware detection.
 constexpr std::array<const char *, 64> DataPins {{
     "AD25", "AC22", "AC23", "AD26", "AD24", "AE20", "AF17", "AF18",
     "AD20", "AC17", "AF20", "AE26", "AB20", "W15", "AC16", "AD17",
@@ -37,12 +38,20 @@ QString dataPin(int channel)
 
 QJsonObject hardwareReference()
 {
-    return {{"source", "260902_MEMS_Array/README.md"}, {"review_date", "2026-09-20"},
+    return {{"source", "MicArray_AV/docs/HARDWARE_AUDIT.md"}, {"review_date", "2026-11-18"},
         {"reference_only", true}, {"detected_firmware", QJsonValue(QJsonValue::Null)},
-        {"recommended_build", "MEMS_Array_uart_clk8_18v_spread3_long"},
+        {"board_model", "Mini200K"}, {"board_model_source", "user_confirmed"},
+        {"current_hardware_validated", false},
+        {"current_wiring_verified", false},
+        {"recommended_build", QJsonValue(QJsonValue::Null)},
         {"microphone", "IM72D128V01"}, {"clock_outputs", 8}, {"pdm_clock_hz", 3072000},
         {"clock_load_mapping", "external wiring; not derivable from channel index"},
-        {"mems_io_voltage_v", 1.8}, {"passband_low_hz", 20}, {"passband_high_hz", 16000},
+        {"mems_io_voltage_v", QJsonValue(QJsonValue::Null)},
+        {"uart_io_voltage_v", QJsonValue(QJsonValue::Null)},
+        {"camera_supply_voltage_v", QJsonValue(QJsonValue::Null)},
+        {"camera_transport", "fpga_dvp_bridge_pending"},
+        {"camera_lens_claim", "120 degree distortion-free (seller specification, uncalibrated)"},
+        {"passband_low_hz", 20}, {"passband_high_hz", 16000},
         {"dc_retained", true}, {"udp_payload_bytes", 1208}, {"packet_rate_hz", 16000},
         {"udp_payload_mbps", 154.624}, {"wire_budget_mbps", 163.072},
         {"uart_reference", "SYS3 / I2S1 / GAIN1, COM3, 115200 8N1, no flow control; protocol reviewed 2026-10-11"},
@@ -52,8 +61,8 @@ QJsonObject hardwareReference()
 QVector<QStringList> hardwareSpecificationRows()
 {
     return {
-        {QStringLiteral("板卡 / FPGA"), "MINI-200H / PG2L200H", QStringLiteral("封装 FBB676，速度等级 -6")},
-        {QStringLiteral("参考构建"), "MEMS_Array_uart_clk8_18v_spread3_long", QStringLiteral("README 推荐版本；不是当前位流识别结果")},
+        {QStringLiteral("板卡 / FPGA"), "Mini200K", QStringLiteral("用户确认板型；当前器件/位流身份待核验")},
+        {QStringLiteral("参考构建"), QStringLiteral("待核实当前位流"), QStringLiteral("只复用 M128 v1 协议；实验候选禁止当作已验收版本")},
         {QStringLiteral("麦克风"), "IM72D128V01", QStringLiteral("64 路共享 DATA，128 通道")},
         {QStringLiteral("PDM 时钟"), "3.072 MHz / CLK0–7", QStringLiteral("8 路同源输出；负载分组由接线决定")},
         {QStringLiteral("PCM 输出"), "48 kHz / 24 bit / s24le", QStringLiteral("有符号 Q1.23；通道 CH0–127")},
@@ -66,25 +75,24 @@ QVector<QStringList> hardwareSpecificationRows()
         {QStringLiteral("UDP 负载"), "19.328 MB/s / 154.624 Mbit/s", QStringLiteral("不含 Ethernet/IP/UDP 与线路开销")},
         {QStringLiteral("线路预算"), "163.072 Mbit/s", QStringLiteral("含帧头、FCS、前导码和 IFG；非 PC 实测速率")},
         {QStringLiteral("网络"), "192.168.10.2 → 192.168.10.1/24", QStringLiteral("UDP 5000→5000；1000M 全双工，ARP 就绪后采集")},
-        {QStringLiteral("MEMS 接口"), "J10 CLK / J25 DATA32–63 / J26 DATA0–31", QStringLiteral("J10/J25 属 L6，J26 属 L7；LVCMOS18")},
-        {QStringLiteral("MEMS 电压"), "1.8 V", QStringLiteral("板卡跳线和实测确认；主机不能设定/测量 VCCIO")},
-        {QStringLiteral("UART 诊断"), "SYS3 / I2S1 / GAIN1 / 115200 8N1", QStringLiteral("COM3；无流控；UART 3.3 V；含板端监听与奇偶增益")},
-        {QStringLiteral("视频输入"), QStringLiteral("本机 USB 摄像头"), QStringLiteral("独立采集，无 FPGA 音视频硬件同步")}
+        {QStringLiteral("MEMS 接口"), QStringLiteral("仅文档参考映射"), QStringLiteral("核对当前位流与接线后使用；本表不作接线指令")},
+        {QStringLiteral("MEMS 电压"), QStringLiteral("未知 / 待实测"), QStringLiteral("主机不能设定或测量 VCCIO；不沿用其他板型电压")},
+        {QStringLiteral("UART 诊断"), "SYS3 / I2S1 / GAIN1 / 115200 8N1", QStringLiteral("端口和电平待核实；连接不自动发送命令")},
+        {QStringLiteral("视频输入"), QStringLiteral("OV5640 / FPC24 → 排针 → Mini200K"), QStringLiteral("120°为商品规格；视频上行、镜头标定及同步待验证")}
     };
 }
 
 QString commissioningGuide()
 {
     return QStringLiteral(
-        "参考：README 2026-09-20，八路 CLK / 1.8 V 完整系统。\n"
-        "这些是文档规格，不是对当前下载位流或电气状态的自动检测。\n\n"
-        "1  供电与接线\n"
-        "断电后按板卡丝印设置 J24：VADJ=1.8 V，J20：L6/L7 由 VADJ 供电。\n"
-        "实测 VCCIO 与 MEMS VDD 均为 1.8 V；A3V3/A5V0 仍为固定电压。\n"
-        "J10 输出 CLK0–7；J26 为 DATA0–31（L7），J25 为 DATA32–63（L6）。\n"
-        "CLK 同源不等于焊盘零偏斜；实际负载分组按阵列接线记录，不按 CH/32 推定。\n\n"
+        "MicArray_AV：Mini200K 音频透传与主机音视频处理。\n"
+        "当前位流身份、电压和接线未由主机验证；以下不提供供电或接线操作。\n\n"
+        "1  硬件资料核对\n"
+        "保留当前工程与连接，先核对 Mini200K、模组和转接板的准确资料。\n"
+        "FPC24 转排针不代表具有稳压或电平转换；供电轨、I/O、触点方向及引脚映射待核实。\n"
+        "旧 ATK OV5640 的 18 针接口和上游 MINI-200H 指引不适用于新模组。\n\n"
         "2  串口诊断（设备诊断 → UART 串口）\n"
-        "COM3，115200 8N1，无流控；UART 电平 3.3 V。先识别 SYS3，不能把 CLK2 当作完整系统。\n"
+        "协议参考为 SYS3 / I2S1 / GAIN1，115200 8N1、无流控；实际端口及电平待核实。\n"
         "s / h：请求状态；r：完整系统复位并回到实采；t：切换内部 PDM 自测；\n"
         "c：仅清除时钟历史故障，不清当前采集故障或 PHY/MAC 计数。\n"
         "旧单字符命令不需要换行；t 间隔至少 0.2 s。回执只表示已识别，完成以新鲜 SYS3 状态为准。\n"
@@ -100,16 +108,20 @@ QString commissioningGuide()
         "目标 16,000 包/s，UDP 负载 19.328 MB/s；含线路开销预算为 163.072 Mbit/s。\n"
         "主机停止接收不停止 FPGA；UdpSent / SelftestTxPass 不能证明电脑已收到。\n\n"
         "4  数字自测\n"
-        "通过 UART 确认模式，再按需 t 切换；接收端应看到 flags.bit4=1 和新的 epoch。\n"
+        "先使用本地 RTL 仿真样包与回放；实板测试需另行确认当前硬件状态。\n"
         "至少 48,000 帧、全部 128 通道匹配官方参考表且无错误/丢弃/不连续才通过。\n"
         "标称参考 pattern_id=1；改变激励/滤波系数须同步更新参考。UDP 不报告位流身份。\n"
         "自测只验证数字链路，不证明 MEMS 接线、声学 SNR 或板卡电压正常。\n\n"
         "5  实采与记录\n"
-        "接入 MEMS、退出自测，先检查直流、交流电平、削顶和相邻重复值。\n"
+        "实采数据先检查直流、交流电平、削顶和相邻重复值。\n"
         "导入真实 128 阵元坐标后再定位、波束处理和视频校准；不猜测螺旋几何。\n"
         "保存诊断报告、UART 日志和录制清单，另记位流校验值及实际电压。\n"
         "硬复位可能重用 epoch，重新启动主机接收；不要合并复位前后的同号会话。\n"
-        "相对时间 t=(64×frame_id+63−2285.5)/3072000 s，仅 bit2=0 时有效；非 UTC。"
+        "相对时间 t=(64×frame_id+63−2285.5)/3072000 s 仅对匹配参考位流且 bit2=0 时有效；非 UTC。\n\n"
+        "6  相机替换\n"
+        "当前选择 OV5640 120°无畸变商品版本，经 FPC24 转排针到开发板。\n"
+        "M128 v1 不含视频；MVID v1 已实现并完成仿真验证，实板采集仍需电气、SCCB 与板级实现确认。\n"
+        "声学定位、镜头内参/畸变、阵列到相机外参及曝光时间对齐分别验收。"
     );
 }
 

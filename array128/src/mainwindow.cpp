@@ -103,7 +103,7 @@ QString mib(quint64 bytes) { return QString::number(bytes / 1048576.0, 'f', 2) +
 }
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
-    m_store(QSettings::defaultFormat(), QSettings::UserScope, "MicArray", QCoreApplication::applicationName().endsWith("Tests") ? "MicArray128Tests" : "MicArray128")
+    m_store(QSettings::defaultFormat(), QSettings::UserScope, "MicArray", QCoreApplication::applicationName().endsWith("Tests") ? "MicArray128Tests" : "MicArrayAV")
 {
     setWindowTitle(QStringLiteral("M128 阵列采集系统"));
     resize(1440, 900);
@@ -131,12 +131,20 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     operations->addWidget(interfaceSettings); operations->addSpacing(12);
     operations->addWidget(new QLabel(QStringLiteral("视频")));
     m_cameras = new NoWheelCombo; m_cameras->setMinimumWidth(135); m_cameras->setMaximumWidth(220);
+    m_cameras->setObjectName("videoDevice");
     m_cameras->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon); m_cameras->setMinimumContentsLength(12);
     for (const auto &camera : QMediaDevices::videoInputs()) m_cameras->addItem(camera.description(), camera.id());
     if (!m_cameras->count()) m_cameras->addItem(QStringLiteral("未检测到摄像头"));
+    m_cameras->setEnabled(false); m_cameras->hide();
+    m_mvidSourceHeader = label(QStringLiteral("FPGA / MVID · 未接收"));
+    m_mvidSourceHeader->setObjectName("videoSourceHeader"); m_mvidSourceHeader->setWordWrap(false);
+    m_mvidSourceHeader->setMinimumWidth(135); m_mvidSourceHeader->setMaximumWidth(260);
+    m_mvidSourceHeader->setAccessibleName(QStringLiteral("当前视频来源"));
     m_cameraButton = new QPushButton(QStringLiteral("打开视频"));
+    m_cameraButton->setObjectName("videoOpenButton");
     auto *photo = new QPushButton(QStringLiteral("导入图像")); photo->setToolTip(QStringLiteral("导入静态参考图像，同时关闭视频采集"));
-    operations->addWidget(m_cameras, 1); operations->addWidget(m_cameraButton); operations->addWidget(photo); operations->addStretch();
+    operations->addWidget(m_cameras, 1); operations->addWidget(m_mvidSourceHeader, 1);
+    operations->addWidget(m_cameraButton); operations->addWidget(photo); operations->addStretch();
     layout->addLayout(operations);
     auto *statusRow = new QHBoxLayout;
     m_rates = label(QStringLiteral("接收速率 —  /  UDP 负载 —  /  数据时效 —")); m_rates->setObjectName("secondaryText");
@@ -163,13 +171,47 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     connect(geometrySettings, &QPushButton::clicked, this, [this] { navigate(Page::Configuration); m_configTabs->setCurrentIndex(1); });
     m_videoSink = new QVideoSink(this); m_captureSession.setVideoSink(m_videoSink);
     connect(m_videoSink, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame &frame) {
+        if (m_videoSource.transport != "qt_camera" || !m_camera || !m_camera->isActive()) return;
         const qint64 arrived = m_pipeline.monotonicNowNs();
         const auto image = frame.toImage(); if (image.isNull()) return;
-        m_monitorView->setImage(image); m_noiseView->setImage(image);
-        if (!m_fusionPaintedFrame) m_localView->setImage(image);
-        if (m_camera && m_camera->isActive() && m_fusionEnabled->isChecked()) m_fusionVideo.append(image, arrived);
+        acceptVideoFrame(image, arrived);
+    });
+    connect(&m_mvidReceiver, &MvidReceiver::frameReady, this, [this](const MvidFrame &frame) {
+        if (m_videoSource.transport != "fpga_dvp_bridge" || !m_mvidReceiver.isActive()) return;
+        const auto identity = (m_mvidSourceEndpoint + "/" + QString::number(frame.streamId)).toUtf8();
+        if (identity != m_videoSource.deviceId) { invalidateCameraBinding(); m_videoSource.deviceId = identity; }
+        m_mvidLastFrame = frame.json();
+        acceptVideoFrame(frame.image, frame.lastArrivalNs);
+    });
+    connect(&m_mvidReceiver, &MvidReceiver::errorOccurred, this, [this](const QString &error) {
+        invalidateCameraBinding(); m_videoSource.frameSize = {}; m_videoLastArrivalNs = -1;
+        showError(QStringLiteral("MVID 视频：") + error);
     });
     connect(m_cameraButton, &QPushButton::clicked, this, &MainWindow::toggleCamera);
+    connect(m_videoTransport, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_camera || m_mvidReceiver.isActive()) toggleCamera();
+        m_videoSource.transport = m_videoTransport->currentData().toString();
+        m_videoSource.deviceId = m_videoSource.transport == "qt_camera" ? m_cameras->currentData().toByteArray() : QByteArray {};
+        m_videoSource.frameSize = {};
+        m_cameras->setEnabled(m_videoSource.transport == "qt_camera");
+        updateVideoSourceHeader();
+        if (!m_loading) { invalidateCameraBinding(); saveSettings(); }
+    });
+    for (auto *field : {m_mvidBind, m_mvidBindPort, m_mvidSource, m_mvidSourcePort})
+        connect(field, &QLineEdit::textChanged, this, [this] {
+            if (m_mvidReceiver.isActive()) return;
+            m_videoSource.bridgeConfigured = mvidConfig(nullptr);
+            if (m_videoSource.transport == "fpga_dvp_bridge") {
+                m_videoSource.deviceId.clear(); m_videoSource.frameSize = {}; invalidateCameraBinding();
+            }
+        });
+    connect(m_cameras, &QComboBox::currentIndexChanged, this, [this] {
+        if (m_videoSource.transport != "qt_camera") return;
+        const auto id = m_cameras->currentData().toByteArray();
+        if (id == m_videoSource.deviceId) return;
+        m_videoSource.deviceId = id; m_videoSource.frameSize = {};
+        if (!m_loading) invalidateCameraBinding();
+    });
     auto *mediaDevices = new QMediaDevices(this);
     connect(mediaDevices, &QMediaDevices::audioOutputsChanged, this, [this] {
         if (!m_monitorEnabled->isChecked()) return;
@@ -179,20 +221,27 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     connect(mediaDevices, &QMediaDevices::videoInputsChanged, this, [this] {
         const auto selected = m_cameras->currentData().toByteArray();
         const auto devices = QMediaDevices::videoInputs();
+        const QSignalBlocker blocker(m_cameras);
         m_cameras->clear(); int index = -1;
         for (const auto &device : devices) {
             m_cameras->addItem(device.description(), device.id());
             if (device.id() == selected) index = m_cameras->count() - 1;
         }
         if (!m_cameras->count()) m_cameras->addItem(QStringLiteral("未检测到摄像头"));
+        if (m_videoSource.transport != "qt_camera") return;
         if (index >= 0) m_cameras->setCurrentIndex(index);
-        else if (m_camera) toggleCamera();
+        else {
+            if (m_camera) toggleCamera();
+            m_videoSource.deviceId = m_cameras->currentData().toByteArray();
+            m_videoSource.frameSize = {}; invalidateCameraBinding();
+        }
     });
     connect(photo, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("静态参考照片"), {}, "Images (*.jpg *.png *.bmp)");
         if (path.isEmpty()) return; QImage image(path);
         if (image.isNull()) { showError(QStringLiteral("无法读取照片")); return; }
-        if (m_camera) toggleCamera();
+        if (m_camera || m_mvidReceiver.isActive()) toggleCamera();
+        invalidateCameraBinding(); m_videoSource.frameSize = {};
         m_monitorView->setImage(image); m_localView->setImage(image); m_noiseView->setImage(image);
     });
     connect(m_connect, &QPushButton::clicked, this, [this] {
@@ -220,12 +269,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),
     connect(m_refresh, &QTimer::timeout, this, &MainWindow::refresh); m_refresh->start();
     m_audioTimer = new QTimer(this); m_audioTimer->setInterval(15);
     connect(m_audioTimer, &QTimer::timeout, this, &MainWindow::pumpAudio); m_audioTimer->start();
-    statusBar()->showMessage(QStringLiteral("M128 UDP 数据接收  |  本机 USB 视频  |  UART 串口按需连接"));
+    statusBar()->showMessage(QStringLiteral("M128 音频  |  独立 MVID 视频开发协议（未实板验证）；本机相机兼容  |  UART 按需连接"));
     refresh();
 }
 
 MainWindow::~MainWindow()
 {
+    m_mvidReceiver.stop();
     if (m_camera) m_camera->stop();
     m_captureSession.setCamera(nullptr);
     m_pipeline.stop(); resetAudio(); saveSettings();
@@ -360,6 +410,12 @@ QWidget *MainWindow::buildLocalizationPage()
     auto *save = new QPushButton(QStringLiteral("导出校准")), *load = new QPushButton(QStringLiteral("载入校准"));
     auto *files = new QWidget; auto *fileButtons = new QHBoxLayout(files); fileButtons->setContentsMargins(0, 0, 0, 0);
     fileButtons->addWidget(save); fileButtons->addWidget(load); cal->addRow(files);
+    auto *resetCamera = new QPushButton(QStringLiteral("更换镜头 / 安装后重置校准")); resetCamera->setObjectName("cameraBindingReset");
+    resetCamera->setToolTip(QStringLiteral("即使设备 ID 未变，更换镜头、焦距、裁切或安装位置后也必须重置。四点只拟合针孔视角，不验证镜头畸变或采样/曝光同步。"));
+    cal->addRow(resetCamera);
+    connect(resetCamera, &QPushButton::clicked, this, [this] {
+        invalidateCameraBinding(); showError(QStringLiteral("相机绑定和四点已清除。重新采集/拟合前禁止融合；商品“120°无畸变”不是标定。"));
+    });
     tabs->addTab(calibration, QStringLiteral("视角校准"));
     m_sourceTable = new QTableWidget(0, 5); m_sourceTable->setObjectName("srpSourceTable");
     m_sourceTable->setHorizontalHeaderLabels({QStringLiteral("目标"), QStringLiteral("方位°"), QStringLiteral("俯仰°"), QStringLiteral("可信度"), QStringLiteral("判定")});
@@ -370,7 +426,7 @@ QWidget *MainWindow::buildLocalizationPage()
     tabs->addTab(buildFusionPanel(), QStringLiteral("融合识别"));
     connect(m_localView, &FieldView::pointClicked, this, &MainWindow::calibratePoint);
     connect(m_showCalibration, &QCheckBox::toggled, this, &MainWindow::updateCalibrationTable);
-    connect(undo, &QPushButton::clicked, this, [this] { if (!m_calibration.isEmpty()) m_calibration.removeLast(); updateCalibrationTable(); });
+    connect(undo, &QPushButton::clicked, this, [this] { if (!m_calibration.isEmpty()) m_calibration.removeLast(); invalidateCameraBinding(false); updateCalibrationTable(); });
     connect(fit, &QPushButton::clicked, this, [this] {
         const auto result = fitCameraView(m_calibration, m_processing.camera, m_localView->imageSize());
         if (!result.valid) { showError(result.error); return; }
@@ -378,12 +434,21 @@ QWidget *MainWindow::buildLocalizationPage()
             result.camera.horizontalFovDegrees, result.camera.verticalFovDegrees, result.camera.rollDegrees};
         m_loading = true; for (int i = 0; i < 5; ++i) m_cameraValues[i]->setValue(values[i]); m_loading = false;
         m_collectCalibration->setChecked(false); applySettings();
-        statusBar()->showMessage(QStringLiteral("四点拟合 RMS = %1 像素").arg(result.rmsPixels, 0, 'f', 2));
+        m_cameraProfile = {m_processing.camera, m_calibration, m_localView->imageSize()};
+        if (videoActive()
+            && !m_calibrationDeviceId.isEmpty() && m_calibrationDeviceId == m_videoSource.deviceId
+            && m_calibrationFrameSize == m_videoSource.frameSize && m_videoLastArrivalNs >= 0
+            && m_pipeline.monotonicNowNs() - m_videoLastArrivalNs <= 500000000ll) {
+            m_cameraProfile.sourceTransport = m_videoSource.transport; m_cameraProfile.sourceDeviceId = m_videoSource.deviceId;
+        }
+        statusBar()->showMessage(QStringLiteral("四点针孔拟合 RMS = %1 像素；%2。未验证畸变和曝光同步。")
+            .arg(result.rmsPixels, 0, 'f', 2).arg(m_cameraProfile.sourceDeviceId.isEmpty() ? QStringLiteral("未绑定实时视频源") : QStringLiteral("已绑定当前视频源")));
     });
     connect(save, &QPushButton::clicked, this, [this] {
         const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出校准"), "m128-camera.json", "JSON (*.json)");
         if (path.isEmpty()) return;
-        const CameraProfile profile {m_processing.camera, m_calibration, m_localView->imageSize()};
+        auto profile = m_cameraProfile;
+        profile.camera = m_processing.camera; profile.samples = m_calibration; profile.referenceSize = m_localView->imageSize();
         QSaveFile file(path); if (!file.open(QIODevice::WriteOnly)) { showError(file.errorString()); return; }
         const auto bytes = profile.json();
         if (file.write(bytes) != bytes.size() || !file.commit()) showError(file.errorString());
@@ -398,7 +463,10 @@ QWidget *MainWindow::buildLocalizationPage()
             profile.camera.horizontalFovDegrees, profile.camera.verticalFovDegrees, profile.camera.rollDegrees};
         m_loading = true; for (int i = 0; i < 5; ++i) m_cameraValues[i]->setValue(values[i]); m_loading = false;
         m_calibration = profile.samples; m_collectCalibration->setChecked(false); updateCalibrationTable(); applySettings();
+        m_cameraProfile = profile; m_calibrationDeviceId.clear(); m_calibrationFrameSize = {};
+        resetFusion();
         statusBar()->showMessage(QStringLiteral("已载入视角与 %1 个校准点").arg(m_calibration.size()));
+        if (const auto gate = m_videoSource.fusionError(profile); !gate.isEmpty()) showError(gate);
         const auto currentSize = m_localView->imageSize();
         if (profile.referenceSize.isValid() && std::abs(double(profile.referenceSize.width()) / profile.referenceSize.height() - double(currentSize.width()) / currentSize.height()) > .01)
             showError(QStringLiteral("校准已载入，但参考图像宽高比与当前画面不同。请核对摄像头裁切或视频分辨率，避免叠加错位。"));
@@ -628,10 +696,24 @@ QWidget *MainWindow::buildGeometryPage()
     network->addRow(label(QStringLiteral("推荐网卡：192.168.10.1/24\n设备默认：192.168.10.2:5000\n链路要求：1000M 全双工，ARP 就绪后自动采集。")));
     interfaceLayout->addWidget(group(QStringLiteral("UDP 接收"), networkForm), 1);
     QFormLayout *auxiliary; auto *auxiliaryForm = formPage(&auxiliary);
-    auxiliary->addRow(QStringLiteral("视频接口"), label(QStringLiteral("本机 USB 摄像头，在顶部选择并打开")));
+    m_videoTransport = new NoWheelCombo; m_videoTransport->setObjectName("videoTransport");
+    m_videoTransport->addItem(QStringLiteral("开发板视频：MVID v1（开发协议）"), "fpga_dvp_bridge");
+    m_videoTransport->addItem(QStringLiteral("本机摄像头（独立兼容输入）"), "qt_camera");
+    auxiliary->addRow(QStringLiteral("视频接口"), m_videoTransport);
+    m_mvidBind = new QLineEdit; m_mvidBind->setObjectName("mvidBindAddress"); m_mvidBind->setPlaceholderText(QStringLiteral("显式指定本机 IPv4"));
+    m_mvidBindPort = new QLineEdit; m_mvidBindPort->setObjectName("mvidBindPort"); m_mvidBindPort->setPlaceholderText(QStringLiteral("视频监听端口"));
+    m_mvidSource = new QLineEdit; m_mvidSource->setObjectName("mvidSourceAddress"); m_mvidSource->setPlaceholderText(QStringLiteral("显式指定发送方 IPv4"));
+    m_mvidSourcePort = new QLineEdit; m_mvidSourcePort->setObjectName("mvidSourcePort"); m_mvidSourcePort->setPlaceholderText(QStringLiteral("发送方源端口"));
+    const auto endpointRow = [](QLineEdit *address, QLineEdit *port) {
+        auto *row = new QWidget; auto *fields = new QHBoxLayout(row); fields->setContentsMargins(0, 0, 0, 0);
+        port->setMaximumWidth(110); fields->addWidget(address, 1); fields->addWidget(port); return row;
+    };
+    auxiliary->addRow(QStringLiteral("MVID 监听"), endpointRow(m_mvidBind, m_mvidBindPort));
+    auxiliary->addRow(QStringLiteral("MVID 来源"), endpointRow(m_mvidSource, m_mvidSourcePort));
+    m_videoSourceStatus = label(); m_videoSourceStatus->setObjectName("videoSourceStatus"); auxiliary->addRow(m_videoSourceStatus);
     auxiliary->addRow(QStringLiteral("串口协议"), label(QStringLiteral("SYS3 / I2S1 / GAIN1 · 独立收发")));
     auxiliary->addRow(QStringLiteral("默认串口"), label(QStringLiteral("COM3 / 115200 8N1 / 无流控")));
-    auxiliary->addRow(QStringLiteral("UART 电平"), label(QStringLiteral("3.3 V，与 1.8 V MEMS 接口不同")));
+    auxiliary->addRow(QStringLiteral("UART 电平"), label(QStringLiteral("待核实：以 Mini200K / 转接板资料与实测为准")));
     auxiliary->addRow(label(QStringLiteral("连接后识别 SYS3；在 UART 面板手动查询板端监听与奇偶增益。\ns/h 读取状态，r 复位，t 切换自测，c 清时钟历史；录制中禁止复位、切换和增益配置。")));
     auto *serialSettings = new QPushButton(QStringLiteral("打开串口面板")); serialSettings->setObjectName("serialSettingsButton"); auxiliary->addRow(serialSettings);
     connect(serialSettings, &QPushButton::clicked, this, [this] { navigate(Page::Diagnostics); m_debugTabs->setCurrentWidget(m_serial); });
@@ -771,6 +853,7 @@ void MainWindow::applySettings()
     m_maskStatus->setText(QStringLiteral("启用 %1 / 128 路").arg(128 - disabledCount));
     m_maskStatus->setToolTip(QStringLiteral("已屏蔽：%1").arg(channelMaskText(m_processing.disabledChannels)));
     m_processing.camera = {m_cameraValues[0]->value(), m_cameraValues[1]->value(), m_cameraValues[2]->value(), m_cameraValues[3]->value(), m_cameraValues[4]->value()};
+    if (m_processing.camera != previous.camera) invalidateCameraBinding(false);
     m_processing.denoise = m_denoiseEnabled->isChecked(); m_processing.dual = m_dual->isChecked(); m_processing.adaptive = m_adaptive->isChecked();
     m_processing.coefficientB1 = m_b1->value(); m_processing.coefficientB2 = m_b2->value();
     m_processing.bandpass = m_bandpass->isChecked(); m_processing.lowHz = m_lowHz->value(); m_processing.highHz = m_highHz->value();
@@ -801,6 +884,8 @@ void MainWindow::applySettings()
 
 void MainWindow::loadSettings()
 {
+    const auto videoTransport = m_store.value("video/transport", "fpga_dvp_bridge").toString();
+    m_videoTransport->setCurrentIndex(videoTransport == "qt_camera" ? 1 : 0);
     m_bind->setText(m_store.value("network/bind", "0.0.0.0").toString()); m_source->setText(m_store.value("network/source", "192.168.10.2").toString());
     m_port->setValue(m_store.value("network/port", 5000).toInt()); m_sourcePort->setValue(m_store.value("network/sourcePort", 5000).toInt());
     const auto geometry = m_store.value("geometry").toByteArray(); QString error;
@@ -867,6 +952,7 @@ void MainWindow::loadSettings()
 
 void MainWindow::saveSettings()
 {
+    m_store.setValue("video/transport", m_videoTransport->currentData());
     if (m_serial) m_store.setValue("serial/port", m_serial->port());
     if (m_loading) return;
     m_store.setValue("network/bind", m_bind->text()); m_store.setValue("network/source", m_source->text());
@@ -921,10 +1007,112 @@ void MainWindow::openSerial(const QString &port)
     m_serial->openPort(port); navigate(Page::Diagnostics); m_debugTabs->setCurrentWidget(m_serial);
 }
 
+void MainWindow::invalidateCameraBinding(bool discardSamples)
+{
+    m_cameraProfile = {};
+    for (auto *view : {m_monitorView, m_localView, m_noiseView})
+        if (view) view->setImageRegistration(false, QStringLiteral("未标定；方向叠加已停用 · 主机到达时间仅近似 · 畸变/曝光同步未验证"));
+    if (discardSamples) {
+        m_calibration.clear(); m_calibrationDeviceId.clear(); m_calibrationFrameSize = {};
+        if (m_collectCalibration) m_collectCalibration->setChecked(false);
+        if (m_calibrationTable) updateCalibrationTable();
+    }
+    resetFusion();
+}
+
+bool MainWindow::videoActive() const
+{
+    return m_videoSource.transport == "fpga_dvp_bridge" ? m_mvidReceiver.isActive()
+        : m_videoSource.transport == "qt_camera" && m_camera && m_camera->isActive();
+}
+
+void MainWindow::updateVideoSourceHeader()
+{
+    const bool localCamera = m_videoSource.transport == "qt_camera";
+    // Keep the Qt device list intact for its own transport. Hiding it avoids
+    // attributing an MVID frame to a detected but unused laptop camera.
+    m_cameras->setVisible(localCamera);
+    m_mvidSourceHeader->setVisible(!localCamera);
+    if (localCamera) return;
+    QString state = QStringLiteral("未接收");
+    if (m_mvidReceiver.isActive()) {
+        state = m_videoSource.deviceId.isEmpty() ? QStringLiteral("等待完整帧")
+            : QStringLiteral("流 %1").arg(QString::fromUtf8(m_videoSource.deviceId).section('/', -1));
+    } else if (!m_mvidLastFrame.isEmpty()) state = QStringLiteral("已停止");
+    m_mvidSourceHeader->setText(QStringLiteral("FPGA / MVID · %1").arg(state));
+    const auto identity = m_videoSource.deviceId.isEmpty() ? QStringLiteral("尚无当前完整帧来源身份") : QString::fromUtf8(m_videoSource.deviceId);
+    m_mvidSourceHeader->setToolTip(QStringLiteral("开发板视频接口：MVID v1，未实板验证。\n%1\n本机 Qt 摄像头未用于此视频来源。").arg(identity));
+}
+
+void MainWindow::acceptVideoFrame(const QImage &image, qint64 arrivalNs)
+{
+    if (image.isNull() || arrivalNs < 0 || arrivalNs <= m_videoLastArrivalNs) return;
+    if (m_videoSource.frameSize.isValid() && m_videoSource.frameSize != image.size()) invalidateCameraBinding();
+    m_videoSource.frameSize = image.size(); m_videoLastArrivalNs = arrivalNs;
+    m_monitorView->setImage(image); m_noiseView->setImage(image);
+    if (!m_fusionPaintedFrame) m_localView->setImage(image);
+    if (m_fusionEnabled->isChecked()) m_fusionVideo.append(image, arrivalNs);
+}
+
+bool MainWindow::mvidConfig(MvidReceiverConfig *destination, QString *error) const
+{
+    MvidReceiverConfig config;
+    config.monotonicNowNs = [this] { return m_pipeline.monotonicNowNs(); };
+    config.bindAddress = QHostAddress(m_mvidBind->text().trimmed());
+    config.sourceAddress = QHostAddress(m_mvidSource->text().trimmed());
+    bool bindPortValid = false, sourcePortValid = false;
+    config.bindPort = m_mvidBindPort->text().toUShort(&bindPortValid);
+    config.sourcePort = m_mvidSourcePort->text().toUShort(&sourcePortValid);
+    if (config.bindAddress.protocol() != QAbstractSocket::IPv4Protocol || config.sourceAddress.protocol() != QAbstractSocket::IPv4Protocol
+        || config.sourceAddress == QHostAddress::AnyIPv4 || config.sourceAddress.isMulticast()
+        || config.sourceAddress == QHostAddress::Broadcast || !bindPortValid || !sourcePortValid || !config.bindPort || !config.sourcePort) {
+        if (error) *error = QStringLiteral("请明确填写 MVID 的本机 IPv4、监听端口、发送方 IPv4 和源端口（1–65535）。");
+        return false;
+    }
+    if (const auto validation = config.validate(); !validation.isEmpty()) { if (error) *error = validation; return false; }
+    if (destination) *destination = config;
+    if (error) error->clear();
+    return true;
+}
+
+bool MainWindow::startMvidCapture(QString *error)
+{
+    MvidReceiverConfig config;
+    if (!mvidConfig(&config, error)) return false;
+    invalidateCameraBinding(); m_videoSource.deviceId.clear(); m_videoSource.frameSize = {};
+    m_videoLastArrivalNs = -1; m_mvidLastFrame = {};
+    m_mvidSourceEndpoint = "mvid://" + config.sourceAddress.toString() + ":" + QString::number(config.sourcePort) + "/stream";
+    return m_mvidReceiver.start(config, error);
+}
+
+bool MainWindow::startMvidLoopback(quint16 listenPort, quint16 sourcePort, QString *error)
+{
+    if (!listenPort || !sourcePort) { if (error) *error = "Explicit nonzero loopback ports are required"; return false; }
+    if (m_camera || m_mvidReceiver.isActive()) toggleCamera();
+    m_videoTransport->setCurrentIndex(0);
+    m_mvidBind->setText("127.0.0.1"); m_mvidSource->setText("127.0.0.1");
+    m_mvidBindPort->setText(QString::number(listenPort)); m_mvidSourcePort->setText(QString::number(sourcePort));
+    const bool started = startMvidCapture(error);
+    if (started) navigate(Page::Imaging);
+    return started;
+}
+
 void MainWindow::toggleCamera()
 {
     resetFusion();
-    if (m_camera) { m_camera->stop(); m_captureSession.setCamera(nullptr); m_camera.reset(); m_cameraButton->setText(QStringLiteral("打开视频")); m_cameras->setEnabled(true); return; }
+    if (m_mvidReceiver.isActive()) {
+        m_mvidReceiver.stop(); m_videoSource.deviceId.clear(); m_videoSource.frameSize = {}; m_videoLastArrivalNs = -1;
+        invalidateCameraBinding(); return;
+    }
+    if (m_camera) {
+        m_camera->stop(); m_captureSession.setCamera(nullptr); m_camera.reset(); m_videoSource.frameSize = {}; m_videoLastArrivalNs = -1;
+        invalidateCameraBinding(); m_cameraButton->setText(QStringLiteral("打开视频"));
+        m_cameras->setEnabled(m_videoSource.transport == "qt_camera"); return;
+    }
+    if (const auto error = m_videoSource.captureError(); !error.isEmpty()) { showError(error); return; }
+    if (m_videoSource.transport == "fpga_dvp_bridge") {
+        QString error; if (!startMvidCapture(&error)) showError(error); return;
+    }
     const auto inputs = QMediaDevices::videoInputs();
     for (const auto &device : inputs) if (device.id() == m_cameras->currentData().toByteArray()) {
         m_camera = std::make_unique<QCamera>(device);
@@ -993,12 +1181,16 @@ void MainWindow::loadGeometry()
     QFile file(path); if (!file.open(QIODevice::ReadOnly)) { showError(file.errorString()); return; }
     QString error; Geometry geometry;
     if (!Geometry::load(file.readAll(), &geometry, &error)) { showError(error); return; }
+    if (geometry != m_processing.geometry) invalidateCameraBinding();
     m_processing.geometry = geometry; updateGeometryTable(); applySettings();
 }
 
 void MainWindow::calibratePoint(const QPointF &point)
 {
     if (!m_collectCalibration->isChecked()) return;
+    if (videoActive() && (m_videoLastArrivalNs < 0 || m_pipeline.monotonicNowNs() - m_videoLastArrivalNs > 500000000ll)) {
+        showError(QStringLiteral("视频未到达或已过期，不能采集实时视角校准点。")); return;
+    }
     if (m_calibration.size() >= 4) { showError(QStringLiteral("已有四点，请拟合或撤销")); return; }
     const auto state = m_pipeline.snapshot();
     const int trustedSources = int(std::count_if(state.localization.sources.cbegin(), state.localization.sources.cend(), [](const AcousticSource &source) { return source.trusted; }));
@@ -1015,6 +1207,13 @@ void MainWindow::calibratePoint(const QPointF &point)
     for (const auto &d : m_recentDirections) deviation = std::max(deviation, std::hypot(d.direction.azimuthDegrees - az, d.direction.elevationDegrees - el));
     if (deviation > 3) { showError(QStringLiteral("声源方向波动超过 3°，请保持稳定")); return; }
     for (const auto &p : m_calibration) if (std::hypot(p.normalizedVideoPoint.x() - point.x(), p.normalizedVideoPoint.y() - point.y()) < 0.12) { showError(QStringLiteral("校准点过近，请分散布置")); return; }
+    if (m_calibration.isEmpty()) {
+        const qint64 now = m_pipeline.monotonicNowNs();
+        m_calibrationDeviceId = videoActive() && m_videoLastArrivalNs >= 0 && now - m_videoLastArrivalNs <= 500000000ll
+            ? m_videoSource.deviceId : QByteArray {};
+        m_calibrationFrameSize = m_videoSource.frameSize;
+    }
+    invalidateCameraBinding(false);
     m_calibration.append({{az, el}, point, confidence, deviation}); updateCalibrationTable();
 }
 
@@ -1095,7 +1294,23 @@ void MainWindow::refresh()
     const auto age = [](qint64 ms) { return ms < 0 ? QStringLiteral("—") : QStringLiteral("%1 ms").arg(ms); };
     m_endpoint->setText(QStringLiteral("UDP %1:%2").arg(m_source->text()).arg(m_sourcePort->value()));
     m_endpoint->setToolTip(QStringLiteral("来源过滤 %1:%2 → 本机监听 %3:%4").arg(m_source->text()).arg(m_sourcePort->value()).arg(m_bind->text()).arg(m_port->value()));
-    m_cameraButton->setEnabled(bool(m_camera) || !m_cameras->currentData().toByteArray().isEmpty());
+    const auto videoCaptureError = m_videoSource.captureError();
+    updateVideoSourceHeader();
+    m_cameraButton->setEnabled(bool(m_camera) || m_mvidReceiver.isActive() || videoCaptureError.isEmpty());
+    m_cameraButton->setText(m_videoSource.transport == "fpga_dvp_bridge" ? (m_mvidReceiver.isActive() ? QStringLiteral("停止视频接收") : QStringLiteral("开始 MVID 接收"))
+        : m_camera ? QStringLiteral("关闭视频") : QStringLiteral("打开视频"));
+    for (auto *field : {m_mvidBind, m_mvidBindPort, m_mvidSource, m_mvidSourcePort})
+        field->setEnabled(!m_mvidReceiver.isActive() && m_videoSource.transport == "fpga_dvp_bridge");
+    m_cameraButton->setToolTip(videoCaptureError);
+    const auto videoCalibrationGate = m_videoSource.fusionError(m_cameraProfile);
+    const bool videoFresh = videoActive() && m_videoLastArrivalNs >= 0 && m_pipeline.monotonicNowNs() - m_videoLastArrivalNs <= 500000000ll;
+    const bool registered = videoFresh && videoCalibrationGate.isEmpty();
+    const auto videoScope = m_videoSource.transport == "fpga_dvp_bridge" ? QStringLiteral("MVID 开发协议，未实板验证") : QStringLiteral("本机兼容输入");
+    const auto registrationStatus = QStringLiteral("%1 · %2\n主机到达时间仅近似；镜头畸变 / 曝光同步未验证")
+        .arg(videoScope, registered ? QStringLiteral("仅四点针孔拟合已绑定") : videoFresh ? QStringLiteral("未标定，方向叠加已停用") : QStringLiteral("历史 / 未到达图像，方向叠加已停用"));
+    for (auto *view : {m_monitorView, m_localView, m_noiseView}) view->setImageRegistration(registered, registrationStatus);
+    m_videoSourceStatus->setText(!videoCaptureError.isEmpty() ? videoCaptureError : !videoCalibrationGate.isEmpty() ? videoCalibrationGate
+        : QStringLiteral("当前源已绑定四点针孔拟合；畸变与曝光延迟仍待独立验证。主机到达时间仅近似配对。"));
     m_rates->setText(QStringLiteral("接收 %1 包/s  |  UDP 负载 %2 MB/s  |  数据时效 %3").arg(s.packetRate, 0, 'f', 0).arg(s.byteRate / 1e6, 0, 'f', 3).arg(age(s.lastPacketAgeMs)));
     m_channelGrid->setData(s, m_monitorChannel->value());
     m_monitorChannel->setEnabled(m_monitorSource->currentIndex() == 0);

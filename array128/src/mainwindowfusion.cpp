@@ -56,7 +56,8 @@ void MainWindow::refreshFusion(const PipelineSnapshot &state)
             m_fusionGate = QStringLiteral("等待及时、有效的实采音频");
         else if (state.flags & 0x10) m_fusionGate = QStringLiteral("自测数据禁止融合定位");
         else if (state.acousticFaultFlags()) m_fusionGate = state.acousticFaultReason();
-        else if (!m_camera || !m_camera->isActive()) m_fusionGate = QStringLiteral("需要实时视频；静态图像不参与同步融合");
+        else if (const auto cameraGate = m_videoSource.fusionError(m_cameraProfile); !cameraGate.isEmpty()) m_fusionGate = cameraGate;
+        else if (!videoActive()) m_fusionGate = QStringLiteral("需要实时视频；静态图像不参与同步融合");
     }
 
     if (m_fusionGate.isEmpty() && (state.localization.generation != m_processing.generation
@@ -132,6 +133,8 @@ QJsonObject MainWindow::fusionDiagnostics() const
         {"source_u", d.sourcePoint.x()}, {"source_v", d.sourcePoint.y()}, {"confidence", d.confidence}, {"active_probability", d.activeProbability}});
     return {{"enabled", state.enabled}, {"ready", state.ready}, {"current_result", displayed},
         {"domain", "simulation_only"}, {"hardware_synchronized", false}, {"gate", m_fusionGate}, {"error", state.error},
+        {"video_source", m_videoSource.json(m_cameraProfile)},
+        {"mvid_receiver", m_mvidReceiver.snapshot()}, {"mvid_last_frame", m_mvidLastFrame},
         {"model_sha256", state.metadata["model_sha256"]}, {"runtime", state.runtimeVersion},
         {"generation", QString::number(state.generation)}, {"run", QString::number(state.run)}, {"frame", QString::number(state.frame)},
         {"frame_age_ms", state.ageMs}, {"audio_video_skew_ms", state.audioVideoSkewMs},

@@ -1,26 +1,41 @@
 # M128 螺旋阵列上位机
 
-本目录是独立的 **128 通道** Qt6 上位机，不是旧 48 通道程序的通道数开关。开发分支为 `SpiralArray`；本次开发不提交 Git。该分支从仓库根目录配置 CMake 时默认构建新 128 应用；只有显式设置 `-DMICARRAY_BUILD_LEGACY_48=ON` 才构建原应用，二者不会混合编译。
+本目录是独立的 **128 通道** Qt6 上位机。本项目以 `SpiralArray` 的 `ac5fd0ef1c325afa1e6c96ac81ae4f080edcaa23` 为基线，在 `micarray-av-integration` 分支加入独立的 MVID 视频接收。默认构建新128应用，旧48应用仅由 `-DMICARRAY_BUILD_LEGACY_48=ON` 显式启用。
+
+## MicArray_AV / Mini200K 集成
+
+- 当前目标是 **Mini200K**，上游历史MINI-200H电气说明不作为本项目接线/供电指令。接线、供电和电平以实际板卡和模组资料为准。
+- R16 使用 OV5640 广角模组，由 Mini200K 通过以太网发送图像。镜头视场和声画对齐需按实际安装校准。
+- M128 音频通过 UDP 5000 接收。独立的 [MVID v1 视频接收](doc/VideoSourceContract.md) 处理来源过滤、重组和显示。
+- `mini200k_geometry.py` 必须显式选择 `wire-v1` 或 `canonical`，保留历史坐标来源与通道重排证据。输出不等于当前硬件mapping确认。
+- `m128_replay.py` 可离线审计或仅回环重放一个连续段；BIST不能用于定位/融合。`mvid_tool.py` 可本机发送合成图案或真实RTL仿真包。
+- 相机配置升级v3，绑定来源/stream/分辨率；旧版仅恢复数值，不获得新设备标定资格。未标定或过期图像不显示声学/融合叠加；四点拟合与硬件同步/镜头畸变验收分别标注。
+- 本项目设置使用 `MicArray/MicArrayAV`，避免读写旧128程序的设置。后台loopback诊断采用独立临时INI，不打开真实相机/串口。
+
+构建后运行本页的 CTest 命令。Qt 测试报告位于构建目录的 `test-results/`，记录各测试的通过、失败及跳过原因。
+
+相机硬件资料和几何映射的 Python 回归使用完整 `MicArray_AV` 工作区中的 `config/camera_pending.json` 和 `evidence/hardware/`。单独克隆上位机分支时，这两组检查会提示缺少本地资料并跳过。MVID 协议、回放和 Qt 联调测试可在独立克隆中运行。
 
 ## 独立性与目录
 
-- `src/`：M128 UDP、UART（SYS3 / I2S1 / GAIN1）、诊断、自测、128 路 DSP、录制、USB 摄像头与界面。
+- `src/`：M128音频、MVID开发视频、UART（SYS3 / I2S1 / GAIN1）、诊断、自测、128路DSP、录制与Qt本机相机兼容输入。
 - `resources/selftest_pcm.bin`：经过 SHA-256 校验的官方 pattern_id=1 参考表，编译进资源，不需要 FPGA 工程在场。
 - `tests/fixtures/`：官方真实 RTL 仿真报文；`tests/test_array128.cpp` 覆盖协议、关键链路和界面，`tests/test_imaging.cpp` 使用独立传播距离模型验证 128 通道成像。
 - `tools/m128_tool.py`：独立标准库探针和模拟发送器。
 - `doc/host_protocol_reference.md`：2026-09-20 同步的接口参考副本。原文相对链接指向硬件仓库，不是此目录的运行依赖。
 - `doc/SpecAudit-2026-09-20.md`：与最新硬件 README 的规格核对、UI 命名及未实现边界。
 - `doc/Sys3Serial.md`：串口使用、命令确认、回归与实机验证边界。
-- 独立可执行程序 `MicArray128.exe`，独立设置 `MicArray/MicArray128`；不会读取旧程序配置。
+- 独立可执行程序 `MicArray128.exe`，本项目设置 `MicArray/MicArrayAV`；不会读取旧程序配置。
 - 只复用上一级 `src/` 中不含设备协议的 FFT、投影、四点拟合、维纳/带通/LogMMSE/AGC 和监听 FIFO 源码。WAV 读取器仅用于录制文件回归测试，不编译进生产程序。旧 `main.cpp`、TCP、48 路解码器、配置与界面不编译进新目标；旧 48 通道神经权重不用于螺旋阵列。
 
 ## 构建与启动
 
-Qt 6.5+，C++20，组件 Core/Gui/Widgets/Network/Multimedia/MultimediaWidgets/Test。开发机已配置的命令：
+需要 Qt 6.5+、C++20 和 Ninja。安装 Qt 的 Core、Gui、Widgets、Network、Multimedia、MultimediaWidgets 和 Test 组件。下例中的 Qt 安装路径可按本机调整。
 
 ```powershell
-$env:PATH = 'D:\Application\ProgramingIDE\Qt6\Tools\mingw1310_64\bin;D:\Application\ProgramingIDE\Qt6\6.11.1\mingw_64\bin;' + $env:PATH
-cmake -S array128 -B build-array128 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=D:/Application/ProgramingIDE/Qt6/6.11.1/mingw_64 -DCMAKE_CXX_COMPILER=D:/Application/ProgramingIDE/Qt6/Tools/mingw1310_64/bin/g++.exe
+$qt = 'E:/QT'
+$env:PATH = "$qt/Tools/CMake_64/bin;$qt/Tools/Ninja;$qt/Tools/mingw1310_64/bin;$qt/6.11.1/mingw_64/bin;$env:PATH"
+cmake -S array128 -B build-array128 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$qt/6.11.1/mingw_64" -DCMAKE_CXX_COMPILER="$qt/Tools/mingw1310_64/bin/g++.exe"
 cmake --build build-array128
 ctest --test-dir build-array128 --output-on-failure
 .\build-array128\MicArray128.exe
@@ -39,10 +54,10 @@ CTest 的核心套件上限为 120 秒，成像套件为 180 秒；两组在 CTe
 1. PC 千兆网卡设为 `192.168.10.1/24`，FPGA 默认 `192.168.10.2:5000`。本机默认监听所有 IPv4 地址的 UDP 5000，但只接受配置的源 IP 和源端口。
 2. Windows 需要允许该可执行程序接收上述 UDP 入站流量；程序不会自动修改网卡或防火墙。
 3. 点击“开始接收”。硬件就绪后自动发送，不需要启动命令；UDP 链路不发送 TCP、心跳、方向、模式或 ACK 命令。停止接收只关闭 PC socket；SYS3 串口操作独立于 UDP。
-4. 选择连接 PC 的 USB 摄像头后点击“打开视频”。摄像头与 FPGA 不存在硬件同步，不能声称音视频样本精确对齐；没有摄像头时可使用方向网格或静态照片。
+4. 在“接口设置”选择“开发板视频：MVID v1”。接 R16 时填写 MVID 监听 `192.168.10.1:5002` 和 MVID 来源 `192.168.10.2:5002`。点“开始 MVID 接收”，到“声源定位”页预览。R16 单视频固件可独立测试，UDP 5002 同时由一个接收器使用。
 5. “设备诊断→UART 串口”可枚举/选择端口并连接，默认 COM3、115200 8N1、无流控。连接时只接收，识别新鲜 SYS3 后开放 `s/h/r/t/c`；复位/切换/清历史需要界面确认。新版“音频控制”手动查询后可设置板端 I2S 通道/静音及所有通道的奇偶增益；录制/写盘中禁止复位、切换和应用增益。复位前暂停 UDP，恢复后手动重新接收。KEY0/KEY1 兼容保留。只有 `flags.bit4=1` 的包参与自测表比对；自测流禁止进入定位和波束降噪，但可监听、查看电平和录制证据。
 
-新版参考构建为 `MEMS_Array_uart_clk8_18v_spread3_long`，麦克风 IM72D128V01，8 路同源 CLK0–7，MEMS 接口 LVCMOS18 / 1.8 V；UART 为 3.3 V，两者不可混淆。J10/J25 属 L6，J26 属 L7；跳线、供电及真实位流须人工确认。UDP 不携带位流身份或供电测量值。
+上游的 `MEMS_Array_uart_clk8_18v_spread3_long` 和电气说明仅为历史参考，不是本项目Mini200K当前位流或供电检测。UDP不携带位流身份/电压测量。当前接口与新相机的安全接线须依据准确资料和实测，不能沿用MINI-200H或旧ATK18针相机指引。
 
 ## 页面与操作组织
 
@@ -85,7 +100,7 @@ CTest 的核心套件上限为 120 秒，成像套件为 180 秒；两组在 CTe
 - **通道质量**：CH、DATA/LR、接口/Bank、RMS/AC-RMS/直流分量、精确满量程削顶、零值数、相邻相同值、自测错误分布；提示显示 FPGA 焊盘。CLK 的负载分组由实际接线决定，不能按 CH/32 或 CH/16 推定。电平单位 dBFS，未进行灵敏度校准时不显示 Pa/dBSPL。
 - **数据报文**：头字节、u64 包号/帧号、epoch、六状态位、相对有效时间、包号和帧号独立审计。所有 64 位计数在 JSON 中写十进制字符串。
 - **UART 串口**：“系统状态 / 音频控制 / 原始字 / 事件记录”。兼容旧单字节控制和 34 字 / 312 字节 SYS3；新增板端 I2S CH0–127/静音、奇偶非负 Q2.22 增益及 14 字 I2S1/GAIN1 回帧。参数与请求/实际值三行在紧凑窗口完整常显，编辑/填入参数不自动发送。状态按域新鲜位和 1500 ms 主机时效检查；过期实际值显示未知，日志限最近 400 条。新增直流补偿使能/审核结束/拒绝位，不把 BIST 旁路后的配置寄存器当成实际处理增益。SYS3 不是位流身份验证。
-- **联调指引**：1.8 V 供电/接线、SYS3 UART、网络、自测、MEMS 实采与时间轴解释。“事件记录”按需展开，常态不占用诊断区域。
+- **联调指引**：Mini200K硬件资料待确认项、SYS3 UART、网络、自测、MEMS实采及独立MVID视频边界。“事件记录”按需展开，常态不占用诊断区域。
 
 串口操作互相串行，不建立命令队列。SYS3 命令和音频设置均不自动重试；音频设置收到回应后仅进行逐条只读查询，必须请求/保存/实际一致且新鲜、无等待、复位释放、无错误/队列溢出才确认生效。发送前状态变化则取消请求，超时后的迟到回执不能改判成功。切换自测需音频和以太网快照均新鲜，并按新 epoch、复位释放及校准加载模式确认完成；设备观察计时重启时旧命令结果失效。详细保护与验证记录见 [UART 串口说明](doc/Sys3Serial.md)。
 

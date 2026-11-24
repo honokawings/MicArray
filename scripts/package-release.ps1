@@ -452,7 +452,8 @@ $testTargets = if ($is128) { @('test_array128', 'test_array128_imaging') } else 
 }
 if ($is128) {
     $arrayCmake = Get-Content -LiteralPath (Join-Path $repoRoot 'array128/CMakeLists.txt') -Raw
-    foreach ($target in @('test_array128_fusion', 'test_array128_fusionworker', 'test_array128_fusioncontext', 'test_array128_fusionpipeline')) {
+    foreach ($target in @('test_array128_fusion', 'test_array128_fusionworker', 'test_array128_fusioncontext', 'test_array128_fusionpipeline',
+        'test_array128_camera_contract', 'test_array128_mvid', 'test_array128_avtransport')) {
         if ($arrayCmake -match "qt_add_executable\(\s*$([regex]::Escape($target))\b") { $testTargets += $target }
     }
 }

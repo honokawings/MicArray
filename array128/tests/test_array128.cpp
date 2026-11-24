@@ -1484,7 +1484,14 @@ private slots:
     {
         const auto reference = hardwareReference();
         QVERIFY(reference["reference_only"].toBool()); QVERIFY(reference["detected_firmware"].isNull());
-        QCOMPARE(reference["clock_outputs"].toInt(), 8); QCOMPARE(reference["mems_io_voltage_v"].toDouble(), 1.8);
+        QCOMPARE(reference["clock_outputs"].toInt(), 8);
+        QCOMPARE(reference["board_model"].toString(), QStringLiteral("Mini200K"));
+        QVERIFY(!reference["current_hardware_validated"].toBool());
+        QVERIFY(reference["mems_io_voltage_v"].isNull());
+        QVERIFY(reference["uart_io_voltage_v"].isNull());
+        QVERIFY(reference["camera_supply_voltage_v"].isNull());
+        QVERIFY(reference["recommended_build"].isNull());
+        QVERIFY(!commissioningGuide().contains(QStringLiteral("VADJ=1.8")));
         QCOMPARE(reference["passband_high_hz"].toInt(), 16000); QVERIFY(reference["uart_supported_by_host"].toBool());
         QVERIFY(dataPin(-1).isEmpty()); QVERIFY(dataPin(128).isEmpty());
         QSet<QString> pads;
