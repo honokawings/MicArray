@@ -19,6 +19,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
+#include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -57,6 +58,7 @@ private:
 private slots:
     void initTestCase();
     void operatorWorkspaceStartsLockedAndRetainsTheme();
+    void workspacePanelsKeepNamesWithoutVisibleHeadings();
     void adjustablePanelsSupportDragKeyboardRestoreAndRestart();
     void monitorControlsShareOnePanelInBothModes();
     void monitorGainPreviewsDragAndPersistsCompletedEdits();
@@ -145,10 +147,51 @@ void DashboardTest::operatorWorkspaceStartsLockedAndRetainsTheme()
     toggle->trigger();
 }
 
+void DashboardTest::workspacePanelsKeepNamesWithoutVisibleHeadings()
+{
+    MainWindow window;
+    window.resize(820, 520);
+    window.show();
+    QCoreApplication::processEvents();
+
+    const QStringList captions{QStringLiteral("设备连接"), QStringLiteral("监听输出"),
+                               QStringLiteral("监听频谱"), QStringLiteral("同步录制")};
+    for (const auto *label : window.findChildren<QLabel *>()) {
+        QVERIFY2(!captions.contains(label->text()), qPrintable(label->text()));
+    }
+    for (const auto *group : window.findChildren<QGroupBox *>()) {
+        QVERIFY2(group->title().isEmpty(), qPrintable(group->title()));
+        QVERIFY(!group->accessibleName().isEmpty());
+    }
+
+    const auto *monitor = window.findChild<MonitorOutputPanel *>();
+    auto *host = window.findChild<QComboBox *>(QStringLiteral("deviceHost"));
+    auto *source = window.findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+    auto *state = window.findChild<QLabel *>(QStringLiteral("connectionState"));
+    auto *listen = window.findChild<QCheckBox *>(QStringLiteral("monitorEnabledCheck"));
+    QVERIFY(monitor && host && source && state && listen);
+    QCOMPARE(host->parentWidget()->accessibleName(), QStringLiteral("设备连接"));
+    QCOMPARE(monitor->accessibleName(), QStringLiteral("监听输出"));
+    const auto checkInline = [&](QWidget *input, QWidget *control) {
+        const auto labels = input->parentWidget()->findChildren<QLabel *>();
+        const auto it = std::find_if(labels.cbegin(), labels.cend(),
+                                     [input](auto *label) { return label->buddy() == input; });
+        QVERIFY(it != labels.cend());
+        QVERIFY(control->isVisible() && !(*it)->text().isEmpty());
+        const auto labelRect = (*it)->geometry();
+        const auto controlRect = control->geometry();
+        QVERIFY(labelRect.right() < controlRect.left());
+        QVERIFY(labelRect.top() <= controlRect.center().y() && labelRect.bottom() >= controlRect.center().y());
+    };
+    checkInline(host, state);
+    checkInline(source, listen);
+}
+
 void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
 {
     QList<int> draggedWidths;
     QList<int> changedHeights;
+    QList<int> monitorWidths;
     {
         MainWindow window;
         window.resize(1080, 700);
@@ -157,10 +200,13 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
         auto *columns = window.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
         auto *left = window.findChild<QSplitter *>(QStringLiteral("controlPanes"));
         auto *right = window.findChild<QSplitter *>(QStringLiteral("displayPanes"));
-        QVERIFY(columns && left && right);
+        auto *monitor = window.findChild<QSplitter *>(QStringLiteral("monitorPanes"));
+        QVERIFY(columns && left && right && monitor);
         QCOMPARE(columns->count(), 2);
         QCOMPARE(left->count(), 3);
         QCOMPARE(right->count(), 2);
+        QCOMPARE(monitor->count(), 2);
+        QCOMPARE(monitor->orientation(), Qt::Horizontal);
         auto *grip = columns->handle(1);
         QVERIFY(grip->focusPolicy() & Qt::TabFocus);
         QVERIFY(!grip->accessibleName().isEmpty());
@@ -184,6 +230,10 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
         QTest::keyClick(right->handle(1), Qt::Key_Up, Qt::ShiftModifier);
         QVERIFY(right->sizes().first() < videoHeight);
         changedHeights = right->sizes();
+        const int initialArrayWidth = monitor->sizes().last();
+        QTest::keyClick(monitor->handle(1), Qt::Key_Left, Qt::ShiftModifier);
+        monitorWidths = monitor->sizes();
+        QVERIFY(monitorWidths.last() > initialArrayWidth);
     }
     MainWindow reopened;
     reopened.resize(1080, 700);
@@ -191,8 +241,10 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
     QCoreApplication::processEvents();
     auto *columns = reopened.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
     auto *right = reopened.findChild<QSplitter *>(QStringLiteral("displayPanes"));
+    auto *monitor = reopened.findChild<QSplitter *>(QStringLiteral("monitorPanes"));
     QCOMPARE(columns->sizes(), draggedWidths);
     QCOMPARE(right->sizes(), changedHeights);
+    QCOMPARE(monitor->sizes(), monitorWidths);
     reopened.resize(820, 520);
     QCoreApplication::processEvents();
     for (auto *split : reopened.findChildren<QSplitter *>()) {
@@ -207,6 +259,7 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
     QCoreApplication::processEvents();
     QVERIFY(columns->sizes().first() < draggedWidths.first());
     QVERIFY(right->sizes().first() > changedHeights.first());
+    QVERIFY(AppSettings{}.workspacePaneSizes(QStringLiteral("monitorPanes")).isEmpty());
 }
 
 void DashboardTest::monitorControlsShareOnePanelInBothModes()

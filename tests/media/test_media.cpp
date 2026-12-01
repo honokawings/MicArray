@@ -346,6 +346,8 @@ private slots:
     void noiseReductionWorkerResetsRaw48WarningLatchAtEpochBoundaries();
     void noiseReductionWorkerConsumesRawFramesAndPublishesSelectedSources();
     void rawMonitorShowsFirstMicrophoneBeforeDenoisingIsReady();
+    void rawChannelChangeRebuildsPausedSpectrumAndDropsOldAudio();
+    void reportsAbsoluteArrayRmsWhileMonitoringIsOff();
     void changingMonitorGainPreservesAudioAlreadyQueuedForOutput();
     void filtersDenoisedWorkerOutputWhileMonitoringIsDisabled();
     void noiseReductionWorkerHonorsPostProcessingOrder();
@@ -3895,6 +3897,99 @@ void MediaTest::rawMonitorShowsFirstMicrophoneBeforeDenoisingIsReady()
     worker.configure(settings, 48000);
     QCOMPARE(plots.count(), 1);
     QCOMPARE(qvariant_cast<NoiseReductionPlotFrame>(plots.first().at(0)).first.waveform, raw.first.waveform);
+}
+
+void MediaTest::rawChannelChangeRebuildsPausedSpectrumAndDropsOldAudio()
+{
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.monitorBufferMilliseconds = 50;
+    settings.firstPlotSource = settings.secondPlotSource = settings.monitorSource;
+    worker.configure(settings, 8000);
+    worker.setActive(true);
+    worker.setMonitorPaused(true);
+    QSignalSpy plots(&worker, &NoiseReductionWorker::plotFrameReady);
+    QSignalSpy warnings(&worker, &NoiseReductionWorker::warningRaised);
+    // The paused output queue holds four 25 ms frames. Each channel has an identifiable history.
+    for (int index = 0; index < 4; ++index) {
+        auto payload = constantArrayPayload(-0.125f);
+        fillChannelSamples(payload, 47, 1024 * (index + 1) * 256);
+        worker.processRawFrame(payload, 1, index * 25000);
+    }
+    QVERIFY(!plots.isEmpty());
+    QCOMPARE(warnings.size(), 0);
+    plots.clear();
+    worker.setStreamGeneration(23);
+    settings.rawMonitorChannel = 47;
+    worker.configure(settings, 8000);
+    QCOMPARE(plots.size(), 1);
+    const auto snapshot = qvariant_cast<NoiseReductionPlotFrame>(plots.takeFirst().first());
+    QCOMPARE(snapshot.streamGeneration, quint64(23));
+    QCOMPARE(snapshot.rawMonitorChannel, 47);
+    QCOMPARE(snapshot.timestampMicroseconds, 1075000);
+    QCOMPARE(snapshot.first.waveform.size(), 800);
+    for (int sample = 0; sample < 800; ++sample) {
+        QCOMPARE(snapshot.first.waveform.at(sample), (1 + sample / 200) / 32.0f);
+    }
+
+    auto next = constantArrayPayload(-0.125f);
+    fillChannelSamples(next, 47, -16384 * 256);
+    worker.processRawFrame(next, 1, 125000);
+    QCOMPARE(warnings.size(), 0);
+    QCOMPARE(plots.size(), 1);
+    QCOMPARE(qvariant_cast<NoiseReductionPlotFrame>(plots.takeFirst().first()).first.waveform.last(), -0.5f);
+    worker.setActive(false);
+    worker.setActive(true);
+    settings.rawMonitorChannel = 3;
+    worker.configure(settings, 8000);
+    QCOMPARE(plots.size(), 0);
+}
+
+void MediaTest::reportsAbsoluteArrayRmsWhileMonitoringIsOff()
+{
+    for (auto mode : {NoiseReductionInputMode::Raw48SoftwareBeamforming,
+                      NoiseReductionInputMode::FpgaBeamformedChannels}) {
+        NoiseReductionWorker worker;
+        NoiseReductionSettings settings;
+        settings.enabled = true;
+        settings.inputMode = mode;
+        settings.monitorEnabled = false;
+        settings.monitorGainDb = 48;
+        worker.configure(settings, 48000);
+        worker.setActive(true);
+        worker.setStreamGeneration(12);
+        QSignalSpy levels(&worker, &NoiseReductionWorker::elementLevelsReady);
+        const QByteArray silence(AudioFrameDecoder::FramePayloadBytes, '\0');
+        QByteArray pulse = silence;
+        fillChannelSamples(pulse, 3, -16384 * 256);
+        putSample(pulse, 0, 47, -32768 * 256);
+        worker.processRawFrame(pulse, 2, 0);
+        QCOMPARE(levels.size(), 1);
+        const auto first = levels.takeFirst();
+        QCOMPARE(first[0].toULongLong(), quint64(12));
+        const auto dbfs = first[1].value<QVector<float>>();
+        QCOMPARE(dbfs.size(), 48);
+        QCOMPARE(dbfs[0], -120.0f);
+        QVERIFY(qAbs(dbfs[3] + 6.0206f) < 0.001f);
+        QVERIFY(qAbs(dbfs[47] + 23.0103f) < 0.001f);
+
+        for (int frame = 1; frame <= 11; ++frame) {
+            worker.processRawFrame(frame == 1 ? pulse : silence, 2, frame * 4167);
+        }
+        QCOMPARE(levels.size(), 0);
+        worker.processRawFrame(silence, 2, 50000);
+        QCOMPARE(levels.size(), 1);
+        const auto averaged = levels.takeFirst()[1].value<QVector<float>>();
+        QVERIFY(qAbs(averaged[3] - 10.0 * std::log10(0.25 / 12.0)) < 0.001);
+        worker.processRawFrame(pulse.left(12), 2, 100000);
+        QCOMPARE(levels.size(), 0);
+        worker.setActive(false);
+        worker.setActive(true);
+        worker.processRawFrame(silence, 0, 0);
+        QCOMPARE(levels.takeFirst()[1].value<QVector<float>>(), QVector<float>(48, -120.0f));
+    }
 }
 
 void MediaTest::changingMonitorGainPreservesAudioAlreadyQueuedForOutput()

@@ -55,6 +55,7 @@ set(MICARRAY_SOURCES
     src/monitoring/healthmonitor.cpp
     src/protocol/protocolcodec.cpp
     src/protocol/protocolworker.cpp
+    src/ui/arraylevelwidget.cpp
     src/ui/coefficientpad.cpp
     src/ui/developeraccess.cpp
     src/ui/livelocalizationview.cpp
@@ -117,6 +118,7 @@ set(MICARRAY_HEADERS
     src/monitoring/healthmonitor.h
     src/protocol/protocolcodec.h
     src/protocol/protocolworker.h
+    src/ui/arraylevelwidget.h
     src/ui/coefficientpad.h
     src/ui/developeraccess.h
     src/ui/livelocalizationview.h
@@ -180,6 +182,7 @@ add_micarray_test(test_analysis tests/analysis/test_audioanalysis.cpp)
 add_micarray_test(test_avsession tests/media/test_avsession.cpp)
 add_micarray_test(test_developeraccess tests/ui/test_developeraccess.cpp)
 add_micarray_test(test_processingworkspace tests/ui/test_processingworkspace.cpp)
+add_micarray_test(test_arraylevelwidget tests/ui/test_arraylevelwidget.cpp)
 
 qt_add_executable(train_neural_srp_peak
     tools/train_neural_srp_peak.cpp

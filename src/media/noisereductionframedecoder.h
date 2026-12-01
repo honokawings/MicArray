@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media/audioframedecoder.h"
+
 #include <QByteArray>
 #include <QString>
 #include <QVector>
@@ -17,7 +19,8 @@ struct NoiseReductionInputFrame {
 class NoiseReductionFrameDecoder
 {
 public:
-    NoiseReductionInputFrame decode(const QByteArray &payload) const;
+    NoiseReductionInputFrame decode(const QByteArray &payload,
+                                    AudioFrameDecoder::ElementEnergy *elementEnergy = nullptr) const;
 };
 
 } // namespace MicArray

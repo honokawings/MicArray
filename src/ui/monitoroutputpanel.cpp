@@ -1,5 +1,6 @@
 #include "ui/monitoroutputpanel.h"
 
+#include "media/audioframedecoder.h"
 #include "media/noisereductiontypes.h"
 
 #include <QCheckBox>
@@ -26,22 +27,14 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
 {
     setObjectName(QStringLiteral("monitorOutputPanel"));
     setProperty("panel", true);
+    setAccessibleName(tr("监听输出"));
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *layout = new QVBoxLayout(this);
     layout->setAlignment(Qt::AlignTop);
     layout->setContentsMargins(10, 6, 10, 6);
     layout->setSpacing(4);
-    auto *header = new QHBoxLayout;
-    auto *title = new QLabel(QStringLiteral("监听输出"), this);
-    QFont titleFont = title->font();
-    titleFont.setBold(true);
-    title->setFont(titleFont);
-    header->addWidget(title);
-    header->addStretch();
     m_enabled->setObjectName(QStringLiteral("monitorEnabledCheck"));
     m_enabled->setAccessibleName(QStringLiteral("播放监听音频"));
-    header->addWidget(m_enabled);
-    layout->addLayout(header);
 
     auto *controls = new QGridLayout;
     controls->setHorizontalSpacing(10);
@@ -50,7 +43,12 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     controls->setColumnStretch(1, 1);
     auto *sourceLabel = new QLabel(tr("监听源"), this);
     sourceLabel->setBuddy(m_source);
-    controls->addWidget(sourceLabel, 0, 0);
+    auto *sourceHeader = new QHBoxLayout;
+    sourceHeader->setSpacing(10);
+    sourceHeader->addWidget(sourceLabel);
+    sourceHeader->addWidget(m_enabled);
+    sourceHeader->addStretch();
+    controls->addLayout(sourceHeader, 0, 0);
     m_source->setObjectName(QStringLiteral("monitorSourceCombo"));
     m_source->setAccessibleName(QStringLiteral("监听源"));
     m_source->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -124,6 +122,7 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
 void MonitorOutputPanel::restore(const NoiseReductionSettings &settings)
 {
     const QSignalBlocker blocker(this);
+    m_rawChannel = settings.rawMonitorChannel;
     m_enabled->setChecked(settings.monitorEnabled);
     m_source->setCurrentIndex(m_source->findData(static_cast<int>(settings.monitorSource)));
     m_gain->setValue(qRound(settings.monitorGainDb * 100.0));
@@ -134,6 +133,7 @@ void MonitorOutputPanel::applyTo(NoiseReductionSettings &settings) const
 {
     settings.monitorEnabled = m_enabled->isChecked();
     settings.monitorSource = static_cast<NoiseSignalSource>(m_source->currentData().toInt());
+    settings.rawMonitorChannel = m_rawChannel;
     if (qRound(settings.monitorGainDb * 100.0) != m_gain->value()) {
         settings.monitorGainDb = m_gain->value() / 100.0;
     }
@@ -141,6 +141,23 @@ void MonitorOutputPanel::applyTo(NoiseReductionSettings &settings) const
     settings.secondPlotSource = settings.monitorSource;
     if (!m_bufferRow->isHidden()) {
         settings.monitorBufferMilliseconds = m_buffer->value();
+    }
+}
+
+void MonitorOutputPanel::selectRawChannel(int channel)
+{
+    if (channel < 0 || channel >= AudioFrameDecoder::ChannelCount) {
+        return;
+    }
+    const int raw = m_source->findData(static_cast<int>(NoiseSignalSource::FirstElement));
+    if (m_source->currentIndex() == raw && m_rawChannel == channel) {
+        return;
+    }
+    m_rawChannel = channel;
+    if (m_source->currentIndex() == raw) {
+        emit settingsChanged();
+    } else {
+        m_source->setCurrentIndex(raw);
     }
 }
 

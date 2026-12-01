@@ -73,17 +73,6 @@ QFrame[panel="true"], QGroupBox, QTabWidget::pane {
     border: 1px solid palette(mid);
     border-radius: 6px;
 }
-QGroupBox {
-    margin-top: 10px;
-    padding-top: 9px;
-    font-weight: 600;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 5px;
-    color: palette(window-text);
-}
 QTabWidget::tab-bar {
     alignment: left;
 }

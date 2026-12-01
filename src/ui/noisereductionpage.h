@@ -18,6 +18,7 @@ class QTabWidget;
 
 namespace MicArray {
 
+class ArrayLevelWidget;
 class CoefficientPad;
 class LiveLocalizationPage;
 class MonitorOutputPanel;
@@ -91,6 +92,7 @@ private:
     WorkspaceSplitter *m_columns = nullptr;
     WorkspaceSplitter *m_leftPanes = nullptr;
     WorkspaceSplitter *m_rightPanes = nullptr;
+    WorkspaceSplitter *m_monitorPanes = nullptr;
     MonitorOutputPanel *m_monitorPanel = nullptr;
     bool m_monitorGainDirty = false;
     QWidget *m_sourcePage = nullptr;
@@ -100,6 +102,7 @@ private:
     LiveLocalizationPage *m_localization = nullptr;
     NoiseReductionVideoWidget *m_videoView = nullptr;
     PowerSpectrumWidget *m_spectrum = nullptr;
+    ArrayLevelWidget *m_arrayLevels = nullptr;
     CoefficientPad *m_pad = nullptr;
     QLabel *m_coefficientValues = nullptr;
     QWidget *m_beamOutlineRow = nullptr;

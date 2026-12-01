@@ -2,6 +2,7 @@
 
 #include "media/audioframedecoder.h"
 #include "media/bandpassfilter.h"
+#include "ui/arraylevelwidget.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
 #include "ui/monitoroutputpanel.h"
@@ -87,9 +88,17 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
     connect(m_worker, &NoiseReductionWorker::plotFrameReady, this,
             [this](const NoiseReductionPlotFrame &frame) {
         if (m_active && m_streamGeneration == frame.streamGeneration
-            && frame.first.source == m_settings.monitorSource) {
+            && frame.first.source == m_settings.monitorSource
+            && (frame.first.source != NoiseSignalSource::FirstElement
+                || frame.rawMonitorChannel == m_settings.rawMonitorChannel)) {
             m_spectrum->setSpectrum(noiseSignalSourceName(frame.first.source),
                                     frame.first.spectrumDbfs, frame.sampleRate);
+        }
+    });
+    connect(m_worker, &NoiseReductionWorker::elementLevelsReady, this,
+            [this](quint64 generation, const QVector<float> &levelsDbfs) {
+        if (m_active && generation == m_streamGeneration) {
+            m_arrayLevels->setLevels(levelsDbfs);
         }
     });
     m_workerThread.start();
@@ -114,6 +123,7 @@ void NoiseReductionPage::setActive(bool active)
     advanceStreamGeneration();
     if (!active) {
         m_spectrum->clear();
+        m_arrayLevels->clearLevels();
         setVideoFrame({}, 0, 0);
     }
     m_localization->setActive(active);
@@ -142,6 +152,7 @@ void NoiseReductionPage::resetPanelLayout()
     m_columns->resetSizes();
     m_leftPanes->resetSizes();
     m_rightPanes->resetSizes();
+    m_monitorPanes->resetSizes();
 }
 
 void NoiseReductionPage::advanceStreamGeneration()
@@ -222,18 +233,15 @@ void NoiseReductionPage::buildUi()
     m_videoView = new NoiseReductionVideoWidget(m_rightPanes);
     m_videoView->setProjectionMode(NoiseDirectionProjectionMode::CalibratedPinhole);
     m_rightPanes->addWidget(m_videoView);
-    auto *spectrumPanel = new QFrame(m_rightPanes);
-    spectrumPanel->setProperty("panel", true);
-    auto *spectrumLayout = new QVBoxLayout(spectrumPanel);
-    spectrumLayout->setContentsMargins(12, 8, 12, 8);
-    spectrumLayout->setSpacing(6);
-    spectrumLayout->addWidget(new QLabel(QStringLiteral("监听频谱"), spectrumPanel));
-    m_spectrum = new PowerSpectrumWidget(spectrumPanel);
+    m_monitorPanes = new WorkspaceSplitter(Qt::Horizontal, QStringLiteral("monitorPanes"), m_settingsStore, m_rightPanes);
+    m_spectrum = new PowerSpectrumWidget(m_monitorPanes);
     m_spectrum->setObjectName(QStringLiteral("monitorSpectrum"));
     m_spectrum->setAccessibleName(QStringLiteral("所选监听源的频谱"));
-    m_spectrum->setMinimumHeight(68);
-    spectrumLayout->addWidget(m_spectrum, 1);
-    m_rightPanes->addWidget(spectrumPanel);
+    m_spectrum->setMinimumSize(166, 68);
+    m_monitorPanes->addWidget(m_spectrum);
+    m_arrayLevels = new ArrayLevelWidget(m_monitorPanes);
+    m_monitorPanes->addWidget(m_arrayLevels);
+    m_rightPanes->addWidget(m_monitorPanes);
     m_columns->addWidget(m_rightPanes);
 
     m_columns->initialize({tr("控制区与显示区的宽度")}, [this] {
@@ -250,10 +258,15 @@ void NoiseReductionPage::buildUi()
                                         std::min(preferredConnection, connectionBudget));
         return QList<int>{connection, monitor, std::max(1, available - connection - monitor)};
     });
-    m_rightPanes->initialize({tr("视频与监听频谱的高度")}, [this] {
+    m_rightPanes->initialize({tr("视频与监听区域的高度")}, [this] {
         const int available = m_rightPanes->height() - m_rightPanes->handleWidth();
         const int spectrum = std::clamp(available / 4, 112, 200);
         return QList<int>{std::max(1, available - spectrum), spectrum};
+    });
+    m_monitorPanes->initialize({tr("频谱与阵元电平的宽度")}, [this] {
+        const int available = m_monitorPanes->width() - m_monitorPanes->handleWidth();
+        const int arrayWidth = std::clamp(qRound(available * 0.30), 128, 300);
+        return QList<int>{std::max(1, available - arrayWidth), arrayWidth};
     });
     m_connectionSlot->installEventFilter(this);
 
@@ -396,8 +409,8 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_beamOutlineScale->setValue(BeamOutlineDefaultPercent);
     m_nodeParameterStack->addWidget(suppression);
     layout->addWidget(m_nodeParameterStack);
-    auto *bandPassGroup =
-        new QGroupBox(QStringLiteral("输出带通滤波"), panel);
+    auto *bandPassGroup = new QGroupBox(panel);
+    bandPassGroup->setAccessibleName(tr("输出带通滤波"));
     bandPassGroup->setObjectName(
         QStringLiteral("noiseReductionBandPassParameters"));
     auto *bandPassLayout = new QFormLayout(bandPassGroup);
@@ -438,8 +451,8 @@ QWidget *NoiseReductionPage::buildNoisePanel()
                            m_bandPassHighSpin);
     m_nodeParameterStack->addWidget(bandPassGroup);
 
-    auto *logMmseGroup =
-        new QGroupBox(QStringLiteral("LogMMSE 降噪"), panel);
+    auto *logMmseGroup = new QGroupBox(panel);
+    logMmseGroup->setAccessibleName(tr("LogMMSE 降噪"));
     logMmseGroup->setObjectName(
         QStringLiteral("noiseReductionLogMmseParameters"));
     auto *logMmseLayout = new QFormLayout(logMmseGroup);
@@ -493,8 +506,8 @@ QWidget *NoiseReductionPage::buildNoisePanel()
                           m_logMmseMinimumGainSpin);
     m_nodeParameterStack->addWidget(logMmseGroup);
 
-    auto *agcGroup =
-        new QGroupBox(QStringLiteral("自动增益控制"), panel);
+    auto *agcGroup = new QGroupBox(panel);
+    agcGroup->setAccessibleName(tr("自动增益控制"));
     agcGroup->setObjectName(
         QStringLiteral("noiseReductionAgcParameters"));
     auto *agcLayout = new QFormLayout(agcGroup);
@@ -609,6 +622,7 @@ void NoiseReductionPage::restoreSettings()
     refreshCoefficients();
     refreshDirectionMarkers();
     m_monitorPanel->restore(m_settings);
+    m_arrayLevels->setSelectedChannel(m_settings.rawMonitorChannel);
     m_bandPassEnabledCheck->setChecked(m_settings.bandPass.enabled);
     setBandPassCutoffs(m_settings.bandPass.lowCutoffHz, m_settings.bandPass.highCutoffHz);
     auto &filter = m_settings.bandPass;
@@ -667,14 +681,21 @@ void NoiseReductionPage::connectUi()
     connect(m_monitorPanel, &MonitorOutputPanel::gainChanged,
             m_worker, &NoiseReductionWorker::setMonitorGainDb, Qt::QueuedConnection);
     connect(m_monitorPanel, &MonitorOutputPanel::gainEditingFinished, this, &NoiseReductionPage::savePendingMonitorGain);
+    connect(m_arrayLevels, &ArrayLevelWidget::channelSelected, m_monitorPanel, &MonitorOutputPanel::selectRawChannel);
     connect(m_monitorPanel, &MonitorOutputPanel::settingsChanged, this, [this] {
         const auto previous = m_settings.monitorSource;
+        const int previousChannel = m_settings.rawMonitorChannel;
         m_monitorPanel->applyTo(m_settings);
-        if (m_settings.monitorSource != previous) {
+        const bool channelChanged = previousChannel != m_settings.rawMonitorChannel;
+        if (m_settings.monitorSource != previous || channelChanged) {
             advanceStreamGeneration();
             m_spectrum->clear();
         }
-        configure();
+        const bool channelOnly = channelChanged && previous == m_settings.monitorSource;
+        configure(!channelOnly);
+        if (channelOnly && m_settingsStore) {
+            m_settingsStore->saveRawMonitorChannel(m_settings.rawMonitorChannel);
+        }
     });
     connect(m_bandPassEnabledCheck, &QCheckBox::toggled,
             this, settingsChanged);

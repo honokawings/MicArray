@@ -3,8 +3,6 @@
 #include "analysis/arraygeometry.h"
 #include "media/audioframedecoder.h"
 
-#include <QtEndian>
-
 #include <algorithm>
 #include <cmath>
 
@@ -42,7 +40,7 @@ void FractionalDelayBeamformer::configure(
 }
 
 BeamformedDirectionFrame FractionalDelayBeamformer::process(
-    const QByteArray &payload)
+    const QByteArray &payload, AudioFrameDecoder::ElementEnergy *elementEnergy)
 {
     BeamformedDirectionFrame frame;
     if (payload.size() != AudioFrameDecoder::FramePayloadBytes) {
@@ -66,12 +64,11 @@ BeamformedDirectionFrame FractionalDelayBeamformer::process(
         for (int channel = 0; channel < AudioFrameDecoder::ChannelCount; ++channel) {
             const int offset = sampleOffset
                 + channel * AudioFrameDecoder::BytesPerChannel;
-            const qint32 raw = qFromLittleEndian<qint32>(
-                reinterpret_cast<const uchar *>(payload.constData() + offset));
-            current[static_cast<size_t>(channel)] =
-                std::clamp(static_cast<float>(raw >> 8) / 32768.0f,
-                           -1.0f,
-                           1.0f);
+            const float value = AudioFrameDecoder::normalizedSample(payload.constData() + offset);
+            current[channel] = value;
+            if (elementEnergy) {
+                (*elementEnergy)[channel] += value * value;
+            }
         }
         frame.firstElement.append(current[0]);
 

@@ -121,6 +121,7 @@ public:
     void saveLiveLocalization(const LiveLocalizationSettings &settings);
     void saveNoiseReduction(const NoiseReductionSettings &settings);
     void saveMonitorGainDb(double gainDb);
+    void saveRawMonitorChannel(int channel);
     void saveBeamOutlineScalePercent(int percent);
     bool saveGainConfiguration(const GainConfiguration &configuration, QString *error = nullptr);
 

@@ -313,8 +313,8 @@ void LiveLocalizationPage::buildUi()
         new QVBoxLayout(calibrationTab);
     calibrationTabLayout->setContentsMargins(4, 8, 4, 8);
 
-    auto *localizationGroup = new QGroupBox(
-        QStringLiteral("实时定位"), realtimePanel);
+    auto *localizationGroup = new QGroupBox(realtimePanel);
+    localizationGroup->setAccessibleName(tr("实时定位"));
     auto *localizationLayout = new QFormLayout(localizationGroup);
     localizationLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_spatialResolutionModeCombo =
@@ -419,8 +419,8 @@ void LiveLocalizationPage::buildUi()
     realtimePanelLayout->addStretch();
     realtimeTab->setWidget(realtimePanel);
 
-    auto *cameraGroup = new QGroupBox(
-        QStringLiteral("视频视角参数"), calibrationTab);
+    auto *cameraGroup = new QGroupBox(calibrationTab);
+    cameraGroup->setAccessibleName(tr("视频视角参数"));
     auto *cameraLayout = new QFormLayout(cameraGroup);
     cameraLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_centerAzimuthSpin = angleSpin(
@@ -448,8 +448,8 @@ void LiveLocalizationPage::buildUi()
     cameraLayout->addRow(restoreRow);
     calibrationTabLayout->addWidget(cameraGroup);
 
-    auto *calibrationGroup = new QGroupBox(
-        QStringLiteral("四点视频校准"), calibrationTab);
+    auto *calibrationGroup = new QGroupBox(calibrationTab);
+    calibrationGroup->setAccessibleName(tr("四点视频校准"));
     auto *calibrationLayout = new QVBoxLayout(calibrationGroup);
     auto *calibrationButtons = new QHBoxLayout;
     m_startCalibrationButton = new QPushButton(QStringLiteral("开始四点校准"),

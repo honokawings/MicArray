@@ -2,6 +2,7 @@
 
 #include "control/controlvalues.h"
 #include "control/directioncontrolmapper.h"
+#include "media/audioframedecoder.h"
 
 #include <QSettings>
 #include <QRegularExpression>
@@ -501,6 +502,9 @@ NoiseReductionSettings sanitizeNoiseReductionSettings(
         defaults.dualB2SuppressionCoefficient);
     if (!validNoiseSource(value.monitorSource)) {
         value.monitorSource = defaults.monitorSource;
+    }
+    if (value.rawMonitorChannel < 0 || value.rawMonitorChannel >= AudioFrameDecoder::ChannelCount) {
+        value.rawMonitorChannel = defaults.rawMonitorChannel;
     }
     if (!validNoiseSource(value.firstPlotSource)) {
         value.firstPlotSource = defaults.firstPlotSource;
@@ -1086,6 +1090,8 @@ NoiseReductionSettings AppSettings::noiseReduction() const
         m_settings->value(group + QStringLiteral("monitorSource"),
                           noiseSourceKey(defaults.monitorSource)).toString(),
         defaults.monitorSource);
+    readIntegerSetting(m_settings->value(group + QStringLiteral("rawMonitorChannel")),
+                       &value.rawMonitorChannel);
     value.firstPlotSource = noiseSourceFromKey(
         m_settings->value(group + QStringLiteral("firstPlotSource"),
                           noiseSourceKey(defaults.firstPlotSource)).toString(),
@@ -1519,6 +1525,12 @@ void AppSettings::saveMonitorGainDb(double gainDb)
     m_settings->setValue(QStringLiteral("noiseReduction/monitorGainDb"), sanitizedMonitorGainDb(gainDb));
 }
 
+void AppSettings::saveRawMonitorChannel(int channel)
+{
+    m_settings->setValue(QStringLiteral("noiseReduction/rawMonitorChannel"),
+                         channel >= 0 && channel < AudioFrameDecoder::ChannelCount ? channel : 0);
+}
+
 void AppSettings::saveBeamOutlineScalePercent(int percent)
 {
     m_settings->setValue(QStringLiteral("noiseReduction/beamOutlineScalePercent"),
@@ -1554,6 +1566,7 @@ void AppSettings::saveNoiseReduction(
     m_settings->setValue(group + QStringLiteral("monitorSource"),
                          noiseSourceKey(value.monitorSource));
     saveMonitorGainDb(value.monitorGainDb);
+    saveRawMonitorChannel(value.rawMonitorChannel);
     m_settings->setValue(group + QStringLiteral("firstPlotSource"),
                          noiseSourceKey(value.firstPlotSource));
     m_settings->setValue(group + QStringLiteral("secondPlotSource"),

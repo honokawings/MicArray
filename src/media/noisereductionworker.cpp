@@ -31,6 +31,16 @@ int recordingStageIndex(NoiseReductionDataFlowStage stage)
     return static_cast<int>(stage);
 }
 
+void appendRawChannel(const QByteArray &payload, int channel, QVector<float> &samples)
+{
+    // All callers hold validated, fixed-size audio frames.
+    for (int sample = 0; sample < AudioFrameDecoder::SamplesPerFrame; ++sample) {
+        const int offset = sample * AudioFrameDecoder::BytesPerSamplePoint
+            + channel * AudioFrameDecoder::BytesPerChannel;
+        samples.append(AudioFrameDecoder::normalizedSample(payload.constData() + offset));
+    }
+}
+
 NoiseReductionDataFlowStage dataFlowStage(NoisePostProcessingNode node)
 {
     switch (node) {
@@ -158,10 +168,19 @@ void NoiseReductionWorker::configure(
         m_settings.monitorEnabled != settings.monitorEnabled;
     const bool monitorChanged =
         m_settings.monitorSource != settings.monitorSource;
+    const int rawChannel = settings.rawMonitorChannel >= 0
+        && settings.rawMonitorChannel < AudioFrameDecoder::ChannelCount ? settings.rawMonitorChannel : 0;
+    const bool rawChannelChanged = m_settings.rawMonitorChannel != rawChannel;
+    const bool rawOutputChanged = rawChannelChanged && settings.monitorSource == NoiseSignalSource::FirstElement;
+    const bool rawPlotChanged = rawChannelChanged && (settings.firstPlotSource == NoiseSignalSource::FirstElement
+                                                       || settings.secondPlotSource == NoiseSignalSource::FirstElement);
+    const bool steeringChanged = m_settings.enhancedA != settings.enhancedA
+        || m_settings.suppressionB1 != settings.suppressionB1 || m_settings.suppressionB2 != settings.suppressionB2;
     const bool monitorBufferChanged =
         m_settings.monitorBufferMilliseconds
             != sanitizedMonitorBufferMilliseconds;
     m_settings = settings;
+    m_settings.rawMonitorChannel = rawChannel;
     m_settings.postProcessingOrder =
         normalizedPostProcessingOrder(
             m_settings.postProcessingOrder);
@@ -169,10 +188,9 @@ void NoiseReductionWorker::configure(
     m_settings.monitorBufferMilliseconds =
         sanitizedMonitorBufferMilliseconds;
     m_sampleRate = sanitizedSampleRate;
-    m_beamformer.configure(m_sampleRate,
-                           m_settings.enhancedA,
-                           m_settings.suppressionB1,
-                           m_settings.suppressionB2);
+    if (sampleRateChanged || inputModeChanged || enabledChanged || steeringChanged) {
+        m_beamformer.configure(m_sampleRate, m_settings.enhancedA, m_settings.suppressionB1, m_settings.suppressionB2);
+    }
     if (sampleRateChanged || inputModeChanged || enabledChanged) {
         m_beamformer.reset();
         m_raw48InvalidWarningActive = false;
@@ -239,16 +257,18 @@ void NoiseReductionWorker::configure(
         || postProcessingOrderChanged;
     if (processingChanged) {
         resetProcessing();
+    } else if (rawChannelChanged) {
+        restoreRawChannelHistory();
     }
-    if (processingChanged || monitorChanged || monitorEnabledChanged || monitorBufferChanged) {
+    if (processingChanged || monitorChanged || rawOutputChanged || monitorEnabledChanged || monitorBufferChanged) {
         closeAudioOutput();
         m_monitorBuffer.configure(
             m_sampleRate, m_settings.monitorBufferMilliseconds);
     }
-    if (monitorChanged && m_active && m_lastPlotTimestamp >= 0
+    if ((monitorChanged || rawPlotChanged) && m_active && m_latestInputTimestamp >= 0
         && !m_history.at(sourceIndex(m_settings.firstPlotSource)).isEmpty()
         && !m_history.at(sourceIndex(m_settings.secondPlotSource)).isEmpty()) {
-        publishPlot(m_lastPlotTimestamp);
+        publishPlot(m_latestInputTimestamp);
     }
     emit statusChanged(m_settings.enabled
                            ? QStringLiteral("降噪处理已启用")
@@ -298,6 +318,7 @@ void NoiseReductionWorker::setMonitorPaused(bool paused)
     }
     m_monitorPaused = paused;
     if (paused) {
+        publishElementLevels();
         m_monitorDrainTimer->stop();
         if (m_audioSink) {
             m_audioSink->suspend();
@@ -312,6 +333,7 @@ void NoiseReductionWorker::setMonitorPaused(bool paused)
 
 void NoiseReductionWorker::finishMonitorStream()
 {
+    publishElementLevels();
     if (!m_active || m_inputTimeline.empty()) {
         return;
     }
@@ -346,9 +368,10 @@ void NoiseReductionWorker::processRawFrame(
 
     const bool raw48Input = m_settings.inputMode
         == NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    const qint64 timestamp = static_cast<qint64>(timestampSeconds) * 1000000 + timestampMicros;
     NoiseReductionInputFrame input;
     if (raw48Input) {
-        BeamformedDirectionFrame beamformed = m_beamformer.process(payload);
+        BeamformedDirectionFrame beamformed = m_beamformer.process(payload, &m_elementEnergy);
         input.valid = beamformed.valid;
         input.error = std::move(beamformed.error);
         input.channels[0] = std::move(beamformed.firstElement);
@@ -356,7 +379,7 @@ void NoiseReductionWorker::processRawFrame(
         input.channels[2] = std::move(beamformed.suppressionB1);
         input.channels[3] = std::move(beamformed.suppressionB2);
     } else {
-        input = m_decoder.decode(payload);
+        input = m_decoder.decode(payload, &m_elementEnergy);
     }
     if (!input.valid) {
         if (!raw48Input || !m_raw48InvalidWarningActive) {
@@ -370,6 +393,23 @@ void NoiseReductionWorker::processRawFrame(
     }
     if (raw48Input) {
         m_raw48InvalidWarningActive = false;
+    }
+    m_latestInputTimestamp = timestamp;
+    m_levelSampleCount += AudioFrameDecoder::SamplesPerFrame;
+    if (m_lastLevelTimestamp < 0 || timestamp < m_lastLevelTimestamp
+        || timestamp - m_lastLevelTimestamp >= PlotIntervalMicroseconds
+        || m_levelSampleCount >= m_sampleRate * PlotIntervalMicroseconds / 1000000) {
+        publishElementLevels();
+    }
+    m_recentRawFrames.push_back(payload);
+    constexpr size_t retainedFrames = (MaximumWaveformSamples + AudioFrameDecoder::SamplesPerFrame - 1)
+        / AudioFrameDecoder::SamplesPerFrame;
+    if (m_recentRawFrames.size() > retainedFrames) {
+        m_recentRawFrames.pop_front();
+    }
+    if (m_settings.rawMonitorChannel != 0) {
+        input.channels[0].clear();
+        appendRawChannel(payload, m_settings.rawMonitorChannel, input.channels[0]);
     }
     appendInputTimeline(
         timestampSeconds,
@@ -398,9 +438,6 @@ void NoiseReductionWorker::processRawFrame(
     appendHistory(NoiseSignalSource::Denoised, denoised);
     writeMonitorSamples(sourceSamples(m_settings.monitorSource, input, denoised));
 
-    const qint64 timestamp =
-        static_cast<qint64>(timestampSeconds) * 1000000
-        + static_cast<qint64>(timestampMicros);
     // A single input spectrum is ready before the first denoising FFT hop.
     const bool singleInput = m_settings.firstPlotSource == m_settings.secondPlotSource
         && m_settings.firstPlotSource != NoiseSignalSource::Denoised;
@@ -416,6 +453,7 @@ void NoiseReductionWorker::publishPlot(qint64 timestamp)
 {
     NoiseReductionPlotFrame frame;
     frame.streamGeneration = m_streamGeneration;
+    frame.rawMonitorChannel = m_settings.rawMonitorChannel;
     frame.first = plotSeries(m_settings.firstPlotSource);
     frame.second = m_settings.firstPlotSource == m_settings.secondPlotSource
         ? frame.first : plotSeries(m_settings.secondPlotSource);
@@ -423,6 +461,36 @@ void NoiseReductionWorker::publishPlot(qint64 timestamp)
     frame.timestampMicroseconds = timestamp;
     m_lastPlotTimestamp = timestamp;
     emit plotFrameReady(frame);
+}
+
+void NoiseReductionWorker::publishElementLevels()
+{
+    if (m_levelSampleCount == 0) {
+        return;
+    }
+    QVector<float> levels;
+    levels.reserve(AudioFrameDecoder::ChannelCount);
+    for (double energy : m_elementEnergy) {
+        const double meanSquare = energy / m_levelSampleCount;
+        levels.append(static_cast<float>(10.0 * std::log10(std::max(meanSquare, 1.0e-12))));
+    }
+    m_elementEnergy.fill(0.0);
+    m_levelSampleCount = 0;
+    m_lastLevelTimestamp = m_latestInputTimestamp;
+    emit elementLevelsReady(m_streamGeneration, levels);
+}
+
+void NoiseReductionWorker::restoreRawChannelHistory()
+{
+    auto &history = m_history[sourceIndex(NoiseSignalSource::FirstElement)];
+    history.clear();
+    history.reserve(m_recentRawFrames.size() * AudioFrameDecoder::SamplesPerFrame);
+    for (const auto &payload : m_recentRawFrames) {
+        appendRawChannel(payload, m_settings.rawMonitorChannel, history);
+    }
+    if (history.size() > MaximumWaveformSamples) {
+        history.remove(0, history.size() - MaximumWaveformSamples);
+    }
 }
 
 void NoiseReductionWorker::shutdown()
@@ -587,6 +655,11 @@ void NoiseReductionWorker::closeAudioOutput()
 
 void NoiseReductionWorker::resetProcessing()
 {
+    m_recentRawFrames.clear();
+    m_levelSampleCount = 0;
+    m_elementEnergy.fill(0.0);
+    m_lastLevelTimestamp = -1;
+    m_latestInputTimestamp = -1;
     m_reducer.reset();
     m_bandPassFilter.reset();
     m_logMmseProcessor.reset();

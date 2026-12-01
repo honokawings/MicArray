@@ -21,6 +21,7 @@ public:
 
     void restore(const NoiseReductionSettings &settings);
     void applyTo(NoiseReductionSettings &settings) const;
+    void selectRawChannel(int channel);
     void setDeveloperMode(bool enabled);
 
 signals:
@@ -34,6 +35,7 @@ protected:
 private:
     QCheckBox *m_enabled;
     QComboBox *m_source;
+    int m_rawChannel = 0;
     QSlider *m_gain;
     QLabel *m_gainValue;
     QWidget *m_bufferRow;

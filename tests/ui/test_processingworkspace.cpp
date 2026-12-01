@@ -2,6 +2,7 @@
 #include "app/appsettings.h"
 #include "media/audioframedecoder.h"
 #include "media/bandpassfilter.h"
+#include "ui/arraylevelwidget.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
 #include "ui/noisereductionpage.h"
@@ -23,10 +24,14 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QWheelEvent>
+#include <QtEndian>
 #include <QtMath>
 #include <QtTest>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <numbers>
 
 using namespace MicArray;
 
@@ -972,6 +977,78 @@ private slots:
         response.generation = grids.last().at(1).toULongLong();
         view.setSpatialResponse(response);
         QVERIFY(view.grab(sample).toImage() != plain);
+    }
+
+    void selectingAnElementRoutesItsOriginalAudioAndKeepsPlaybackMuted()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto path = directory.filePath(QStringLiteral("array.ini"));
+        AppSettings store(path);
+        NoiseReductionSettings initial;
+        initial.monitorSource = NoiseSignalSource::EnhancedA;
+        initial.monitorEnabled = false;
+        store.saveNoiseReduction(initial);
+        NoiseReductionPage page(&store);
+        page.resize(820, 520);
+        page.show();
+        QCoreApplication::processEvents();
+        auto *meter = page.findChild<ArrayLevelWidget *>();
+        auto *spectrum = page.findChild<PowerSpectrumWidget *>();
+        auto *source = page.findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+        QVERIFY(meter && spectrum && source);
+        QCOMPARE(meter->selectedChannel(), 0);
+        QVERIFY(meter->mapTo(&page, QPoint()).x() >= spectrum->mapTo(&page, QPoint()).x() + spectrum->width());
+        const auto capture = [meter] {
+            QImage image(meter->size(), QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            meter->render(&image);
+            return image;
+        };
+        const auto idle = capture();
+        page.setActive(true);
+        constexpr int fftSize = 2048;
+        for (int frame = 0; frame < 12; ++frame) {
+            QByteArray payload(AudioFrameDecoder::FramePayloadBytes, '\0');
+            for (int sample = 0; sample < AudioFrameDecoder::SamplesPerFrame; ++sample) {
+                const double phase = 2.0 * std::numbers::pi * (frame * AudioFrameDecoder::SamplesPerFrame + sample) / fftSize;
+                char *row = payload.data() + sample * AudioFrameDecoder::BytesPerSamplePoint;
+                qToLittleEndian<qint32>(qRound(12000 * std::sin(40 * phase)) * 256, row);
+                qToLittleEndian<qint32>(qRound(12000 * std::sin(160 * phase)) * 256, row + 47 * AudioFrameDecoder::BytesPerChannel);
+            }
+            page.submitRawAudioFrame(payload, 1, frame * 4167);
+        }
+        QTRY_COMPARE(page.pendingAudioFrames(), 0);
+        QTRY_VERIFY(capture() != idle);
+        page.setMonitorPaused(true);
+        const auto peakBin = [spectrum] {
+            const auto bins = spectrum->spectrum();
+            return bins.isEmpty() ? -1 : int(std::max_element(bins.cbegin(), bins.cend()) - bins.cbegin());
+        };
+        QTest::keyClick(meter, Qt::Key_Space);
+        QCOMPARE(page.currentSettings().monitorSource, NoiseSignalSource::FirstElement);
+        QTRY_COMPARE(peakBin(), 40);
+        QTest::keyClick(meter, Qt::Key_End);
+        QCOMPARE(page.currentSettings().rawMonitorChannel, 47);
+        QCOMPARE(source->currentData().toInt(), int(NoiseSignalSource::FirstElement));
+        QVERIFY(!page.currentSettings().monitorEnabled);
+        QTRY_COMPARE(peakBin(), 160);
+        source->setCurrentIndex(source->findData(int(NoiseSignalSource::EnhancedA)));
+        QTest::keyClick(meter, Qt::Key_Return);
+        QCOMPARE(page.currentSettings().monitorSource, NoiseSignalSource::FirstElement);
+        QTRY_COMPARE(peakBin(), 160);
+        page.setActive(false);
+        QVERIFY(spectrum->spectrum().isEmpty());
+        const auto disconnected = capture();
+        meter->clearLevels();
+        QCOMPARE(capture(), disconnected);
+        AppSettings reopened(path);
+        NoiseReductionPage restored(&reopened);
+        auto *restoredMeter = restored.findChild<ArrayLevelWidget *>();
+        QVERIFY(restoredMeter);
+        QCOMPARE(restoredMeter->selectedChannel(), 47);
+        QCOMPARE(restored.currentSettings().monitorSource, NoiseSignalSource::FirstElement);
+        QVERIFY(!restored.currentSettings().monitorEnabled);
     }
 
     void sourceSwitchClearsSpectrumAndRejectsPreviousFrames()

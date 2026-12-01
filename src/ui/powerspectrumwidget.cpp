@@ -39,8 +39,15 @@ void PowerSpectrumWidget::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
-    painter.fillRect(rect(), QColor(12, 18, 26));
-    const QRectF plot = rect().adjusted(49, 10, -38, -24);
+    painter.setPen(QPen(QColor(53, 72, 91), 1));
+    painter.setBrush(QColor(12, 18, 26));
+    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+    painter.setBrush(Qt::NoBrush);
+    const int leftMargin = width() < 320 ? 41 : 49;
+    const QRectF plot = rect().adjusted(leftMargin, 12, -34, -25);
+    if (plot.isEmpty()) {
+        return;
+    }
     const QColor labelColor(174, 193, 211);
     const QPen grid(QColor(53, 72, 91), 1);
     painter.setPen(grid);
@@ -48,7 +55,7 @@ void PowerSpectrumWidget::paintEvent(QPaintEvent *)
     for (int division = 0; division <= 2; ++division) {
         const double y = plot.top() + plot.height() * division / 2.0;
         painter.setPen(labelColor);
-        painter.drawText(QRectF(1, y - 9, 42, 18), Qt::AlignRight | Qt::AlignVCenter,
+        painter.drawText(QRectF(1, y - 9, leftMargin - 7, 18), Qt::AlignRight | Qt::AlignVCenter,
                          division == 0 ? QStringLiteral("dBFS")
                                        : QString::number(-division * 60));
         if (division == 1) {
@@ -56,15 +63,16 @@ void PowerSpectrumWidget::paintEvent(QPaintEvent *)
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
         }
     }
-    for (int division = 0; division <= 4; ++division) {
-        const double x = plot.left() + plot.width() * division / 4.0;
-        if (division > 0 && division < 4) {
+    const int frequencyDivisions = plot.width() < 130 ? 1 : plot.width() < 260 ? 2 : 4;
+    for (int division = 0; division <= frequencyDivisions; ++division) {
+        const double x = plot.left() + plot.width() * division / frequencyDivisions;
+        if (division > 0 && division < frequencyDivisions) {
             painter.setPen(grid);
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
         }
         painter.setPen(labelColor);
-        const double khz = m_sampleRate * division / 8000.0;
-        const QString tick = division == 4
+        const double khz = (m_sampleRate / 2000.0) * division / frequencyDivisions;
+        const QString tick = division == frequencyDivisions
             ? QStringLiteral("%1 kHz").arg(khz, 0, 'g', 3)
             : QString::number(khz, 'g', 3);
         painter.drawText(QRectF(x - 34, plot.bottom() + 3, 68, 18),

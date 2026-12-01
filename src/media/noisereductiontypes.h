@@ -135,6 +135,7 @@ struct NoiseReductionSettings {
     bool monitorEnabled = true;
     int monitorBufferMilliseconds = 250;
     NoiseSignalSource monitorSource = NoiseSignalSource::FirstElement;
+    int rawMonitorChannel = 0;
     double monitorGainDb = 0.0;
     NoiseSignalSource firstPlotSource = NoiseSignalSource::EnhancedA;
     NoiseSignalSource secondPlotSource = NoiseSignalSource::Denoised;
@@ -167,6 +168,7 @@ struct NoiseReductionPlotSeries {
 
 struct NoiseReductionPlotFrame {
     quint64 streamGeneration = 0;
+    int rawMonitorChannel = 0;
     NoiseReductionPlotSeries first;
     NoiseReductionPlotSeries second;
     int sampleRate = 48000;

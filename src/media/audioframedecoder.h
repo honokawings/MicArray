@@ -4,6 +4,10 @@
 #include <QList>
 #include <QMetaType>
 #include <QString>
+#include <QtEndian>
+
+#include <algorithm>
+#include <array>
 
 namespace MicArray {
 
@@ -37,6 +41,14 @@ public:
     static constexpr int BytesPerSamplePoint = ChannelCount * BytesPerChannel;
     static constexpr int FramePayloadBytes = SamplesPerFrame * BytesPerSamplePoint;
     static constexpr int DefaultSampleRate = 48000;
+
+    using ElementEnergy = std::array<double, ChannelCount>;
+
+    static float normalizedSample(const char *data)
+    {
+        const qint32 sample = qFromLittleEndian<qint32>(data) >> 8;
+        return std::clamp(static_cast<float>(sample) / 32768.0f, -1.0f, 1.0f);
+    }
 
     void setOutputChannel(int channel);
     int outputChannel() const { return m_outputChannel; }

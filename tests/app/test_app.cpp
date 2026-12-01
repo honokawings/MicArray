@@ -54,6 +54,7 @@ private slots:
     void persistsNoiseReductionInputSettings();
     void persistsNoiseReductionSettings();
     void persistsBeamOutlineScaleIndependently();
+    void persistsOriginalMonitorChannel();
     void migratesLegacyNoiseDirectionCodesToContinuousAngles();
     void invalidNoiseReductionFieldsFallBackIndependently();
     void invalidMonitorBufferMillisecondsFallsBackIndependently();
@@ -828,6 +829,7 @@ void AppTest::persistsNoiseReductionSettings()
             NoisePostProcessingNode::AutomaticGainControl);
     expected.showMarkers = false;
     expected.beamOutlineScalePercent = 145;
+    expected.rawMonitorChannel = 41;
     expected.enhancedA = {11.2, -7.4};
     expected.suppressionB1 = {-38.8, 12.6};
     expected.suppressionB2 = {74.9, -29.3};
@@ -875,6 +877,26 @@ void AppTest::persistsBeamOutlineScaleIndependently()
     }
     AppSettings(path).saveBeamOutlineScalePercent(0);
     QCOMPARE(QSettings(path, QSettings::IniFormat).value(scaleKey).toInt(), 100);
+}
+
+void AppTest::persistsOriginalMonitorChannel()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("raw-channel.ini"));
+    AppSettings settings(path);
+    QCOMPARE(settings.noiseReduction().rawMonitorChannel, 0);
+    settings.saveMonitorGainDb(-7.5);
+    for (int channel : {0, 19, 47}) {
+        settings.saveRawMonitorChannel(channel);
+        const auto restored = AppSettings(path).noiseReduction();
+        QCOMPARE(restored.rawMonitorChannel, channel);
+        QCOMPARE(restored.monitorGainDb, -7.5);
+    }
+    for (const QVariant &invalid : QVariantList{-1, 48, 2.4, QStringLiteral("bad")}) {
+        QSettings(path, QSettings::IniFormat).setValue(QStringLiteral("noiseReduction/rawMonitorChannel"), invalid);
+        QCOMPARE(settings.noiseReduction().rawMonitorChannel, 0);
+    }
 }
 
 void AppTest::usesNoiseReductionProcessingDefaults()

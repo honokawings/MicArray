@@ -2,14 +2,10 @@
 
 #include "media/audioframedecoder.h"
 
-#include <QtEndian>
-
-#include <algorithm>
-
 namespace MicArray {
 
 NoiseReductionInputFrame NoiseReductionFrameDecoder::decode(
-    const QByteArray &payload) const
+    const QByteArray &payload, AudioFrameDecoder::ElementEnergy *elementEnergy) const
 {
     NoiseReductionInputFrame frame;
     if (payload.size() != AudioFrameDecoder::FramePayloadBytes) {
@@ -27,14 +23,17 @@ NoiseReductionInputFrame NoiseReductionFrameDecoder::decode(
          ++samplePoint) {
         const int sampleBase =
             samplePoint * AudioFrameDecoder::BytesPerSamplePoint;
-        for (int channel = 0; channel < 4; ++channel) {
+        const int count = elementEnergy ? AudioFrameDecoder::ChannelCount : 4;
+        for (int channel = 0; channel < count; ++channel) {
             const int offset =
                 sampleBase + channel * AudioFrameDecoder::BytesPerChannel;
-            const qint32 raw = qFromLittleEndian<qint32>(
-                reinterpret_cast<const uchar *>(payload.constData() + offset));
-            const qint32 pcm = raw >> 8;
-            frame.channels[static_cast<size_t>(channel)].append(
-                std::clamp(static_cast<float>(pcm) / 32768.0f, -1.0f, 1.0f));
+            const float value = AudioFrameDecoder::normalizedSample(payload.constData() + offset);
+            if (elementEnergy) {
+                (*elementEnergy)[channel] += value * value;
+            }
+            if (channel < 4) {
+                frame.channels[channel].append(value);
+            }
         }
     }
     frame.valid = true;

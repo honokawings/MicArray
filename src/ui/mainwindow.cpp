@@ -54,15 +54,6 @@ QString elapsedText(qint64 milliseconds)
         .arg(seconds % 60, 2, 10, QLatin1Char('0'));
 }
 
-QLabel *sectionTitle(const QString &text, QWidget *parent)
-{
-    auto *label = new QLabel(text, parent);
-    QFont font = label->font();
-    font.setBold(true);
-    label->setFont(font);
-    return label;
-}
-
 QLabel *fileLabel(QWidget *parent)
 {
     auto *label = new QLabel(parent);
@@ -201,8 +192,9 @@ MainWindow::MainWindow(QWidget *parent)
     layout->setContentsMargins(16, 12, 16, 16);
     layout->setSpacing(12);
     auto *toolbar = new QHBoxLayout;
-    auto *title = sectionTitle(QStringLiteral("MicArray  声学工作台"), central);
+    auto *title = new QLabel(QStringLiteral("MicArray  声学工作台"), central);
     QFont titleFont = title->font();
+    titleFont.setBold(true);
     titleFont.setPointSizeF(titleFont.pointSizeF() + 3);
     title->setFont(titleFont);
     toolbar->addWidget(title);
@@ -291,19 +283,12 @@ void MainWindow::buildConnectionPanel()
     auto *slot = m_workspace->connectionSlot();
     auto *panel = new QFrame(slot);
     panel->setProperty("panel", true);
+    panel->setAccessibleName(tr("设备连接"));
     slot->layout()->addWidget(panel);
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(14, 9, 14, 9);
     layout->setAlignment(Qt::AlignTop);
     layout->setSpacing(6);
-    auto *header = new QHBoxLayout;
-    header->addWidget(sectionTitle(QStringLiteral("设备连接"), panel));
-    header->addStretch();
-    m_connectionState = new QLabel(panel);
-    m_connectionState->setObjectName(QStringLiteral("connectionState"));
-    header->addWidget(m_connectionState);
-    layout->addLayout(header);
-
     const ConnectionSettings saved = m_settings.connection();
     m_host = new QComboBox(panel);
     m_host->setObjectName(QStringLiteral("deviceHost"));
@@ -322,7 +307,15 @@ void MainWindow::buildConnectionPanel()
     auto *portLabel = new QLabel(QStringLiteral("端口"), panel);
     hostLabel->setBuddy(m_host);
     portLabel->setBuddy(m_port);
-    address->addWidget(hostLabel, 0, 0);
+    auto *hostHeader = new QHBoxLayout;
+    hostHeader->setSpacing(10);
+    hostHeader->addWidget(hostLabel);
+    m_connectionState = new QLabel(panel);
+    m_connectionState->setObjectName(QStringLiteral("connectionState"));
+    m_connectionState->setForegroundRole(QPalette::Dark);
+    hostHeader->addWidget(m_connectionState);
+    hostHeader->addStretch();
+    address->addLayout(hostHeader, 0, 0);
     address->addWidget(portLabel, 0, 1);
     address->addWidget(m_host, 1, 0);
     address->addWidget(m_port, 1, 1);
@@ -360,10 +353,10 @@ void MainWindow::buildSourcePanel()
     layout->addStretch();
 
     auto *live = new QWidget(page);
+    live->setAccessibleName(tr("同步录制"));
     m_sourceActions->addWidget(live);
     auto *recordLayout = new QVBoxLayout(live);
     recordLayout->setContentsMargins(0, 12, 0, 0);
-    recordLayout->addWidget(sectionTitle(QStringLiteral("同步录制"), live));
     auto *format = new QLabel(QStringLiteral("48 通道原始音频  ·  48 kHz  ·  视频"), live);
     format->setWordWrap(true);
     recordLayout->addWidget(format);

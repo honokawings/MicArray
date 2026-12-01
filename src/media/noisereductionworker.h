@@ -51,6 +51,7 @@ public slots:
 signals:
     void frameConsumed();
     void plotFrameReady(const NoiseReductionPlotFrame &frame);
+    void elementLevelsReady(quint64 streamGeneration, const QVector<float> &levelsDbfs);
     void recordingFrameReady(const NoiseReductionRecordingFrame &frame);
     void warningRaised(const QString &message);
     void statusChanged(const QString &message);
@@ -76,6 +77,8 @@ private:
     void writeMonitorSamples(const QVector<float> &samples);
     void pumpMonitorOutput();
     void publishPlot(qint64 timestamp);
+    void publishElementLevels();
+    void restoreRawChannelHistory();
     void ensureAudioOutput();
     void closeAudioOutput();
     void resetProcessing();
@@ -106,6 +109,11 @@ private:
     bool m_shutdown = false;
     quint64 m_streamGeneration = 0;
     qint64 m_lastPlotTimestamp = -1;
+    qint64 m_lastLevelTimestamp = -1;
+    qint64 m_latestInputTimestamp = -1;
+    int m_levelSampleCount = 0;
+    AudioFrameDecoder::ElementEnergy m_elementEnergy {};
+    std::deque<QByteArray> m_recentRawFrames;
     NoiseReductionFrameDecoder m_decoder;
     FractionalDelayBeamformer m_beamformer;
     WienerNoiseReducer m_reducer;

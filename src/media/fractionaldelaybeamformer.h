@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/audioframedecoder.h"
 #include "media/noisereductiontypes.h"
 
 #include <QByteArray>
@@ -26,7 +27,8 @@ public:
                    const ContinuousDirectionTarget &enhancedA,
                    const ContinuousDirectionTarget &suppressionB1,
                    const ContinuousDirectionTarget &suppressionB2);
-    BeamformedDirectionFrame process(const QByteArray &payload);
+    BeamformedDirectionFrame process(const QByteArray &payload,
+                                     AudioFrameDecoder::ElementEnergy *elementEnergy = nullptr);
     void reset();
 
 private:
