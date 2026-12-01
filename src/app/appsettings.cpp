@@ -459,6 +459,11 @@ NoiseSignalSource noiseSourceFromKey(
     return fallback;
 }
 
+double sanitizedMonitorGainDb(double gainDb)
+{
+    return gainDb >= -60.0 && gainDb <= 48.0 ? gainDb : 0.0;
+}
+
 NoiseReductionSettings sanitizeNoiseReductionSettings(
     NoiseReductionSettings value)
 {
@@ -497,10 +502,7 @@ NoiseReductionSettings sanitizeNoiseReductionSettings(
     if (!validNoiseSource(value.secondPlotSource)) {
         value.secondPlotSource = defaults.secondPlotSource;
     }
-    if (!std::isfinite(value.monitorGainDb)
-        || value.monitorGainDb < -60.0 || value.monitorGainDb > 48.0) {
-        value.monitorGainDb = defaults.monitorGainDb;
-    }
+    value.monitorGainDb = sanitizedMonitorGainDb(value.monitorGainDb);
     if (value.monitorBufferMilliseconds < 50
         || value.monitorBufferMilliseconds > 1000) {
         value.monitorBufferMilliseconds = defaults.monitorBufferMilliseconds;
@@ -1503,6 +1505,11 @@ void AppSettings::saveLiveLocalization(const LiveLocalizationSettings &settingsV
     m_settings->sync();
 }
 
+void AppSettings::saveMonitorGainDb(double gainDb)
+{
+    m_settings->setValue(QStringLiteral("noiseReduction/monitorGainDb"), sanitizedMonitorGainDb(gainDb));
+}
+
 void AppSettings::saveNoiseReduction(
     const NoiseReductionSettings &settingsValue)
 {
@@ -1531,8 +1538,7 @@ void AppSettings::saveNoiseReduction(
                          value.monitorBufferMilliseconds);
     m_settings->setValue(group + QStringLiteral("monitorSource"),
                          noiseSourceKey(value.monitorSource));
-    m_settings->setValue(group + QStringLiteral("monitorGainDb"),
-                         value.monitorGainDb);
+    saveMonitorGainDb(value.monitorGainDb);
     m_settings->setValue(group + QStringLiteral("firstPlotSource"),
                          noiseSourceKey(value.firstPlotSource));
     m_settings->setValue(group + QStringLiteral("secondPlotSource"),

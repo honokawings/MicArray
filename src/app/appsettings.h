@@ -120,6 +120,7 @@ public:
     void saveAudioAnalysis(const AudioAnalysisSettings &settings);
     void saveLiveLocalization(const LiveLocalizationSettings &settings);
     void saveNoiseReduction(const NoiseReductionSettings &settings);
+    void saveMonitorGainDb(double gainDb);
     bool saveGainConfiguration(const GainConfiguration &configuration, QString *error = nullptr);
 
     QList<ControlPreset> controlPresets() const;

@@ -3876,6 +3876,7 @@ void MediaTest::changingMonitorGainPreservesAudioAlreadyQueuedForOutput()
     QCOMPARE(warnings.size(), 0);
     settings.monitorGainDb = 6;
     worker.configure(settings, sampleRate);
+    worker.setMonitorGainDb(-3.5);
     worker.processRawFrame(silence, 0, 100000);
     QCOMPARE(warnings.size(), 1);
     QVERIFY(warnings.first().first().toString().contains(QStringLiteral("缓冲区已满")));

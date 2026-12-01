@@ -38,6 +38,7 @@ public slots:
     void configure(const NoiseReductionSettings &settings, int sampleRate);
     void setActive(bool active);
     void setMonitorPaused(bool paused);
+    void setMonitorGainDb(double gainDb);
     void finishMonitorStream();
     void setStreamGeneration(quint64 generation) { m_streamGeneration = generation; }
     void setRecordingStages(

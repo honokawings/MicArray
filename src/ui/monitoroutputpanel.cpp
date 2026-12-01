@@ -4,14 +4,13 @@
 
 #include <QCheckBox>
 #include <QComboBox>
-#include <QDoubleSpinBox>
 #include <QEvent>
-#include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
-#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace MicArray {
@@ -19,19 +18,19 @@ namespace MicArray {
 MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     : QFrame(parent)
     , m_enabled(new QCheckBox(QStringLiteral("监听"), this))
-    , m_parameters(new QToolButton(this))
     , m_source(new QComboBox(this))
-    , m_gain(new QDoubleSpinBox(this))
-    , m_buffer(new QSpinBox(this))
-    , m_form(new QFormLayout)
+    , m_gain(new QSlider(Qt::Horizontal, this))
+    , m_gainValue(new QLabel(this))
+    , m_bufferRow(new QWidget(this))
+    , m_buffer(new QSpinBox(m_bufferRow))
 {
     setObjectName(QStringLiteral("monitorOutputPanel"));
     setProperty("panel", true);
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *layout = new QVBoxLayout(this);
     layout->setAlignment(Qt::AlignTop);
-    layout->setContentsMargins(14, 8, 14, 8);
-    layout->setSpacing(6);
+    layout->setContentsMargins(10, 6, 10, 6);
+    layout->setSpacing(4);
     auto *header = new QHBoxLayout;
     auto *title = new QLabel(QStringLiteral("监听输出"), this);
     QFont titleFont = title->font();
@@ -42,63 +41,82 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     m_enabled->setObjectName(QStringLiteral("monitorEnabledCheck"));
     m_enabled->setAccessibleName(QStringLiteral("播放监听音频"));
     header->addWidget(m_enabled);
-    m_parameters->setObjectName(QStringLiteral("monitorParametersButton"));
-    m_parameters->setText(QStringLiteral("参数"));
-    m_parameters->setAccessibleName(QStringLiteral("监听输出参数"));
-    m_parameters->setToolTip(QStringLiteral("展开监听输出参数"));
-    m_parameters->setCheckable(true);
-    m_parameters->setAutoRaise(true);
-    m_parameters->setFocusPolicy(Qt::StrongFocus);
-    m_parameters->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_parameters->setArrowType(Qt::RightArrow);
-    header->addWidget(m_parameters);
     layout->addLayout(header);
 
+    auto *controls = new QGridLayout;
+    controls->setHorizontalSpacing(10);
+    controls->setVerticalSpacing(2);
+    controls->setColumnStretch(0, 1);
+    controls->setColumnStretch(1, 1);
+    auto *sourceLabel = new QLabel(tr("监听源"), this);
+    sourceLabel->setBuddy(m_source);
+    controls->addWidget(sourceLabel, 0, 0);
     m_source->setObjectName(QStringLiteral("monitorSourceCombo"));
     m_source->setAccessibleName(QStringLiteral("监听源"));
+    m_source->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     for (const auto source : {NoiseSignalSource::FirstElement, NoiseSignalSource::EnhancedA,
                               NoiseSignalSource::SuppressionB1, NoiseSignalSource::SuppressionB2,
                               NoiseSignalSource::Denoised}) {
         m_source->addItem(noiseSignalSourceName(source), static_cast<int>(source));
     }
-    m_gain->setObjectName(QStringLiteral("monitorGainSpin"));
+    controls->addWidget(m_source, 1, 0);
+    auto *gainHeader = new QHBoxLayout;
+    gainHeader->setSpacing(3);
+    auto *gainLabel = new QLabel(tr("增益"), this);
+    gainLabel->setBuddy(m_gain);
+    gainHeader->addWidget(gainLabel);
+    m_gainValue->setObjectName(QStringLiteral("monitorGainValue"));
+    m_gainValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    gainHeader->addWidget(m_gainValue, 1);
+    controls->addLayout(gainHeader, 0, 1);
+    m_gain->setObjectName(QStringLiteral("monitorGainSlider"));
     m_gain->setAccessibleName(QStringLiteral("监听增益"));
-    m_gain->setRange(-60.0, 48.0);
-    m_gain->setSuffix(QStringLiteral(" dB"));
-    m_gain->setKeyboardTracking(false);
+    // Store hundredths of a decibel to preserve values from the previous editor.
+    m_gain->setRange(-6000, 4800);
+    m_gain->setSingleStep(50);
+    m_gain->setPageStep(300);
+    m_gain->setToolTip(tr("方向键调整 0.5 dB，Page Up 和 Page Down 调整 3 dB。"));
+    m_gain->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    controls->addWidget(m_gain, 1, 1);
+    layout->addLayout(controls);
+
+    auto *bufferLayout = new QHBoxLayout(m_bufferRow);
+    bufferLayout->setContentsMargins(0, 0, 0, 0);
+    auto *bufferLabel = new QLabel(tr("缓冲时间"), m_bufferRow);
+    bufferLabel->setBuddy(m_buffer);
+    bufferLayout->addWidget(bufferLabel);
     m_buffer->setObjectName(QStringLiteral("monitorBufferSpin"));
     m_buffer->setAccessibleName(QStringLiteral("监听缓冲"));
     m_buffer->setRange(50, 1000);
     m_buffer->setSingleStep(50);
     m_buffer->setSuffix(QStringLiteral(" ms"));
     m_buffer->setKeyboardTracking(false);
-    m_form->setContentsMargins(0, 0, 0, 0);
-    m_form->setHorizontalSpacing(8);
-    m_form->setVerticalSpacing(6);
-    m_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    m_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    m_form->addRow(QStringLiteral("监听源"), m_source);
-    m_form->addRow(QStringLiteral("增益"), m_gain);
-    m_form->addRow(QStringLiteral("缓冲"), m_buffer);
-    m_form->setRowVisible(m_gain, false);
-    m_form->setRowVisible(m_buffer, false);
-    layout->addLayout(m_form);
+    bufferLayout->addWidget(m_buffer, 1);
+    layout->addWidget(m_bufferRow);
+    QWidget::setTabOrder(m_source, m_gain);
+    QWidget::setTabOrder(m_gain, m_buffer);
 
     m_source->installEventFilter(this);
     m_gain->installEventFilter(this);
     m_buffer->installEventFilter(this);
     connect(m_enabled, &QCheckBox::toggled, this, &MonitorOutputPanel::settingsChanged);
     connect(m_source, &QComboBox::currentIndexChanged, this, &MonitorOutputPanel::settingsChanged);
-    connect(m_gain, &QDoubleSpinBox::valueChanged, this, &MonitorOutputPanel::settingsChanged);
     connect(m_buffer, &QSpinBox::valueChanged, this, &MonitorOutputPanel::settingsChanged);
-    connect(m_parameters, &QToolButton::toggled, this, [this](bool expanded) {
-        m_form->setRowVisible(m_gain, expanded);
-        m_form->setRowVisible(m_buffer, expanded);
-        m_parameters->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
-        m_parameters->setToolTip(expanded ? QStringLiteral("收起监听输出参数")
-                                          : QStringLiteral("展开监听输出参数"));
-        emit parametersExpandedChanged(expanded);
+    const auto showGain = [this](int value) {
+        const int decimals = value % 100 == 0 ? 0 : value % 10 == 0 ? 1 : 2;
+        const QString text = tr("%1 dB").arg(value / 100.0, 0, 'f', decimals);
+        m_gainValue->setText(text);
+        m_gain->setAccessibleDescription(tr("当前 %1。%2").arg(text, m_gain->toolTip()));
+    };
+    showGain(m_gain->value());
+    connect(m_gain, &QSlider::valueChanged, this, [this, showGain](int value) {
+        showGain(value);
+        emit gainChanged(value / 100.0);
+        if (!m_gain->isSliderDown()) {
+            emit gainEditingFinished();
+        }
     });
+    connect(m_gain, &QSlider::sliderReleased, this, &MonitorOutputPanel::gainEditingFinished);
     restore(NoiseReductionSettings{});
     setDeveloperMode(false);
 }
@@ -108,7 +126,7 @@ void MonitorOutputPanel::restore(const NoiseReductionSettings &settings)
     const QSignalBlocker blocker(this);
     m_enabled->setChecked(settings.monitorEnabled);
     m_source->setCurrentIndex(m_source->findData(static_cast<int>(settings.monitorSource)));
-    m_gain->setValue(settings.monitorGainDb);
+    m_gain->setValue(qRound(settings.monitorGainDb * 100.0));
     m_buffer->setValue(settings.monitorBufferMilliseconds);
 }
 
@@ -116,24 +134,22 @@ void MonitorOutputPanel::applyTo(NoiseReductionSettings &settings) const
 {
     settings.monitorEnabled = m_enabled->isChecked();
     settings.monitorSource = static_cast<NoiseSignalSource>(m_source->currentData().toInt());
+    if (qRound(settings.monitorGainDb * 100.0) != m_gain->value()) {
+        settings.monitorGainDb = m_gain->value() / 100.0;
+    }
     settings.firstPlotSource = settings.monitorSource;
     settings.secondPlotSource = settings.monitorSource;
-    if (m_parameters->isEnabled() && m_parameters->isChecked()) {
-        settings.monitorGainDb = m_gain->value();
+    if (!m_bufferRow->isHidden()) {
         settings.monitorBufferMilliseconds = m_buffer->value();
     }
 }
 
 void MonitorOutputPanel::setDeveloperMode(bool enabled)
 {
-    if (!enabled) {
-        if (m_parameters->hasFocus() || m_gain->hasFocus() || m_buffer->hasFocus()) {
-            m_source->setFocus(Qt::OtherFocusReason);
-        }
-        m_parameters->setChecked(false);
+    if (!enabled && m_buffer->hasFocus()) {
+        m_gain->setFocus(Qt::OtherFocusReason);
     }
-    m_parameters->setEnabled(enabled);
-    m_parameters->setVisible(enabled);
+    m_bufferRow->setVisible(enabled);
 }
 
 bool MonitorOutputPanel::eventFilter(QObject *watched, QEvent *event)

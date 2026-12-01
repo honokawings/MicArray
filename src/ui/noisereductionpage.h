@@ -69,6 +69,7 @@ private:
     void setBandPassCutoffs(double low, double high);
     void applyDeveloperSettings();
     void configure(bool persist = true);
+    void savePendingMonitorGain();
     void advanceStreamGeneration();
     void moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished);
     void refreshNodeSummaries();
@@ -89,6 +90,7 @@ private:
     WorkspaceSplitter *m_leftPanes = nullptr;
     WorkspaceSplitter *m_rightPanes = nullptr;
     MonitorOutputPanel *m_monitorPanel = nullptr;
+    bool m_monitorGainDirty = false;
     QWidget *m_sourcePage = nullptr;
     QWidget *m_nodeControls = nullptr;
     QPushButton *m_nodeOrderToggle = nullptr;

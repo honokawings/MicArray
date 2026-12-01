@@ -97,6 +97,7 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
 
 NoiseReductionPage::~NoiseReductionPage()
 {
+    savePendingMonitorGain();
     QMetaObject::invokeMethod(m_worker, &NoiseReductionWorker::shutdown, Qt::BlockingQueuedConnection);
     m_workerThread.quit();
     m_workerThread.wait();
@@ -201,8 +202,6 @@ void NoiseReductionPage::buildUi()
     connectionLayout->setContentsMargins(0, 0, 0, 0);
     m_leftPanes->addWidget(scrollablePanel(m_connectionSlot, 66));
     m_monitorPanel = new MonitorOutputPanel;
-    connect(m_monitorPanel, &MonitorOutputPanel::parametersExpandedChanged, m_leftPanes,
-            &WorkspaceSplitter::refreshDefaultSizes);
     m_leftPanes->addWidget(scrollablePanel(m_monitorPanel, 58));
     m_controlTabs = new QTabWidget;
     m_controlTabs->setObjectName(QStringLiteral("functionTabs"));
@@ -237,8 +236,11 @@ void NoiseReductionPage::buildUi()
     });
     m_leftPanes->initialize({tr("设备连接与监听输出的高度"), tr("监听输出与功能页的高度")}, [this] {
         const int available = m_leftPanes->height() - 2 * m_leftPanes->handleWidth();
-        const int connection = std::max(1, contentHeight(m_connectionSlot, m_leftPanes->width()));
         const int monitor = std::max(1, contentHeight(m_monitorPanel, m_leftPanes->width()));
+        const int connectionBudget = available - monitor - m_controlTabs->minimumHeight();
+        const int preferredConnection = contentHeight(m_connectionSlot, m_leftPanes->width());
+        const int connection = std::max(m_leftPanes->widget(0)->minimumHeight(),
+                                        std::min(preferredConnection, connectionBudget));
         return QList<int>{connection, monitor, std::max(1, available - connection - monitor)};
     });
     m_rightPanes->initialize({tr("视频与监听频谱的高度")}, [this] {
@@ -615,6 +617,13 @@ void NoiseReductionPage::restoreSettings()
 void NoiseReductionPage::connectUi()
 {
     auto settingsChanged = [this] { applyDeveloperSettings(); };
+    connect(m_monitorPanel, &MonitorOutputPanel::gainChanged, this, [this](double gainDb) {
+        m_settings.monitorGainDb = gainDb;
+        m_monitorGainDirty = true;
+    });
+    connect(m_monitorPanel, &MonitorOutputPanel::gainChanged,
+            m_worker, &NoiseReductionWorker::setMonitorGainDb, Qt::QueuedConnection);
+    connect(m_monitorPanel, &MonitorOutputPanel::gainEditingFinished, this, &NoiseReductionPage::savePendingMonitorGain);
     connect(m_monitorPanel, &MonitorOutputPanel::settingsChanged, this, [this] {
         const auto previous = m_settings.monitorSource;
         m_monitorPanel->applyTo(m_settings);
@@ -786,6 +795,14 @@ void NoiseReductionPage::applyDeveloperSettings()
         m_agcLimiterSpin->value();
     refreshNodeSummaries();
     configure();
+}
+
+void NoiseReductionPage::savePendingMonitorGain()
+{
+    if (m_monitorGainDirty && m_settingsStore) {
+        m_settingsStore->saveMonitorGainDb(m_settings.monitorGainDb);
+    }
+    m_monitorGainDirty = false;
 }
 
 void NoiseReductionPage::configure(bool persist)

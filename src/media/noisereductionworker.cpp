@@ -117,6 +117,11 @@ QByteArray NoiseReductionWorker::pcm16WithGain(
     return pcm;
 }
 
+void NoiseReductionWorker::setMonitorGainDb(double gainDb)
+{
+    m_settings.monitorGainDb = std::isfinite(gainDb) ? std::clamp(gainDb, -60.0, 48.0) : 0.0;
+}
+
 void NoiseReductionWorker::configure(
     const NoiseReductionSettings &settings, int sampleRate)
 {
@@ -160,8 +165,7 @@ void NoiseReductionWorker::configure(
     m_settings.postProcessingOrder =
         normalizedPostProcessingOrder(
             m_settings.postProcessingOrder);
-    m_settings.monitorGainDb =
-        std::clamp(m_settings.monitorGainDb, -60.0, 48.0);
+    setMonitorGainDb(settings.monitorGainDb);
     m_settings.monitorBufferMilliseconds =
         sanitizedMonitorBufferMilliseconds;
     m_sampleRate = sanitizedSampleRate;

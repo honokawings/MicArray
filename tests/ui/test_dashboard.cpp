@@ -22,12 +22,14 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStyleOptionSlider>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -49,11 +51,15 @@ class DashboardTest : public QObject
 {
     Q_OBJECT
 
+private:
+    QTemporaryDir m_settingsDirectory;
+
 private slots:
     void initTestCase();
     void operatorWorkspaceStartsLockedAndRetainsTheme();
     void adjustablePanelsSupportDragKeyboardRestoreAndRestart();
     void monitorControlsShareOnePanelInBothModes();
+    void monitorGainPreviewsDragAndPersistsCompletedEdits();
     void recordsFromDeviceAndReprocessesTheSavedFile();
     void validatesAddressesAndRecoversFromRefusedConnection();
     void offlineTransportSurvivesTabSwitchesAndFileErrors();
@@ -88,10 +94,9 @@ void DashboardTest::initTestCase()
     QStandardPaths::setTestModeEnabled(true);
     QCoreApplication::setOrganizationName(QStringLiteral("MicArrayTests"));
     QCoreApplication::setApplicationName(QStringLiteral("MicArrayDashboardTests"));
+    QVERIFY(m_settingsDirectory.isValid());
     QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings testSettings;
-    testSettings.clear();
-    testSettings.sync();
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_settingsDirectory.path());
 }
 
 void DashboardTest::operatorWorkspaceStartsLockedAndRetainsTheme()
@@ -207,7 +212,7 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
 void DashboardTest::monitorControlsShareOnePanelInBothModes()
 {
     MainWindow window;
-    window.resize(1024, 650);
+    window.resize(820, 520);
     window.show();
     QCoreApplication::processEvents();
     auto *workspace = window.findChild<NoiseReductionPage *>();
@@ -216,33 +221,139 @@ void DashboardTest::monitorControlsShareOnePanelInBothModes()
     QVERIFY(workspace && panel && spectrum);
     auto *source = panel->findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
     auto *enabled = panel->findChild<QCheckBox *>(QStringLiteral("monitorEnabledCheck"));
-    auto *gain = panel->findChild<QDoubleSpinBox *>(QStringLiteral("monitorGainSpin"));
+    auto *gain = panel->findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
+    auto *value = panel->findChild<QLabel *>(QStringLiteral("monitorGainValue"));
     auto *buffer = panel->findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
-    auto *parameters = panel->findChild<QToolButton *>(QStringLiteral("monitorParametersButton"));
-    QVERIFY(source && enabled && gain && buffer && parameters);
-    QCOMPARE(source->currentText(), QStringLiteral("原始音频"));
-    const auto origin = [&](QWidget *widget) { return widget->mapTo(&window, QPoint()); };
-    QVERIFY(origin(panel).y() >= origin(workspace->connectionSlot()).y() + workspace->connectionSlot()->height());
-    QVERIFY(origin(panel).x() < origin(spectrum).x());
-    QVERIFY(!gain->isVisible() && !buffer->isVisible());
-    workspace->setDeveloperMode(true);
-    QVERIFY(parameters->isVisible() && !parameters->isChecked());
-    QVERIFY(!gain->isVisible() && !buffer->isVisible());
-    QTest::keyClick(parameters, Qt::Key_Space);
-    QVERIFY(gain->isVisible() && buffer->isVisible());
-    source->setCurrentIndex(source->findData(int(NoiseSignalSource::EnhancedA)));
-    gain->setValue(6.0);
-    buffer->setValue(150);
-    auto settings = workspace->currentSettings();
-    QCOMPARE(settings.monitorSource, NoiseSignalSource::EnhancedA);
-    QCOMPARE(settings.firstPlotSource, settings.monitorSource);
-    QCOMPARE(settings.monitorGainDb, 6.0);
-    QCOMPARE(settings.monitorBufferMilliseconds, 150);
-    workspace->setDeveloperMode(false);
-    QVERIFY(!gain->isVisible() && !buffer->isVisible());
-    QVERIFY(!parameters->isVisible() && !parameters->isChecked());
-    QCOMPARE(workspace->currentSettings().monitorGainDb, 6.0);
-    QVERIFY(source->isVisible() && enabled->isVisible());
+    QVERIFY(source && enabled && gain && value && buffer);
+    auto *scroll = qobject_cast<QScrollArea *>(panel->parentWidget()->parentWidget());
+    QVERIFY(scroll && scroll->widget() == panel);
+    auto *viewport = scroll->viewport();
+    QVERIFY(!panel->findChild<QToolButton *>(QStringLiteral("monitorParametersButton")));
+    QCOMPARE(window.size(), QSize(820, 520));
+    const auto bounds = [&window](QWidget *widget) {
+        return QRect(widget->mapTo(&window, QPoint()), widget->size());
+    };
+    QVERIFY(bounds(panel).top() > bounds(workspace->connectionSlot()).bottom());
+    QVERIFY(bounds(panel).right() < bounds(spectrum).left());
+    for (bool developer : {false, true, false}) {
+        workspace->setDeveloperMode(developer);
+        QCoreApplication::processEvents();
+        QCOMPARE(buffer->isVisible(), developer);
+        QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(), 0);
+        QList<QWidget *> controls{source, enabled, gain, value};
+        if (developer) {
+            controls.append(buffer);
+        }
+        for (QWidget *control : controls) {
+            QVERIFY(control->isVisible());
+            QTRY_VERIFY2(viewport->rect().contains(QRect(control->mapTo(viewport, QPoint()), control->size())),
+                         qPrintable(control->objectName()));
+        }
+        const QRect sourceRect = bounds(source);
+        const QRect gainRect = bounds(gain);
+        QVERIFY(gainRect.center().y() >= sourceRect.top() && gainRect.center().y() <= sourceRect.bottom());
+        QVERIFY(!sourceRect.intersects(gainRect) && !gainRect.intersects(bounds(value)));
+        QVERIFY(gain->width() > gain->style()->pixelMetric(QStyle::PM_SliderLength, nullptr, gain));
+    }
+}
+
+void DashboardTest::monitorGainPreviewsDragAndPersistsCompletedEdits()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("monitor.ini"));
+    AppSettings store(path);
+    NoiseReductionSettings legacy;
+    legacy.monitorGainDb = -6.37;
+    legacy.monitorBufferMilliseconds = 275;
+    store.saveNoiseReduction(legacy);
+    double savedGain = 0;
+    {
+        NoiseReductionPage workspace(&store);
+        workspace.resize(1024, 650);
+        workspace.show();
+        QCoreApplication::processEvents();
+        auto *panel = workspace.findChild<MonitorOutputPanel *>();
+        QVERIFY(panel);
+        auto *gain = panel->findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
+        auto *value = panel->findChild<QLabel *>(QStringLiteral("monitorGainValue"));
+        auto *source = panel->findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+        auto *buffer = panel->findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
+        QVERIFY(gain && value && source && buffer);
+        QCOMPARE(gain->minimum(), -6000);
+        QCOMPARE(gain->maximum(), 4800);
+        QCOMPARE(gain->singleStep(), 50);
+        QCOMPARE(gain->pageStep(), 300);
+        QCOMPARE(gain->value(), -637);
+        QCOMPARE(value->text(), QStringLiteral("-6.37 dB"));
+        QCOMPARE(buffer->value(), 275);
+        QVERIFY(!buffer->isVisible());
+        source->setCurrentIndex(source->findData(int(NoiseSignalSource::EnhancedA)));
+        QCOMPARE(workspace.currentSettings().firstPlotSource, NoiseSignalSource::EnhancedA);
+        QCOMPARE(store.noiseReduction().monitorGainDb, legacy.monitorGainDb);
+        QCOMPARE(store.noiseReduction().monitorBufferMilliseconds, 275);
+
+        QStyleOptionSlider option;
+        option.initFrom(gain);
+        option.orientation = Qt::Horizontal;
+        option.minimum = gain->minimum();
+        option.maximum = gain->maximum();
+        option.sliderValue = option.sliderPosition = gain->value();
+        const QRect handle = gain->style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, gain);
+        const QPoint start = handle.center();
+        const QPoint target((start.x() + gain->width() - handle.width() / 2) / 2, start.y());
+        QSignalSpy preview(panel, &MonitorOutputPanel::gainChanged);
+        QSignalSpy reconfigured(&workspace, &NoiseReductionPage::configureWorkerRequested);
+        QTest::mousePress(gain, Qt::LeftButton, {}, start);
+        QVERIFY(gain->isSliderDown());
+        QTest::mouseMove(gain, target);
+        QTRY_VERIFY(!preview.isEmpty());
+        const double duringDrag = gain->value() / 100.0;
+        QVERIFY(duringDrag > legacy.monitorGainDb);
+        QCOMPARE(preview.last().first().toDouble(), duringDrag);
+        QCOMPARE(value->text().section(QLatin1Char(' '), 0, 0).toDouble(), duringDrag);
+        QCOMPARE(workspace.currentSettings().monitorGainDb, duringDrag);
+        QCOMPARE(store.noiseReduction().monitorGainDb, legacy.monitorGainDb);
+        QTest::mouseRelease(gain, Qt::LeftButton, {}, target);
+        QCOMPARE(store.noiseReduction().monitorGainDb, duringDrag);
+
+        source->setFocus();
+        QTest::keyClick(source, Qt::Key_Tab);
+        QCOMPARE(QApplication::focusWidget(), gain);
+        QTest::keyClick(gain, Qt::Key_Right);
+        QCOMPARE(store.noiseReduction().monitorGainDb, duringDrag + 0.5);
+        QTest::keyClick(gain, Qt::Key_PageUp);
+        QCOMPARE(store.noiseReduction().monitorGainDb, duringDrag + 3.5);
+        QTest::keyClick(gain, Qt::Key_Home);
+        QCOMPARE(store.noiseReduction().monitorGainDb, -60.0);
+        QTest::keyClick(gain, Qt::Key_End);
+        QCOMPARE(store.noiseReduction().monitorGainDb, 48.0);
+        QTest::keyClick(gain, Qt::Key_Left);
+        savedGain = store.noiseReduction().monitorGainDb;
+        QCOMPARE(savedGain, 47.5);
+        QCOMPARE(value->text(), QStringLiteral("47.5 dB"));
+        QVERIFY(reconfigured.isEmpty());
+        workspace.setDeveloperMode(true);
+        QVERIFY(buffer->isVisible());
+        QCOMPARE(buffer->value(), 275);
+        QTest::keyClick(gain, Qt::Key_Tab);
+        QCOMPARE(QApplication::focusWidget(), buffer);
+        buffer->setValue(350);
+        QCOMPARE(store.noiseReduction().monitorBufferMilliseconds, 350);
+        workspace.setDeveloperMode(false);
+        QVERIFY(!buffer->isVisible() && gain->isVisible());
+        QCOMPARE(QApplication::focusWidget(), gain);
+        source->setCurrentIndex(source->findData(int(NoiseSignalSource::Denoised)));
+        QCOMPARE(store.noiseReduction().monitorBufferMilliseconds, 350);
+        QCOMPARE(store.noiseReduction().monitorGainDb, savedGain);
+    }
+    AppSettings reopened(path);
+    NoiseReductionPage workspace(&reopened);
+    auto *gain = workspace.findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
+    auto *buffer = workspace.findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
+    QVERIFY(gain && buffer);
+    QCOMPARE(gain->value(), qRound(savedGain * 100));
+    QCOMPARE(buffer->value(), 350);
 }
 
 void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()

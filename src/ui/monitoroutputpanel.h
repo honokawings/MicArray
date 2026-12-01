@@ -4,10 +4,9 @@
 
 class QCheckBox;
 class QComboBox;
-class QDoubleSpinBox;
-class QFormLayout;
+class QLabel;
+class QSlider;
 class QSpinBox;
-class QToolButton;
 
 namespace MicArray {
 
@@ -26,18 +25,19 @@ public:
 
 signals:
     void settingsChanged();
-    void parametersExpandedChanged(bool expanded);
+    void gainChanged(double gainDb);
+    void gainEditingFinished();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     QCheckBox *m_enabled;
-    QToolButton *m_parameters;
     QComboBox *m_source;
-    QDoubleSpinBox *m_gain;
+    QSlider *m_gain;
+    QLabel *m_gainValue;
+    QWidget *m_bufferRow;
     QSpinBox *m_buffer;
-    QFormLayout *m_form;
 };
 
 } // namespace MicArray
