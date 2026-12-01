@@ -2,9 +2,10 @@
 
 #include "media/audioframedecoder.h"
 
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QFile>
-#include <QImage>
+#include <QImageReader>
 #include <QMutex>
 #include <QQueue>
 #include <QSaveFile>
@@ -102,6 +103,21 @@ QByteArray shufflePcm(const QByteArray &input, bool reverse)
     return output;
 }
 
+bool validJpeg(const QByteArray &payload, bool firstFrame)
+{
+    if (payload.size() < 4 || payload.size() > ProtocolCodec::MaxPayloadSize
+        || !payload.startsWith("\xff\xd8") || !payload.contains("\xff\xd9")) {
+        return false;
+    }
+    QBuffer buffer;
+    buffer.setData(payload);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader jpeg(&buffer, "JPEG");
+    // Confirm a decodable image on first contact. For subsequent frames,
+    // reject malformed headers without reconstructing each 1080p image twice.
+    return firstFrame ? !jpeg.read().isNull() : !jpeg.size().isEmpty();
+}
+
 bool report(const QString &message, QString *error)
 {
     if (error) {
@@ -153,9 +169,7 @@ public:
             m_audioSeen = true;
             m_endUs = std::max(m_endUs, stamp + AudioDurationUs);
         } else {
-            if (payload.size() < 4 || payload.size() > ProtocolCodec::MaxPayloadSize
-                || !payload.startsWith("\xff\xd8") || !payload.contains("\xff\xd9")
-                || (!m_videoSeen && QImage::fromData(payload, "JPEG").isNull())) {
+            if (!validJpeg(payload, !m_videoSeen)) {
                 return abort(QStringLiteral("设备视频帧缺少有效的 JPEG 数据"));
             }
             m_videoSeen = true;
@@ -247,6 +261,9 @@ bool AvSessionRecorder::start(const QString &path, QString *error)
     if (m_recording) {
         return report(QStringLiteral("正在录制"), error);
     }
+    if (m_saving) {
+        return report(QStringLiteral("正在保存上一段录制"), error);
+    }
     ++m_generation;
     QMetaObject::invokeMethod(m_writer, [&] {
         m_cancelled = false;
@@ -299,12 +316,33 @@ void AvSessionRecorder::reportFailure(const QString &message)
 
 bool AvSessionRecorder::stop(QString *error)
 {
-    if (m_recording) {
-        m_recording = false;
+    if (m_recording || m_saving) {
+        m_recording = m_saving = false;
+        // finish() retains its result. If an asynchronous finish is already
+        // queued, this call follows it on the writer thread.
         QMetaObject::invokeMethod(m_writer, [&] { m_error = m_writer->finish(); },
                                   Qt::BlockingQueuedConnection);
     }
     return report(m_error, error);
+}
+
+void AvSessionRecorder::stopAsync()
+{
+    if (!m_recording) {
+        return;
+    }
+    m_recording = false;
+    m_saving = true;
+    QMetaObject::invokeMethod(m_writer, [this, generation = m_generation] {
+        const QString result = m_writer->finish();
+        QMetaObject::invokeMethod(this, [this, generation, result] {
+            if (m_saving && m_generation == generation) {
+                m_saving = false;
+                m_error = result;
+                emit saved(result);
+            }
+        });
+    });
 }
 
 class AvSessionPlayer::Reader
@@ -334,10 +372,14 @@ public:
         m_count = (footerAt - m_indexOffset) / EntrySize;
         QCryptographicHash hash(QCryptographicHash::Sha256);
         qint64 previous = -1;
+        qint64 previousVideo = -1;
         qint64 expectedEndUs = 0;
         bool hasAudio = false;
         bool hasVideo = false;
         for (qint64 i = 0; i < m_count;) {
+            if (QThread::currentThread()->isInterruptionRequested()) {
+                return QStringLiteral("已取消打开录制");
+            }
             const qint64 count = std::min<qint64>(2048, m_count - i);
             const QByteArray block = m_file.read(count * EntrySize);
             if (block.size() != count * EntrySize) {
@@ -352,8 +394,14 @@ public:
                 if (previous < 0) {
                     m_startUs = entry.timestamp;
                 }
+                if ((i + j) % IndexBlockSize == 0) {
+                    m_blocks.append({entry.timestamp, previousVideo});
+                }
                 previous = entry.timestamp;
                 const bool audio = entry.encoding != Encoding::VideoJpeg;
+                if (!audio) {
+                    previousVideo = i + j;
+                }
                 hasAudio |= audio;
                 hasVideo |= !audio;
                 expectedEndUs = std::max(expectedEndUs, entry.timestamp + (audio ? AudioDurationUs : 0));
@@ -372,31 +420,89 @@ public:
     void rewind()
     {
         m_cursor = 0;
-        m_indexBlock.clear();
+    }
+
+    // Locate the next complete protocol frame, and the image that would
+    // already be on screen at this position. Long audio-only gaps cost one
+    // index-block scan, regardless of the distance to the previous video.
+    bool seek(qint64 relativeUs, HostFrame &preview)
+    {
+        const qint64 timestamp = m_startUs + relativeUs;
+        const auto first = std::lower_bound(m_blocks.cbegin(), m_blocks.cend(), timestamp,
+            [](const SeekBlock &block, qint64 stamp) { return block.firstTimestamp < stamp; });
+        const qint64 lowerBlock = std::max<qint64>(0, first - m_blocks.cbegin() - 1);
+        m_cursor = lowerBlock * IndexBlockSize;
+        Entry entry {};
+        while (m_cursor < m_count) {
+            if (!readEntry(m_cursor, entry)) {
+                return false;
+            }
+            if (entry.timestamp >= timestamp) {
+                break;
+            }
+            ++m_cursor;
+        }
+
+        const auto last = std::upper_bound(first, m_blocks.cend(), timestamp,
+            [](qint64 stamp, const SeekBlock &block) { return stamp < block.firstTimestamp; });
+        const qint64 upperBlock = last - m_blocks.cbegin() - 1;
+        qint64 videoIndex = m_blocks.at(upperBlock).previousVideo;
+        for (qint64 i = upperBlock * IndexBlockSize; i < m_count; ++i) {
+            if (!readEntry(i, entry)) {
+                return false;
+            }
+            if (entry.timestamp > timestamp) {
+                break;
+            }
+            if (entry.encoding == Encoding::VideoJpeg) {
+                videoIndex = i;
+            }
+        }
+        return videoIndex < 0 || (readEntry(videoIndex, entry) && readFrame(entry, preview));
     }
 
     bool atEnd() const { return m_cursor == m_count; }
     void moveFileToThread(QThread *thread) { m_file.moveToThread(thread); }
 
-    bool peek(Entry &entry)
+    bool next(Entry &entry, HostFrame &frame)
     {
-        constexpr int Batch = 256;
-        const qint64 slot = m_cursor % Batch;
-        if (slot == 0 && m_indexBlock.isEmpty()) {
-            const qint64 size = std::min<qint64>(Batch, m_count - m_cursor) * EntrySize;
-            if (!m_file.seek(m_indexOffset + m_cursor * EntrySize)) {
+        if (!readEntry(m_cursor, entry) || !readFrame(entry, frame)) {
+            return false;
+        }
+        ++m_cursor;
+        return true;
+    }
+
+    qint64 relativeUs(const Entry &entry) const { return entry.timestamp - m_startUs; }
+    qint64 durationUs = 0;
+
+private:
+    static constexpr int IndexBlockSize = 256;
+    struct SeekBlock {
+        qint64 firstTimestamp;
+        qint64 previousVideo;
+    };
+
+    bool readEntry(qint64 index, Entry &entry)
+    {
+        const qint64 block = index / IndexBlockSize;
+        if (block != m_cachedBlock) {
+            const qint64 first = block * IndexBlockSize;
+            const qint64 size = std::min<qint64>(IndexBlockSize, m_count - first) * EntrySize;
+            if (!m_file.seek(m_indexOffset + first * EntrySize)) {
                 return false;
             }
             m_indexBlock = m_file.read(size);
             if (m_indexBlock.size() != size) {
                 return false;
             }
+            m_cachedBlock = block;
         }
-        entry = decodeEntry(m_indexBlock.constData() + slot * EntrySize);
+        entry = decodeEntry(m_indexBlock.constData() + (index % IndexBlockSize) * EntrySize);
         return validEntry(entry, m_indexOffset);
     }
 
-    bool consume(const Entry &entry, HostFrame &frame)
+    bool readFrame(const Entry &entry, HostFrame &frame)
     {
         if (!m_file.seek(entry.offset)) {
             return false;
@@ -422,22 +528,48 @@ public:
         frame.timestampMicros = static_cast<quint32>(entry.timestamp % 1000000);
         frame.payloadLength = static_cast<quint32>(data.size());
         frame.payload = std::move(data);
-        if (++m_cursor % 256 == 0) {
-            m_indexBlock.clear();
-        }
         return true;
     }
 
-    qint64 relativeUs(const Entry &entry) const { return entry.timestamp - m_startUs; }
-    qint64 durationUs = 0;
-
-private:
     QFile m_file;
     QByteArray m_indexBlock;
+    QVector<SeekBlock> m_blocks;
+    qint64 m_cachedBlock = -1;
     qint64 m_count = 0;
     qint64 m_cursor = 0;
     qint64 m_indexOffset = 0;
     qint64 m_startUs = 0;
+};
+
+class AvSessionPlayer::OpenRequest : public QThread
+{
+public:
+    OpenRequest(const QString &path, AvSessionPlayer *player)
+        : QThread(player), path(path)
+    {
+    }
+
+    ~OpenRequest() override
+    {
+        requestInterruption();
+        wait();
+    }
+
+    const QString path;
+    QString error;
+    std::unique_ptr<Reader> reader;
+
+private:
+    void run() override
+    {
+        reader = std::make_unique<Reader>();
+        error = reader->open(path);
+        if (error.isEmpty() && !isInterruptionRequested()) {
+            reader->moveFileToThread(thread());
+        } else {
+            reader.reset();
+        }
+    }
 };
 
 class AvSessionPlayer::ReadAhead : public QThread
@@ -445,8 +577,9 @@ class AvSessionPlayer::ReadAhead : public QThread
 public:
     enum class Result { Waiting, Scheduled, Ready, End, Error };
 
-    ReadAhead(Reader *reader, AvSessionPlayer *player)
-        : m_reader(reader), m_player(player)
+    ReadAhead(Reader *reader, AvSessionPlayer *player, qint64 seekPosition = -1)
+        : m_reader(reader), m_player(player), m_generation(player->m_readGeneration),
+          m_seekPosition(seekPosition)
     {
         m_reader->moveFileToThread(this);
         start();
@@ -491,7 +624,34 @@ public:
 private:
     void run() override
     {
-        m_reader->rewind();
+        if (m_seekPosition >= 0) {
+            HostFrame preview;
+            const bool ok = m_reader->seek(m_seekPosition, preview);
+            QMetaObject::invokeMethod(m_player, [player = m_player, generation = m_generation,
+                                                ok, preview = std::move(preview)] {
+                if (player->m_readGeneration != generation) {
+                    return;
+                }
+                player->m_seeking = false;
+                if (!ok) {
+                    player->stop();
+                    emit player->failed(QStringLiteral("无法读取该位置的音视频帧"));
+                    return;
+                }
+                if (!preview.payload.isEmpty()) {
+                    emit player->frameReady(preview);
+                }
+                if (player->m_readGeneration == generation && player->m_playing) {
+                    player->m_timer.start(0);
+                }
+            });
+            if (!ok) {
+                m_reader->moveFileToThread(thread());
+                return;
+            }
+        } else {
+            m_reader->rewind();
+        }
         while (!m_reader->atEnd()) {
             {
                 QMutexLocker lock(&m_mutex);
@@ -504,7 +664,7 @@ private:
             }
             Entry entry {};
             HostFrame frame;
-            const bool ok = m_reader->peek(entry) && m_reader->consume(entry, frame);
+            const bool ok = m_reader->next(entry, frame);
             QMutexLocker lock(&m_mutex);
             if (!ok) {
                 m_error = true;
@@ -524,8 +684,9 @@ private:
     {
         if (m_waiting && !m_cancelled) {
             m_waiting = false;
-            QMetaObject::invokeMethod(m_player, [player = m_player] {
-                if (player->m_playing && !player->m_timer.isActive()) {
+            QMetaObject::invokeMethod(m_player, [player = m_player, generation = m_generation] {
+                if (player->m_readGeneration == generation && player->m_playing
+                    && !player->m_seeking && !player->m_timer.isActive()) {
                     player->m_timer.start(0);
                 }
             }, Qt::QueuedConnection);
@@ -538,6 +699,8 @@ private:
     };
     Reader *m_reader;
     AvSessionPlayer *m_player;
+    quint64 m_generation;
+    qint64 m_seekPosition;
     QMutex m_mutex;
     QWaitCondition m_space;
     QQueue<Packet> m_queue;
@@ -563,6 +726,7 @@ AvSessionPlayer::~AvSessionPlayer()
 
 bool AvSessionPlayer::open(const QString &path, QString *error)
 {
+    cancelOpen();
     auto reader = std::make_unique<Reader>();
     const QString message = reader->open(path);
     if (message.isEmpty()) {
@@ -572,12 +736,39 @@ bool AvSessionPlayer::open(const QString &path, QString *error)
     return report(message, error);
 }
 
+void AvSessionPlayer::openAsync(const QString &path)
+{
+    cancelOpen();
+    auto *request = new OpenRequest(path, this);
+    m_openRequest = request;
+    connect(request, &QThread::finished, this, [this, request] {
+        request->deleteLater();
+        if (m_openRequest != request) {
+            return;
+        }
+        m_openRequest = nullptr;
+        if (request->reader) {
+            stop();
+            m_reader = std::move(request->reader);
+        }
+        emit opened(request->path, request->error);
+    });
+    request->start();
+}
+
+void AvSessionPlayer::cancelOpen()
+{
+    if (m_openRequest) {
+        m_openRequest->requestInterruption();
+        m_openRequest = nullptr;
+    }
+}
+
 void AvSessionPlayer::play()
 {
     if (m_reader) {
         stop();
         m_readAhead = std::make_unique<ReadAhead>(m_reader.get(), this);
-        m_clock.start();
         m_playing = true;
         m_timer.start(0);
     }
@@ -588,6 +779,7 @@ void AvSessionPlayer::pause()
     if (m_playing) {
         ++m_generation;
         m_offsetUs = positionUs();
+        m_clock.invalidate();
         m_timer.stop();
         m_playing = false;
         m_paused = true;
@@ -597,17 +789,38 @@ void AvSessionPlayer::pause()
 void AvSessionPlayer::resume()
 {
     if (m_paused) {
-        m_clock.start();
         m_paused = false;
         m_playing = true;
-        m_timer.start(0);
+        if (!m_seeking) {
+            m_timer.start(0);
+        }
     }
+}
+
+void AvSessionPlayer::seek(qint64 positionMs)
+{
+    if (!m_reader) {
+        return;
+    }
+    const bool playing = m_playing;
+    stop();
+    m_offsetUs = std::min(std::clamp(positionMs, 0LL, durationMs()) * 1000,
+                          m_reader->durationUs);
+    if (m_offsetUs < m_reader->durationUs) {
+        m_playing = playing;
+        m_paused = !playing;
+    }
+    m_seeking = true;
+    m_readAhead = std::make_unique<ReadAhead>(m_reader.get(), this, m_offsetUs);
 }
 
 void AvSessionPlayer::stop()
 {
     ++m_generation;
+    ++m_readGeneration;
     m_timer.stop();
+    m_clock.invalidate();
+    m_seeking = false;
     m_playing = m_paused = false;
     m_offsetUs = 0;
     m_readAhead.reset();
@@ -615,6 +828,7 @@ void AvSessionPlayer::stop()
 
 void AvSessionPlayer::close()
 {
+    cancelOpen();
     stop();
     m_reader.reset();
 }
@@ -650,6 +864,8 @@ void AvSessionPlayer::dispatch()
         qint64 due = m_reader->durationUs;
         const ReadAhead::Result result = m_readAhead->next(position, frame, due);
         if (result == ReadAhead::Result::Waiting) {
+            m_offsetUs = position;
+            m_clock.invalidate();
             return;
         }
         if (result == ReadAhead::Result::Error) {
@@ -659,6 +875,9 @@ void AvSessionPlayer::dispatch()
         }
         const qint64 delay = due - position;
         if (delay > 0) {
+            if (!m_clock.isValid()) {
+                m_clock.start();
+            }
             m_timer.start(static_cast<int>(std::min<qint64>((delay + 999) / 1000, 60000)));
             return;
         }

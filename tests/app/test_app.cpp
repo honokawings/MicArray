@@ -13,6 +13,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
+#include <QtConcurrentRun>
 #include <QtTest>
 
 #include <cmath>
@@ -57,6 +59,9 @@ private slots:
     void loggerRotatesAndRetainsBoundedFiles();
     void alertCoalescerSuppressesRepeatedEventsWithinOneSecond();
     void exportsDiagnosticBundleWithSessionSettingsEventsAndLogs();
+    void failedDiagnosticExportCleansUp();
+    void diagnosticExportPreservesSameNamedLogs();
+    void concurrentDiagnosticExportsKeepSeparateBundles();
 };
 
 void AppTest::invalidSettingsFallBackToSafeDefaults()
@@ -1233,6 +1238,93 @@ void AppTest::exportsDiagnosticBundleWithSessionSettingsEventsAndLogs()
     const QJsonObject session = QJsonDocument::fromJson(sessionFile.readAll()).object();
     QCOMPARE(session.value(QStringLiteral("totalBytes")).toInteger(), qint64(1234));
     QCOMPARE(session.value(QStringLiteral("reconnectCount")).toInteger(), qint64(2));
+}
+
+void AppTest::failedDiagnosticExportCleansUp()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QDir root(directory.path());
+    const QString goodLog = root.filePath(QStringLiteral("source.log"));
+    QFile source(goodLog);
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    source.close();
+    const QDir output(root.filePath(QStringLiteral("out")));
+
+    QString error;
+    const QString previous = DiagnosticExporter::exportBundle(output.path(), {}, {goodLog}, &error);
+    QVERIFY2(!previous.isEmpty(), qPrintable(error));
+    const auto entries = QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot;
+    const QStringList expected {QFileInfo(previous).fileName()};
+    for (const QString &badLog : {root.filePath(QStringLiteral("missing.log")), root.path()}) {
+        const QStringList logs {goodLog, badLog};
+        QVERIFY(DiagnosticExporter::exportBundle(output.path(), {}, logs, &error).isEmpty());
+        QVERIFY2(error.contains(badLog), qPrintable(error));
+        QVERIFY(DiagnosticExporter::exportBundle(output.path(), {}, logs).isEmpty());
+        QCOMPARE(output.entryList(entries), expected);
+    }
+    QVERIFY(QFileInfo::exists(QDir(previous).filePath(QStringLiteral("logs/source.log"))));
+    QVERIFY(DiagnosticExporter::exportBundle(goodLog, {}, {}, &error).isEmpty());
+    QVERIFY2(error.contains(goodLog), qPrintable(error));
+}
+
+void AppTest::diagnosticExportPreservesSameNamedLogs()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QDir root(directory.path());
+    QStringList sources;
+    const QStringList folders {QStringLiteral("one"), QStringLiteral("two")};
+    const QStringList names {QStringLiteral("trace"), QStringLiteral("device.trace.log")};
+    for (const QString &folder : folders) {
+        QVERIFY(root.mkdir(folder));
+        for (const QString &name : names) {
+            const QString path = QDir(root.filePath(folder)).filePath(name);
+            QFile log(path);
+            QVERIFY(log.open(QIODevice::WriteOnly));
+            const QByteArray contents = (folder + name).toUtf8();
+            QCOMPARE(log.write(contents), contents.size());
+            sources.append(path);
+        }
+    }
+    QString error;
+    const QString result = DiagnosticExporter::exportBundle(root.path(), {}, sources, &error);
+    QVERIFY2(!result.isEmpty(), qPrintable(error));
+    const QDir logs(QDir(result).filePath(QStringLiteral("logs")));
+    const QStringList copies {names[0], names[1], QStringLiteral("trace-1"), QStringLiteral("device.trace-1.log")};
+    for (qsizetype index = 0; index < copies.size(); ++index) {
+        QFile original(sources[index]);
+        QFile copied(logs.filePath(copies[index]));
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        QVERIFY2(copied.open(QIODevice::ReadOnly), qPrintable(copied.fileName()));
+        QCOMPARE(copied.readAll(), original.readAll());
+    }
+}
+
+void AppTest::concurrentDiagnosticExportsKeepSeparateBundles()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QList<QFuture<QString>> exports;
+    for (int index = 0; index < 8; ++index) {
+        exports.append(QtConcurrent::run([output = directory.path(), index] {
+            DiagnosticBundle bundle;
+            bundle.events.append(QString::number(index));
+            return DiagnosticExporter::exportBundle(output, bundle, {});
+        }));
+    }
+    QSet<QString> paths;
+    for (qsizetype index = 0; index < exports.size(); ++index) {
+        const QString path = exports[index].result();
+        QVERIFY(!path.isEmpty());
+        QVERIFY(!paths.contains(path));
+        paths.insert(path);
+        QFile events(QDir(path).filePath(QStringLiteral("events.txt")));
+        QVERIFY(events.open(QIODevice::ReadOnly));
+        QCOMPARE(events.readAll(), QByteArray::number(index) + '\n');
+    }
+    const auto entries = QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot;
+    QCOMPARE(QDir(directory.path()).entryList(entries).size(), exports.size());
 }
 
 QTEST_MAIN(AppTest)

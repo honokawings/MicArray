@@ -52,6 +52,7 @@ signals:
     void logMessage(const QString &module, const QString &message);
     void warningMessage(const QString &module, const QString &message);
     void errorMessage(const QString &module, const QString &message);
+    void connectionProblem(const QString &message);
     void bytesReceivedChanged(quint64 totalBytes, QDateTime lastReceiveTime);
     void transportConfigured(qint64 readBufferLimitBytes);
     void receiveBackpressureChanged(bool active, qint64 pendingProtocolBytes);

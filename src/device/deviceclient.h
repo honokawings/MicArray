@@ -56,6 +56,7 @@ signals:
     void logMessage(const QString &module, const QString &message);
     void warningMessage(const QString &module, const QString &message);
     void errorMessage(const QString &module, const QString &message);
+    void connectionProblem(const QString &message);
     void parseErrorReceived(const ParseError &error);
     void frameReceived(const HostFrame &frame);
     void audioFrameReceived(const HostFrame &frame);

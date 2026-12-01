@@ -64,7 +64,7 @@ private:
     void restoreSettings();
     void persistSettings();
     void applyCameraToUi(const CameraViewSettings &camera);
-    void updateCameraFromUi(bool persist);
+    void updateCameraView(const CameraViewSettings &camera);
     void startNewProcessingEpoch();
     void rebuildSpatialGrid();
     void startCalibration();
@@ -97,6 +97,7 @@ private:
 
     bool m_developerMode = false;
     QTabWidget *m_developerTabs = nullptr;
+    QWidget *m_calibrationPanel = nullptr;
     QSlider *m_speedSlider = nullptr;
     QComboBox *m_locatorCombo = nullptr;
     QComboBox *m_windowSizeCombo = nullptr;

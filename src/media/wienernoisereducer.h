@@ -27,6 +27,7 @@ public:
     QVector<float> process(const QVector<float> &enhancedA,
                            const QVector<float> &suppressionB1,
                            const QVector<float> &suppressionB2);
+    QVector<float> finish();
 
 private:
     using Complex = std::complex<double>;

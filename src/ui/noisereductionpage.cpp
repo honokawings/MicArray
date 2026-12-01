@@ -1,5 +1,7 @@
 #include "ui/noisereductionpage.h"
 
+#include "media/audioframedecoder.h"
+#include "media/bandpassfilter.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
 #include "ui/noisereductionvideowidget.h"
@@ -24,6 +26,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 
 namespace MicArray {
 namespace {
@@ -95,10 +98,7 @@ void NoiseReductionPage::setActive(bool active)
         return;
     }
     m_active = active;
-    const quint64 generation = ++m_streamGeneration;
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker, generation] {
-        worker->setStreamGeneration(generation);
-    });
+    advanceStreamGeneration();
     if (!active) {
         m_spectrum->clear();
         setVideoFrame({}, 0, 0);
@@ -114,6 +114,31 @@ void NoiseReductionPage::setDeveloperMode(bool enabled)
     }
     m_controlTabs->setTabVisible(m_controlTabs->indexOf(m_developerPanel), enabled);
     m_localization->setDeveloperMode(enabled);
+}
+
+void NoiseReductionPage::advanceStreamGeneration()
+{
+    const quint64 generation = ++m_streamGeneration;
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, generation] {
+        worker->setStreamGeneration(generation);
+    });
+}
+
+void NoiseReductionPage::setMonitorPaused(bool paused)
+{
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, paused] {
+        worker->setMonitorPaused(paused);
+    }, Qt::QueuedConnection);
+}
+
+void NoiseReductionPage::finishMonitorStream()
+{
+    QMetaObject::invokeMethod(m_worker, &NoiseReductionWorker::finishMonitorStream, Qt::QueuedConnection);
+}
+
+void NoiseReductionPage::setEmptyVideoText(const QString &text)
+{
+    m_videoView->setEmptyVideoText(text);
 }
 
 void NoiseReductionPage::setVideoFrame(const QImage &image, quint32 seconds, quint32 micros)
@@ -226,7 +251,7 @@ void NoiseReductionPage::buildUi()
     auto *directions = new QFormLayout;
     directions->addRow(direction, m_directionSelectionCombo);
     noiseLayout->addLayout(directions);
-    auto *hint = new QLabel(QStringLiteral("拖动视频中的 A、B1、B2 标记调整方向。"), noise);
+    auto *hint = new QLabel(QStringLiteral("点击视频放置标记，拖动或用方向键微调。"), noise);
     hint->setWordWrap(true);
     noiseLayout->addWidget(hint);
     noiseLayout->addStretch();
@@ -235,6 +260,9 @@ void NoiseReductionPage::buildUi()
     noiseScroll->setWidgetResizable(true);
     noiseScroll->setWidget(noise);
     m_controlTabs->addTab(noiseScroll, QStringLiteral("降噪处理"));
+    connect(m_controlTabs, &QTabWidget::currentChanged, this, [this, noiseScroll] {
+        m_videoView->setMarkersVisible(m_controlTabs->currentWidget() == noiseScroll);
+    });
 
     m_localization = new LiveLocalizationPage(m_settingsStore, m_videoView, m_controlTabs);
     m_controlTabs->addTab(m_localization, QStringLiteral("声源定位"));
@@ -256,6 +284,8 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
     auto *moveRow = new QHBoxLayout;
     auto *moveUp = new QPushButton(QStringLiteral("上移"), panel);
     auto *moveDown = new QPushButton(QStringLiteral("下移"), panel);
+    moveUp->setObjectName(QStringLiteral("moveProcessingNodeUpButton"));
+    moveDown->setObjectName(QStringLiteral("moveProcessingNodeDownButton"));
     moveRow->addWidget(moveUp);
     moveRow->addWidget(moveDown);
     layout->addLayout(moveRow);
@@ -305,14 +335,12 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
     m_bandPassLowSpin = new QDoubleSpinBox(bandPassGroup);
     m_bandPassLowSpin->setObjectName(
         QStringLiteral("noiseReductionBandPassLowSpin"));
-    m_bandPassLowSpin->setRange(1.0, 95999.0);
     m_bandPassLowSpin->setDecimals(0);
     m_bandPassLowSpin->setSingleStep(10.0);
     m_bandPassLowSpin->setSuffix(QStringLiteral(" Hz"));
     m_bandPassHighSpin = new QDoubleSpinBox(bandPassGroup);
     m_bandPassHighSpin->setObjectName(
         QStringLiteral("noiseReductionBandPassHighSpin"));
-    m_bandPassHighSpin->setRange(2.0, 96000.0);
     m_bandPassHighSpin->setDecimals(0);
     m_bandPassHighSpin->setSingleStep(100.0);
     m_bandPassHighSpin->setSuffix(QStringLiteral(" Hz"));
@@ -389,7 +417,7 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
         new QCheckBox(QStringLiteral("启用 AGC"), agcGroup);
     m_agcEnabledCheck->setObjectName(
         QStringLiteral("noiseReductionAgcEnabledCheck"));
-    auto createAgcSpin = [this, agcGroup](
+    auto createAgcSpin = [agcGroup](
                              const QString &objectName,
                              double minimum,
                              double maximum,
@@ -400,7 +428,6 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
         spin->setDecimals(1);
         spin->setSingleStep(1.0);
         spin->setSuffix(suffix);
-        spin->installEventFilter(this);
         return spin;
     };
     m_agcTargetSpin = createAgcSpin(
@@ -447,6 +474,13 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
     for (auto *form : panel->findChildren<QFormLayout *>()) {
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     }
+    for (auto *spin : panel->findChildren<QAbstractSpinBox *>()) {
+        spin->setKeyboardTracking(false);
+        spin->installEventFilter(this);
+    }
+    for (auto *combo : panel->findChildren<QComboBox *>()) {
+        combo->installEventFilter(this);
+    }
     layout->addStretch();
     scroll->setWidget(panel);
     return scroll;
@@ -482,10 +516,15 @@ void NoiseReductionPage::restoreSettings()
     m_monitorBufferSpin->setValue(
         m_settings.monitorBufferMilliseconds);
     m_bandPassEnabledCheck->setChecked(m_settings.bandPass.enabled);
-    selectData(m_bandPassPresetCombo,
-               static_cast<int>(m_settings.bandPass.preset));
-    m_bandPassLowSpin->setValue(m_settings.bandPass.lowCutoffHz);
-    m_bandPassHighSpin->setValue(m_settings.bandPass.highCutoffHz);
+    setBandPassCutoffs(m_settings.bandPass.lowCutoffHz, m_settings.bandPass.highCutoffHz);
+    auto &filter = m_settings.bandPass;
+    filter.lowCutoffHz = m_bandPassLowSpin->value();
+    filter.highCutoffHz = m_bandPassHighSpin->value();
+    if ((filter.preset == BandPassPreset::Voice && (filter.lowCutoffHz != 100 || filter.highCutoffHz != 8000))
+        || (filter.preset == BandPassPreset::Music && (filter.lowCutoffHz != 40 || filter.highCutoffHz != 16000))) {
+        filter.preset = BandPassPreset::Custom;
+    }
+    selectData(m_bandPassPresetCombo, static_cast<int>(filter.preset));
     m_processingNodeList->setPostProcessingOrder(
         m_settings.postProcessingOrder);
     m_logMmseEnabledCheck->setChecked(
@@ -494,6 +533,7 @@ void NoiseReductionPage::restoreSettings()
                m_settings.logMmse.fftSize);
     m_logMmseOverlapSpin->setValue(
         m_settings.logMmse.overlapRatio);
+    m_settings.logMmse.overlapRatio = m_logMmseOverlapSpin->value();
     m_logMmsePriorSnrSpin->setValue(
         m_settings.logMmse.priorSnrSmoothing);
     m_logMmseNoiseSmoothingSpin->setValue(
@@ -525,6 +565,7 @@ void NoiseReductionPage::connectUi()
         configure();
     });
     connect(m_monitorSourceCombo, &QComboBox::currentIndexChanged, this, [this] {
+        advanceStreamGeneration();
         m_settings.monitorSource = static_cast<NoiseSignalSource>(m_monitorSourceCombo->currentData().toInt());
         m_settings.firstPlotSource = m_settings.monitorSource;
         m_settings.secondPlotSource = m_settings.monitorSource;
@@ -542,17 +583,13 @@ void NoiseReductionPage::connectUi()
                         m_bandPassPresetCombo->currentData().toInt());
                 if (preset == BandPassPreset::Voice
                     || preset == BandPassPreset::Music) {
-                    const QSignalBlocker lowBlocker(m_bandPassLowSpin);
-                    const QSignalBlocker highBlocker(m_bandPassHighSpin);
-                    m_bandPassLowSpin->setValue(
-                        preset == BandPassPreset::Voice ? 100.0 : 40.0);
-                    m_bandPassHighSpin->setValue(
-                        preset == BandPassPreset::Voice
-                            ? 8000.0 : 16000.0);
+                    setBandPassCutoffs(preset == BandPassPreset::Voice ? 100.0 : 40.0,
+                                       preset == BandPassPreset::Voice ? 8000.0 : 16000.0);
                 }
                 applyDeveloperSettings();
             });
     auto customBandPassChanged = [this] {
+        setBandPassCutoffs(m_bandPassLowSpin->value(), m_bandPassHighSpin->value());
         if (static_cast<BandPassPreset>(
                 m_bandPassPresetCombo->currentData().toInt())
             != BandPassPreset::Custom) {
@@ -617,6 +654,10 @@ void NoiseReductionPage::connectUi()
     connect(m_videoView, &NoiseReductionVideoWidget::directionDragged, this, [this](NoiseDirectionSelection selection, const QPointF &point) {
         moveDirection(selection, point, false);
     });
+    connect(m_videoView, &NoiseReductionVideoWidget::directionDragCanceled, this, [this] {
+        refreshDirectionMarkers();
+        configure(false);
+    });
     connect(m_videoView, &NoiseReductionVideoWidget::directionDragFinished, this, [this](NoiseDirectionSelection selection, const QPointF &point) {
         moveDirection(selection, point, true);
     });
@@ -639,13 +680,20 @@ void NoiseReductionPage::moveDirection(NoiseDirectionSelection selection, const 
 {
     const auto direction = m_videoView->unprojectVideoPointForCurrentMode(point);
     const ContinuousDirectionTarget target{direction.azimuthDegrees, direction.elevationDegrees};
+    NoiseReductionSettings next = m_settings;
     switch (selection) {
-    case NoiseDirectionSelection::EnhancedA: m_settings.enhancedA = target; break;
-    case NoiseDirectionSelection::SuppressionB1: m_settings.suppressionB1 = target; break;
-    case NoiseDirectionSelection::SuppressionB2: m_settings.suppressionB2 = target; break;
+    case NoiseDirectionSelection::EnhancedA: next.enhancedA = target; break;
+    case NoiseDirectionSelection::SuppressionB1: next.suppressionB1 = target; break;
+    case NoiseDirectionSelection::SuppressionB2: next.suppressionB2 = target; break;
     }
+    if (!finished) {
+        m_videoView->setDirectionTargets(next.enhancedA, next.suppressionB1, next.suppressionB2);
+        emit configureWorkerRequested(next, AudioFrameDecoder::DefaultSampleRate);
+        return;
+    }
+    m_settings = next;
     refreshDirectionMarkers();
-    configure(finished);
+    configure();
 }
 
 void NoiseReductionPage::applyDeveloperSettings()
@@ -692,16 +740,29 @@ void NoiseReductionPage::applyDeveloperSettings()
 
 void NoiseReductionPage::configure(bool persist)
 {
-    emit configureWorkerRequested(m_settings, 48000);
+    emit configureWorkerRequested(m_settings, AudioFrameDecoder::DefaultSampleRate);
     if (persist && m_settingsStore) {
         m_settingsStore->saveNoiseReduction(m_settings);
     }
 }
 
+void NoiseReductionPage::setBandPassCutoffs(double low, double high)
+{
+    const QSignalBlocker lowBlocker(m_bandPassLowSpin);
+    const QSignalBlocker highBlocker(m_bandPassHighSpin);
+    constexpr double maximum = BandPassFilter::maximumCutoffHz(AudioFrameDecoder::DefaultSampleRate);
+    high = std::clamp(std::round(high), 2.0, maximum);
+    low = std::clamp(std::round(low), 1.0, high - 1.0);
+    m_bandPassLowSpin->setRange(1, high - 1.0);
+    m_bandPassHighSpin->setRange(low + 1.0, maximum);
+    m_bandPassLowSpin->setValue(low);
+    m_bandPassHighSpin->setValue(high);
+}
+
 bool NoiseReductionPage::eventFilter(QObject *watched, QEvent *event)
 {
-    if (event->type() == QEvent::Wheel && qobject_cast<QAbstractSpinBox *>(watched)) {
-        event->accept();
+    if (event->type() == QEvent::Wheel) {
+        event->ignore();
         return true;
     }
     return QWidget::eventFilter(watched, event);

@@ -79,6 +79,7 @@ public:
     static QByteArray encodeControl(const ControlValues &values);
 
     ParseResult parseIncoming(QByteArrayView streamChunk);
+    qsizetype bufferedBytes() const { return m_buffer.size(); }
     QList<HostFrame> clear();
 
 private:

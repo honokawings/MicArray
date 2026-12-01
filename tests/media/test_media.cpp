@@ -322,6 +322,9 @@ private slots:
     void appliesFixedWienerCoefficientsIndependently();
     void changingCoefficientsKeepsTheCurrentAudioWindow();
     void keepsWienerOutputFiniteForSilentAndDegenerateReferences();
+    void flushesExactlyTheRemainingWienerSamples();
+    void offlineShortClipPublishesFinalMonitorData_data();
+    void offlineShortClipPublishesFinalMonitorData();
     void appliesAndResetsFourthOrderBandPassFilter();
     void logMmseProducesFiniteChunkIndependentStreamingOutput();
     void logMmseRejectsInvalidConfigurationAndKeepsSilenceStable();
@@ -2817,6 +2820,56 @@ void MediaTest::changingCoefficientsKeepsTheCurrentAudioWindow()
     reducer.setSuppressionCoefficients(3.0, 2.0, 6.0);
     const QVector<float> sample{0.2f};
     QCOMPARE(reducer.process(sample, sample, sample).size(), WienerNoiseReducer::HopSize);
+}
+
+void MediaTest::flushesExactlyTheRemainingWienerSamples()
+{
+    for (const int samples : {200, 512, 1023, 1024, 1300, 2048}) {
+        WienerNoiseReducer reducer;
+        QVector<float> input(samples, 0.4f), reference(samples, 0.0f);
+        const auto prefix = reducer.process(input, reference, reference);
+        const auto suffix = reducer.finish();
+        QCOMPARE(prefix.size() + suffix.size(), samples);
+        QVERIFY(rootMeanSquare(suffix, 0) > 0);
+        QVERIFY(reducer.finish().isEmpty());
+    }
+}
+
+void MediaTest::offlineShortClipPublishesFinalMonitorData_data()
+{
+    QTest::addColumn<bool>("logMmseEnabled");
+    QTest::newRow("suppression") << false;
+    QTest::newRow("suppression-and-logmmse") << true;
+}
+
+void MediaTest::offlineShortClipPublishesFinalMonitorData()
+{
+    QFETCH(bool, logMmseEnabled);
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false;
+    settings.logMmse.enabled = logMmseEnabled;
+    settings.firstPlotSource = NoiseSignalSource::Denoised;
+    worker.configure(settings, 48000);
+    worker.setActive(true);
+    QSignalSpy plots(&worker, &NoiseReductionWorker::plotFrameReady);
+    const auto sample = constantArrayPayload(0.3f);
+    worker.processRawFrame(sample, 3, 0);
+    QCOMPARE(plots.size(), 0);
+    worker.finishMonitorStream();
+    QCOMPARE(plots.size(), 1);
+    const auto plot = qvariant_cast<NoiseReductionPlotFrame>(plots.first().first());
+    const int filterDelay = logMmseEnabled ? settings.logMmse.fftSize : 0;
+    QCOMPARE(plot.first.waveform.size(), AudioFrameDecoder::SamplesPerFrame + filterDelay);
+    QCOMPARE(plot.timestampMicroseconds, 3004167);
+    QVERIFY(rootMeanSquare(plot.first.waveform, filterDelay) > 0);
+    worker.finishMonitorStream();
+    QCOMPARE(plots.size(), 1);
+    worker.setActive(false);
+    worker.setActive(true);
+    worker.finishMonitorStream();
+    QCOMPARE(plots.size(), 1);
 }
 
 void MediaTest::keepsWienerOutputFiniteForSilentAndDegenerateReferences()

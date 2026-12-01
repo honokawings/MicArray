@@ -29,9 +29,12 @@ public:
 
 signals:
     void calibrationPointClicked(const QPointF &normalizedPoint);
+    void calibrationCancelRequested();
 
 protected:
     bool calibrationMode() const { return m_calibrationMode; }
+    void setPreviewInteractionHint(const QString &hint);
+    void keyPressEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
 
@@ -56,6 +59,8 @@ private:
     double m_heatmapFocusExponent = 1.5;
     bool m_spatialResponseActive = true;
     bool m_calibrationMode = false;
+    QPointF m_calibrationCursor{0.5, 0.5};
+    QString m_interactionHint;
 };
 
 } // namespace MicArray

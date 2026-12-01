@@ -35,6 +35,9 @@ public:
     QTabWidget *functionTabs() const { return m_controlTabs; }
     void setDeveloperMode(bool enabled);
     void setActive(bool active);
+    void setMonitorPaused(bool paused);
+    void finishMonitorStream();
+    void setEmptyVideoText(const QString &text);
     void setVideoFrame(const QImage &image, quint32 seconds, quint32 micros);
     void submitRawAudioFrame(const QByteArray &payload, quint32 seconds, quint32 micros);
     NoiseReductionSettings currentSettings() const { return m_settings; }
@@ -59,8 +62,10 @@ private:
     QWidget *buildDeveloperPanel();
     void connectUi();
     void restoreSettings();
+    void setBandPassCutoffs(double low, double high);
     void applyDeveloperSettings();
     void configure(bool persist = true);
+    void advanceStreamGeneration();
     void moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished);
     void refreshNodeSummaries();
     void refreshDirectionMarkers();

@@ -16,6 +16,7 @@ public:
     explicit VideoPreviewWidget(QWidget *parent = nullptr);
 
     void setFrame(const QImage &image);
+    void setEmptyVideoText(const QString &text);
     QImage frame() const { return m_frame; }
     QRectF videoRect() const;
     std::optional<QPointF> normalizedVideoPoint(const QPointF &widgetPoint) const;
@@ -31,6 +32,7 @@ private:
     void refreshPixmap();
 
     QImage m_frame;
+    QString m_emptyText = QStringLiteral("等待视频");
 };
 
 } // namespace MicArray

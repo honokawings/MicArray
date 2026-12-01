@@ -131,7 +131,8 @@ try {
         "Tests: $(if ($SkipTests) { 'skipped' } else { 'passed' })",
         "",
         "Run: MicArray.exe",
-        "Developer access: run admin\set-developer-password.ps1 from an elevated PowerShell.",
+        "Developer access: the initial password is admin. Change it in Settings after unlocking developer mode.",
+        "For a shared machine password, run admin\set-developer-password.ps1 from an elevated PowerShell.",
         "Default device endpoints:",
         "  Wired: 192.168.2.10:9968",
         "  Wireless: 192.168.5.1:9968"

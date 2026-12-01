@@ -20,7 +20,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps
 
 ## 开发者模式
 
-在目标电脑以管理员身份打开 Windows PowerShell，切换到解压后的目录并执行以下命令。按提示输入两次密码，即可配置或更换本机的开发者密码。
+初始管理员密码为 `admin`。通过“设置 → 开发者模式”登录后，在“设置 → 修改管理员密码”中更改当前 Windows 用户的密码。已有机器级密码的部署使用机器级密码登录，修改它需要相应的写入权限。
+
+如需为机器上的所有用户统一设置密码，以管理员身份打开 Windows PowerShell，切换到解压后的目录并执行以下命令。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\admin\set-developer-password.ps1

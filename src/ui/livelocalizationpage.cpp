@@ -128,6 +128,7 @@ void LiveLocalizationPage::setActive(bool active)
     if (!active && m_calibrating) {
         cancelCalibration();
     }
+    m_startCalibrationButton->setEnabled(active && !m_videoFrame.isNull() && !m_calibrating);
     startNewProcessingEpoch();
     const bool processingActive =
         active && m_settings.enabled;
@@ -143,6 +144,10 @@ void LiveLocalizationPage::setVideoFrame(const QImage &image,
     m_videoFrame = image;
     m_view->setFrame(image);
     if (sizeChanged) {
+        if (m_calibrating) {
+            cancelCalibration();
+        }
+        m_startCalibrationButton->setEnabled(m_active && !image.isNull());
         rebuildSpatialGrid();
     }
 }
@@ -188,7 +193,7 @@ bool LiveLocalizationPage::loadCalibrationProfile(
     m_settings.calibrationSamples = profile.samples;
     m_savedCamera = profile.camera;
     m_view->setCalibrationMode(false);
-    m_startCalibrationButton->setEnabled(true);
+    m_startCalibrationButton->setEnabled(m_active && !m_videoFrame.isNull());
     m_cancelCalibrationButton->setEnabled(false);
     m_undoCalibrationButton->setEnabled(false);
     applyCameraToUi(profile.camera);
@@ -211,21 +216,27 @@ void LiveLocalizationPage::buildUi()
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(12, 14, 12, 12);
     root->setSpacing(12);
+    auto *speedPanel = new QWidget(this);
+    speedPanel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    auto *speedLayout = new QVBoxLayout(speedPanel);
+    speedLayout->setContentsMargins(0, 0, 0, 0);
+    speedLayout->setSpacing(5);
     auto *speedRow = new QHBoxLayout;
-    auto *speedLabel = new QLabel(QStringLiteral("处理速度"), this);
-    auto *speedValue = new QLabel(this);
+    auto *speedLabel = new QLabel(QStringLiteral("处理速度"), speedPanel);
+    auto *speedValue = new QLabel(speedPanel);
     speedRow->addWidget(speedLabel);
     speedRow->addStretch();
     speedRow->addWidget(speedValue);
-    root->addLayout(speedRow);
-    m_speedSlider = new QSlider(Qt::Horizontal, this);
+    speedLayout->addLayout(speedRow);
+    m_speedSlider = new QSlider(Qt::Horizontal, speedPanel);
     m_speedSlider->setObjectName(QStringLiteral("localizationSpeedSlider"));
     m_speedSlider->setAccessibleName(QStringLiteral("声源定位处理速度"));
     m_speedSlider->setRange(20, 1000);
     m_speedSlider->setPageStep(50);
     m_speedSlider->setTracking(false);
     speedLabel->setBuddy(m_speedSlider);
-    root->addWidget(m_speedSlider);
+    speedLayout->addWidget(m_speedSlider);
+    root->addWidget(speedPanel, 0, Qt::AlignTop);
     auto showInterval = [speedValue](int position) {
         speedValue->setText(QStringLiteral("%1 ms / 次").arg(1020 - position));
     };
@@ -325,7 +336,6 @@ void LiveLocalizationPage::buildUi()
     m_confidenceSpin->setToolTip(QStringLiteral(
         "综合判断声源是否可信的阈值。数值越低越容易检出弱声源，"
         "但误报风险越高；数值越高则判定越严格。建议从 0.40 开始调节。"));
-    m_confidenceSpin->installEventFilter(this);
     localizationLayout->addRow(QStringLiteral("算法"), m_locatorCombo);
     m_windowSizeCombo = new QComboBox(localizationGroup);
     for (const int size : {512, 1024, 2048, 4096, 8192}) {
@@ -386,7 +396,9 @@ void LiveLocalizationPage::buildUi()
     cameraLayout->addRow(QStringLiteral("垂直视场角"), m_verticalFovSpin);
     cameraLayout->addRow(QStringLiteral("滚转角"), m_rollSpin);
     auto *restoreRow = new QHBoxLayout;
-    m_restoreSavedButton = new QPushButton(QStringLiteral("恢复已保存"), cameraGroup);
+    m_restoreSavedButton = new QPushButton(QStringLiteral("还原本次调整"), cameraGroup);
+    m_restoreSavedButton->setObjectName(QStringLiteral("restoreCameraAdjustmentsButton"));
+    m_restoreSavedButton->setToolTip(QStringLiteral("还原到打开工作台、载入文件或完成四点校准时的视角。"));
     m_restoreDefaultsButton = new QPushButton(QStringLiteral("恢复默认"), cameraGroup);
     restoreRow->addWidget(m_restoreSavedButton);
     restoreRow->addWidget(m_restoreDefaultsButton);
@@ -401,6 +413,8 @@ void LiveLocalizationPage::buildUi()
                                                calibrationGroup);
     m_startCalibrationButton->setObjectName(
         QStringLiteral("startFourPointCalibrationButton"));
+    m_startCalibrationButton->setEnabled(false);
+    m_startCalibrationButton->setToolTip(QStringLiteral("收到视频后，可在画面中依次标记四个稳定声源位置。"));
     m_cancelCalibrationButton = new QPushButton(QStringLiteral("取消"),
                                                 calibrationGroup);
     m_cancelCalibrationButton->setObjectName(
@@ -412,12 +426,14 @@ void LiveLocalizationPage::buildUi()
     m_cancelCalibrationButton->setEnabled(false);
     calibrationButtons->addWidget(m_startCalibrationButton);
     calibrationButtons->addWidget(m_cancelCalibrationButton);
-    calibrationButtons->addWidget(m_clearCalibrationButton);
     m_undoCalibrationButton = new QPushButton(QStringLiteral("撤销上一点"),
                                               calibrationGroup);
     m_undoCalibrationButton->setObjectName(
         QStringLiteral("undoCalibrationPointButton"));
     m_undoCalibrationButton->setEnabled(false);
+    auto *editPoints = new QHBoxLayout;
+    editPoints->addWidget(m_undoCalibrationButton);
+    editPoints->addWidget(m_clearCalibrationButton);
     m_showCalibrationOverlayCheck = new QCheckBox(QStringLiteral("显示已完成校准点"),
                                                   calibrationGroup);
     m_showCalibrationOverlayCheck->setObjectName(
@@ -440,11 +456,11 @@ void LiveLocalizationPage::buildUi()
     m_calibrationSamplesTable->setHorizontalScrollBarPolicy(
         Qt::ScrollBarAsNeeded);
     updateCalibrationTableHeight();
-    m_exportCalibrationButton = new QPushButton(QStringLiteral("保存校准文件"),
+    m_exportCalibrationButton = new QPushButton(QStringLiteral("保存文件"),
                                                 calibrationGroup);
     m_exportCalibrationButton->setObjectName(
         QStringLiteral("exportVideoCalibrationButton"));
-    m_importCalibrationButton = new QPushButton(QStringLiteral("载入校准文件"),
+    m_importCalibrationButton = new QPushButton(QStringLiteral("载入文件"),
                                                 calibrationGroup);
     m_importCalibrationButton->setObjectName(
         QStringLiteral("importVideoCalibrationButton"));
@@ -453,10 +469,11 @@ void LiveLocalizationPage::buildUi()
     profileButtons->addWidget(m_importCalibrationButton);
     m_progressLabel = new QLabel(QStringLiteral("尚未开始校准"), calibrationGroup);
     m_progressLabel->setObjectName(QStringLiteral("liveCalibrationProgressLabel"));
+    m_progressLabel->setWordWrap(true);
     m_rmsLabel = new QLabel(QStringLiteral("RMS 误差：--"), calibrationGroup);
     m_rmsLabel->setObjectName(QStringLiteral("liveCalibrationRmsLabel"));
     calibrationLayout->addLayout(calibrationButtons);
-    calibrationLayout->addWidget(m_undoCalibrationButton);
+    calibrationLayout->addLayout(editPoints);
     calibrationLayout->addWidget(m_showCalibrationOverlayCheck);
     calibrationLayout->addWidget(m_calibrationSamplesTable);
     calibrationLayout->addLayout(profileButtons);
@@ -470,6 +487,8 @@ void LiveLocalizationPage::buildUi()
     calibrationScroll->setFrameShape(QFrame::NoFrame);
     calibrationScroll->setWidgetResizable(true);
     calibrationScroll->setWidget(calibrationTab);
+    m_calibrationPanel = calibrationScroll;
+    m_calibrationPanel->installEventFilter(this);
     controlTabs->addTab(calibrationScroll, QStringLiteral("视角校准"));
     m_resultLabel = new QLabel(QStringLiteral("方位角 --　俯仰角 --"), realtimePanel);
     m_resultLabel->setWordWrap(true);
@@ -478,6 +497,13 @@ void LiveLocalizationPage::buildUi()
     m_statusLabel->setVisible(false);
     root->addWidget(m_statusLabel);
     realtimePanelLayout->insertWidget(1, m_resultLabel);
+    for (auto *spin : controlTabs->findChildren<QAbstractSpinBox *>()) {
+        spin->setKeyboardTracking(false);
+        spin->installEventFilter(this);
+    }
+    for (auto *combo : controlTabs->findChildren<QComboBox *>()) {
+        combo->installEventFilter(this);
+    }
     root->setAlignment(Qt::AlignTop);
     connect(m_speedSlider, &QSlider::valueChanged, this, [this](int position) {
         m_updateIntervalSpin->setValue(1020 - position);
@@ -517,9 +543,12 @@ void LiveLocalizationPage::changeEvent(QEvent *event)
 bool LiveLocalizationPage::eventFilter(
     QObject *watched, QEvent *event)
 {
-    if (watched == m_confidenceSpin
-        && event->type() == QEvent::Wheel) {
-        event->accept();
+    if (watched == m_calibrationPanel && m_calibrating
+        && (event->type() == QEvent::Show || event->type() == QEvent::Hide)) {
+        refreshCalibrationOverlay();
+    }
+    if (watched != m_calibrationPanel && event->type() == QEvent::Wheel) {
+        event->ignore();
         return true;
     }
     return QWidget::eventFilter(watched, event);
@@ -642,17 +671,28 @@ void LiveLocalizationPage::connectUi()
         emit configureWorkerRequested(m_settings);
         persistSettings();
     });
-    for (QDoubleSpinBox *spin : {m_centerAzimuthSpin, m_centerElevationSpin,
-                                 m_horizontalFovSpin, m_verticalFovSpin, m_rollSpin}) {
+    auto bindCameraAngle = [this](QDoubleSpinBox *spin, double CameraViewSettings::*angle) {
         connect(spin, &QDoubleSpinBox::valueChanged, this,
-                [this] { updateCameraFromUi(false); });
-        connect(spin, &QDoubleSpinBox::editingFinished, this,
-                [this] { updateCameraFromUi(true); });
-    }
+                [this, angle](double value) {
+                    CameraViewSettings camera = m_settings.camera;
+                    camera.*angle = value;
+                    updateCameraView(camera);
+                });
+        connect(spin, &QDoubleSpinBox::editingFinished, this, &LiveLocalizationPage::persistSettings);
+    };
+    bindCameraAngle(m_centerAzimuthSpin, &CameraViewSettings::centerAzimuthDegrees);
+    bindCameraAngle(m_centerElevationSpin, &CameraViewSettings::centerElevationDegrees);
+    bindCameraAngle(m_horizontalFovSpin, &CameraViewSettings::horizontalFovDegrees);
+    bindCameraAngle(m_verticalFovSpin, &CameraViewSettings::verticalFovDegrees);
+    bindCameraAngle(m_rollSpin, &CameraViewSettings::rollDegrees);
     connect(m_startCalibrationButton, &QPushButton::clicked,
             this, &LiveLocalizationPage::startCalibration);
     connect(m_cancelCalibrationButton, &QPushButton::clicked,
             this, &LiveLocalizationPage::cancelCalibration);
+    connect(m_view, &LiveLocalizationView::calibrationCancelRequested, this, [this] {
+        cancelCalibration();
+        m_startCalibrationButton->setFocus(Qt::ShortcutFocusReason);
+    });
     connect(m_undoCalibrationButton, &QPushButton::clicked,
             this, &LiveLocalizationPage::undoLastCalibrationPoint);
     connect(m_clearCalibrationButton, &QPushButton::clicked,
@@ -672,7 +712,7 @@ void LiveLocalizationPage::connectUi()
             return;
         }
         QString error;
-        m_statusLabel->setText(saveCalibrationProfile(path, &error)
+        m_progressLabel->setText(saveCalibrationProfile(path, &error)
             ? QStringLiteral("校准文件已保存：%1").arg(path)
             : QStringLiteral("保存校准文件失败：%1").arg(error));
     });
@@ -684,17 +724,19 @@ void LiveLocalizationPage::connectUi()
             return;
         }
         QString error;
-        m_statusLabel->setText(loadCalibrationProfile(path, &error)
+        m_progressLabel->setText(loadCalibrationProfile(path, &error)
             ? QStringLiteral("校准文件已载入：%1").arg(path)
             : QStringLiteral("载入校准文件失败：%1").arg(error));
     });
     connect(m_restoreSavedButton, &QPushButton::clicked, this, [this] {
         applyCameraToUi(m_savedCamera);
-        updateCameraFromUi(false);
+        updateCameraView(m_savedCamera);
+        persistSettings();
     });
     connect(m_restoreDefaultsButton, &QPushButton::clicked, this, [this] {
         applyCameraToUi(CameraViewSettings {});
-        updateCameraFromUi(true);
+        updateCameraView(CameraViewSettings {});
+        persistSettings();
     });
     connect(m_view, &LiveLocalizationView::calibrationPointClicked,
             this, [this](const QPointF &point) {
@@ -777,22 +819,16 @@ void LiveLocalizationPage::applyCameraToUi(const CameraViewSettings &camera)
     m_horizontalFovSpin->setValue(camera.horizontalFovDegrees);
     m_verticalFovSpin->setValue(camera.verticalFovDegrees);
     m_rollSpin->setValue(camera.rollDegrees);
+    m_restoreSavedButton->setEnabled(camera != m_savedCamera);
 }
 
-void LiveLocalizationPage::updateCameraFromUi(bool persist)
+void LiveLocalizationPage::updateCameraView(const CameraViewSettings &camera)
 {
-    m_settings.camera.centerAzimuthDegrees = m_centerAzimuthSpin->value();
-    m_settings.camera.centerElevationDegrees = m_centerElevationSpin->value();
-    m_settings.camera.horizontalFovDegrees = m_horizontalFovSpin->value();
-    m_settings.camera.verticalFovDegrees = m_verticalFovSpin->value();
-    m_settings.camera.rollDegrees = m_rollSpin->value();
+    m_settings.camera = camera;
+    m_restoreSavedButton->setEnabled(camera != m_savedCamera);
     m_view->setCameraView(m_settings.camera);
     rebuildSpatialGrid();
     refreshCalibrationOverlay();
-    if (persist) {
-        m_savedCamera = m_settings.camera;
-        persistSettings();
-    }
 }
 
 void LiveLocalizationPage::startNewProcessingEpoch()
@@ -829,25 +865,21 @@ void LiveLocalizationPage::rebuildSpatialGrid()
 
 void LiveLocalizationPage::startCalibration()
 {
-    if (!m_developerMode) {
-        return;
-    }
-    if (m_videoFrame.isNull()) {
-        m_statusLabel->setText(QStringLiteral("没有实时视频，无法开始校准"));
+    if (!m_developerMode || !m_active || m_videoFrame.isNull() || m_calibrating) {
         return;
     }
     m_calibrating = true;
     m_workingSamples.clear();
-    m_view->setCalibrationMode(true);
     m_view->setDirections({});
     m_view->setSpatialResponse({});
-    m_view->setCalibrationSamples({});
+    refreshCalibrationOverlay();
     m_startCalibrationButton->setEnabled(false);
     m_cancelCalibrationButton->setEnabled(true);
     m_undoCalibrationButton->setEnabled(false);
+    m_view->setFocus(Qt::OtherFocusReason);
     refreshCalibrationDetails();
     m_progressLabel->setText(
-        QStringLiteral("第 1/4 点：保持声源稳定并点击视频中的声源位置"));
+        QStringLiteral("第 1/4 点：点击稳定声源，或用方向键移动准星后按回车。"));
 }
 
 void LiveLocalizationPage::cancelCalibration()
@@ -856,7 +888,7 @@ void LiveLocalizationPage::cancelCalibration()
     ++m_calibrationRequestId;
     m_workingSamples.clear();
     m_view->setCalibrationMode(false);
-    m_startCalibrationButton->setEnabled(true);
+    m_startCalibrationButton->setEnabled(m_active && !m_videoFrame.isNull());
     m_cancelCalibrationButton->setEnabled(false);
     m_undoCalibrationButton->setEnabled(false);
     m_progressLabel->setText(QStringLiteral("校准已取消"));
@@ -870,6 +902,7 @@ void LiveLocalizationPage::undoLastCalibrationPoint()
         return;
     }
     m_workingSamples.removeLast();
+    ++m_calibrationRequestId;
     m_undoCalibrationButton->setEnabled(!m_workingSamples.isEmpty());
     m_progressLabel->setText(
         QStringLiteral("第 %1/4 点：保持声源稳定并点击视频中的声源位置")
@@ -880,6 +913,7 @@ void LiveLocalizationPage::undoLastCalibrationPoint()
 
 void LiveLocalizationPage::clearCalibration()
 {
+    cancelCalibration();
     m_settings.calibrationSamples.clear();
     m_settings.calibrationRmsPixels = 0.0;
     m_settings.calibrationReferenceVideoSize = {0, 0};
@@ -891,7 +925,7 @@ void LiveLocalizationPage::clearCalibration()
     m_settings.camera = CameraViewSettings {};
     m_savedCamera = m_settings.camera;
     applyCameraToUi(m_settings.camera);
-    updateCameraFromUi(false);
+    updateCameraView(m_settings.camera);
     persistSettings();
     m_rmsLabel->setText(QStringLiteral("RMS 误差：--"));
     m_progressLabel->setText(QStringLiteral("校准数据已清除"));
@@ -963,7 +997,7 @@ void LiveLocalizationPage::finishCalibration()
     applyCameraToUi(fitted.camera);
     m_view->setCameraView(fitted.camera);
     m_view->setCalibrationMode(false);
-    m_startCalibrationButton->setEnabled(true);
+    m_startCalibrationButton->setEnabled(m_active && !m_videoFrame.isNull());
     m_cancelCalibrationButton->setEnabled(false);
     m_undoCalibrationButton->setEnabled(false);
     m_progressLabel->setText(QStringLiteral("四点校准完成"));
@@ -979,9 +1013,11 @@ void LiveLocalizationPage::refreshCalibrationOverlay()
 {
     QVector<QPointF> predicted;
     QVector<VideoCalibrationSample> samples;
-    if (m_calibrating) {
+    const bool capturing = m_calibrating && m_developerMode && m_calibrationPanel->isVisible();
+    m_view->setCalibrationMode(capturing);
+    if (capturing) {
         samples = m_workingSamples;
-    } else if (m_developerMode && m_settings.showCalibrationOverlay) {
+    } else if (!m_calibrating && m_developerMode && m_settings.showCalibrationOverlay) {
         samples = m_settings.calibrationSamples;
     }
     predicted.reserve(samples.size());

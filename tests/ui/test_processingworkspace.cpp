@@ -1,17 +1,25 @@
 #include "app/appsettings.h"
 #include "media/audioframedecoder.h"
+#include "media/bandpassfilter.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
 #include "ui/noisereductionpage.h"
 #include "ui/noisereductionvideowidget.h"
 #include "ui/powerspectrumwidget.h"
+#include "ui/processingnodelistwidget.h"
+#include "ui/uitheme.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QSlider>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QWheelEvent>
 #include <QtTest>
 
 using namespace MicArray;
@@ -21,6 +29,325 @@ class ProcessingWorkspaceTest : public QObject
     Q_OBJECT
 
 private slots:
+    void compactPanelsScrollVerticallyInBothThemes_data()
+    {
+        QTest::addColumn<bool>("dark");
+        QTest::newRow("light") << false;
+        QTest::newRow("dark") << true;
+    }
+
+    void compactPanelsScrollVerticallyInBothThemes()
+    {
+        QFETCH(bool, dark);
+        const auto theme = dark ? UiTheme::Dark : UiTheme::Light;
+        NoiseReductionPage workspace(nullptr);
+        QFont uiFont = workspace.font();
+        uiFont.setFamilies({QStringLiteral("Segoe UI"), QStringLiteral("Microsoft YaHei UI")});
+        uiFont.setPointSizeF(10.5);
+        workspace.setFont(uiFont);
+        workspace.setPalette(paletteForUiTheme(theme));
+        workspace.setStyleSheet(styleSheetForUiTheme(theme));
+        workspace.resize(820, 520);
+        workspace.setDeveloperMode(true);
+        workspace.show();
+        auto *tabs = workspace.functionTabs();
+        auto *loc = workspace.findChild<LiveLocalizationPage *>();
+        auto *advanced = workspace.findChild<QTabWidget *>(QStringLiteral("localizationDeveloperTabs"));
+        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
+        QVERIFY(tabs && loc && advanced && list);
+        for (int index : {1, 2, 3}) {
+            tabs->setCurrentIndex(index);
+            for (int inner = 0; inner < (index == 2 ? advanced->count() : 1); ++inner) {
+                if (index == 2) {
+                    advanced->setCurrentIndex(inner);
+                }
+                auto *panel = qobject_cast<QScrollArea *>(index == 2 ? advanced->currentWidget() : tabs->currentWidget());
+                QVERIFY(panel);
+                QCoreApplication::processEvents();
+                QVERIFY2(panel->horizontalScrollBar()->maximum() == 0,
+                         qPrintable(QStringLiteral("tab %1/%2 overflows horizontally by %3 px")
+                                    .arg(index).arg(inner).arg(panel->horizontalScrollBar()->maximum())));
+                if (index == 3) {
+                    list->setCurrentRow(3);
+                    QCoreApplication::processEvents();
+                    QVERIFY(panel->verticalScrollBar()->maximum() > 0);
+                }
+            }
+        }
+        QCOMPARE(workspace.size(), QSize(820, 520));
+    }
+
+    void sharedPreviewKeepsTheLatestSourceMessage()
+    {
+        NoiseReductionPage workspace(nullptr);
+        auto *view = workspace.findChild<VideoPreviewWidget *>();
+        QVERIFY(view);
+        workspace.setEmptyVideoText(QStringLiteral("请选择录制文件"));
+        QCOMPARE(view->text(), QStringLiteral("请选择录制文件"));
+        QImage frame(64, 36, QImage::Format_RGB32);
+        frame.fill(Qt::darkBlue);
+        workspace.setVideoFrame(frame, 0, 0);
+        workspace.setEmptyVideoText(QStringLiteral("等待设备画面"));
+        QVERIFY(!view->pixmap().isNull());
+        QCOMPARE(view->frame(), frame);
+        workspace.setVideoFrame({}, 0, 0);
+        QCOMPARE(view->text(), QStringLiteral("等待设备画面"));
+    }
+
+    void markerSelectionKeepsDirectionAndDragPreservesGrabOffset()
+    {
+        NoiseReductionVideoWidget view;
+        view.resize(640, 480);
+        view.setFrame(QImage(640, 360, QImage::Format_RGB32));
+        view.setDirectionTargets({0, 0}, {-30, 0}, {30, 0});
+        view.show();
+        QSignalSpy selected(&view, &NoiseReductionVideoWidget::directionDragStarted);
+        QSignalSpy finished(&view, &NoiseReductionVideoWidget::directionDragFinished);
+        QSignalSpy clicked(&view, &NoiseReductionVideoWidget::videoPointClicked);
+        const QPoint center = view.videoRect().center().toPoint();
+        const QPoint press = center - QPoint(8, 5);
+        QTest::mouseClick(&view, Qt::LeftButton, {}, press);
+        QCOMPARE(selected.count(), 1);
+        QCOMPARE(finished.count(), 0);
+        QCOMPARE(clicked.count(), 0);
+        const QPoint movement(40, -20);
+        QTest::mousePress(&view, Qt::LeftButton, {}, press);
+        QTest::mouseMove(&view, press + movement);
+        QTest::mouseRelease(&view, Qt::LeftButton, {}, press + movement);
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(finished.takeFirst().at(1).toPointF(),
+                 *view.normalizedVideoPoint(center + movement));
+        QTest::keyClick(&view, Qt::Key_Right, Qt::ShiftModifier);
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(finished.takeFirst().at(1).toPointF(),
+                 *view.normalizedVideoPoint(center + QPoint(12, 0)));
+        QTest::mouseClick(&view, Qt::LeftButton, {}, QPoint(center.x(), 10));
+        QCOMPARE(clicked.count(), 0);
+        view.setDirectionTargets({175, 0}, {-30, 0}, {30, 0});
+        QTest::keyClick(&view, Qt::Key_Home);
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(finished.takeFirst().at(1).toPointF(), QPointF(0.5, 0.5));
+    }
+
+    void calibrationClicksFollowVisibleTabAndClearEndsCapture()
+    {
+        NoiseReductionPage workspace(nullptr);
+        workspace.resize(960, 620);
+        workspace.setDeveloperMode(true);
+        workspace.show();
+        auto *tabs = workspace.functionTabs();
+        auto *loc = workspace.findChild<LiveLocalizationPage *>();
+        auto *view = workspace.findChild<NoiseReductionVideoWidget *>();
+        auto *advanced = workspace.findChild<QTabWidget *>(QStringLiteral("localizationDeveloperTabs"));
+        auto *start = workspace.findChild<QPushButton *>(QStringLiteral("startFourPointCalibrationButton"));
+        auto *clear = workspace.findChild<QPushButton *>(QStringLiteral("clearVideoCalibrationButton"));
+        QVERIFY(loc && view && advanced && start && clear);
+        tabs->setCurrentWidget(loc);
+        advanced->setCurrentIndex(1);
+        QVERIFY(!start->isEnabled());
+        workspace.setActive(true);
+        QVERIFY(!start->isEnabled());
+        workspace.setVideoFrame(QImage(160, 90, QImage::Format_RGB32), 0, 0);
+        QVERIFY(start->isEnabled());
+        start->click();
+        QSignalSpy capture(loc, &LiveLocalizationPage::calibrationSampleRequested);
+        QSignalSpy direction(view, &NoiseReductionVideoWidget::videoPointClicked);
+        const QPoint freePoint = view->videoRect().center().toPoint() - QPoint(40, 40);
+        QTest::mouseClick(view, Qt::LeftButton, {}, freePoint);
+        QCOMPARE(capture.count(), 1);
+        tabs->setCurrentIndex(1);
+        QTest::mouseClick(view, Qt::LeftButton, {}, freePoint);
+        QCOMPARE(capture.count(), 1);
+        QCOMPARE(direction.count(), 1);
+        tabs->setCurrentWidget(loc);
+        QTest::mouseClick(view, Qt::LeftButton, {}, freePoint);
+        QCOMPARE(capture.count(), 2);
+        advanced->setCurrentIndex(0);
+        QTest::mouseClick(view, Qt::LeftButton, {}, freePoint + QPoint(40, 0));
+        QCOMPARE(capture.count(), 2);
+        QCOMPARE(direction.count(), 1);
+        advanced->setCurrentIndex(1);
+        clear->click();
+        QVERIFY(start->isEnabled());
+        QTest::mouseClick(view, Qt::LeftButton, {}, freePoint + QPoint(90, 0));
+        QCOMPARE(capture.count(), 2);
+        QCOMPARE(direction.count(), 1);
+        start->click();
+        QSignalSpy position(view, &LiveLocalizationView::calibrationPointClicked);
+        QTest::keyClick(view, Qt::Key_Right, Qt::ShiftModifier);
+        QTest::keyClick(view, Qt::Key_Return);
+        QCOMPARE(position.count(), 1);
+        QVERIFY(position.takeFirst().at(0).toPointF().x() > 0.5);
+        QTest::keyClick(view, Qt::Key_Escape);
+        QVERIFY(start->isEnabled());
+        start->click();
+        workspace.setActive(false);
+        QVERIFY(!start->isEnabled());
+    }
+
+    void cameraEditsPreserveOtherAxesAndCanBeRevertedAfterFocusLeaves()
+    {
+        QTemporaryDir temp;
+        AppSettings settings(temp.filePath(QStringLiteral("settings.ini")));
+        LiveLocalizationSettings saved;
+        saved.camera.centerAzimuthDegrees = 12.25;
+        saved.camera.rollDegrees = 1.2345;
+        settings.saveLiveLocalization(saved);
+        NoiseReductionPage workspace(&settings);
+        auto *camera = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("liveCameraCenterAzimuthSpin"));
+        auto *restore = workspace.findChild<QPushButton *>(QStringLiteral("restoreCameraAdjustmentsButton"));
+        QVERIFY(camera && restore);
+        QVERIFY(!restore->isEnabled());
+        camera->setValue(32.5);
+        QTest::keyClick(camera, Qt::Key_Return);
+        auto adjusted = settings.liveLocalization().camera;
+        QCOMPARE(adjusted.centerAzimuthDegrees, 32.5);
+        QCOMPARE(adjusted.rollDegrees, saved.camera.rollDegrees);
+        QVERIFY(restore->isEnabled());
+        restore->click();
+        QCOMPARE(settings.liveLocalization().camera, saved.camera);
+        QVERIFY(!restore->isEnabled());
+    }
+
+    void directionEditsAreLimitedToNoiseTab()
+    {
+        NoiseReductionPage workspace(nullptr);
+        workspace.resize(820, 520);
+        workspace.show();
+        workspace.setActive(true);
+        workspace.setVideoFrame(QImage(160, 90, QImage::Format_RGB32), 0, 0);
+        auto *view = workspace.findChild<NoiseReductionVideoWidget *>();
+        auto *tabs = workspace.functionTabs();
+        auto *loc = workspace.findChild<LiveLocalizationPage *>();
+        auto *slider = loc->findChild<QSlider *>();
+        QLabel *speed = nullptr;
+        for (auto *label : loc->findChildren<QLabel *>()) {
+            if (label->buddy() == slider) {
+                speed = label;
+            }
+        }
+        QVERIFY(view && tabs && speed && slider);
+        const auto original = workspace.currentSettings().enhancedA;
+        QSignalSpy configured(&workspace, &NoiseReductionPage::configureWorkerRequested);
+        const QPoint center = view->videoRect().center().toPoint();
+        QTest::mousePress(view, Qt::LeftButton, {}, center);
+        QTest::mouseMove(view, center + QPoint(48, 10));
+        QVERIFY(!configured.isEmpty());
+        QVERIFY(configured.last().at(0).value<NoiseReductionSettings>().enhancedA != original);
+        tabs->setCurrentWidget(loc);
+        QCOMPARE(configured.last().at(0).value<NoiseReductionSettings>().enhancedA, original);
+        QTest::mouseRelease(view, Qt::LeftButton, {}, center + QPoint(48, 10));
+        const int labelBottom = speed->mapTo(loc, QPoint(0, speed->height())).y();
+        const int sliderTop = slider->mapTo(loc, QPoint()).y();
+        QVERIFY(speed->mapTo(loc, QPoint()).y() < 35);
+        QVERIFY(sliderTop >= labelBottom && sliderTop - labelBottom <= 12);
+        const auto count = configured.count();
+        workspace.setDeveloperMode(true);
+        for (int tab : {0, 2, 3}) {
+            tabs->setCurrentIndex(tab);
+            QVERIFY(!view->markersVisible());
+            QTest::mouseClick(view, Qt::LeftButton, {}, center + QPoint(50, 38));
+            QTest::keyClick(view, Qt::Key_Right);
+        }
+        QCOMPARE(configured.count(), count);
+        QCOMPARE(workspace.currentSettings().enhancedA, original);
+        tabs->setCurrentIndex(1);
+        QVERIFY(view->markersVisible());
+        QTest::mouseClick(view, Qt::LeftButton, {}, center + QPoint(50, 38));
+        QVERIFY(workspace.currentSettings().enhancedA != original);
+    }
+
+    void developerCutoffsAndNodeOrderMatchProcessing()
+    {
+        QTemporaryDir temp;
+        AppSettings settings(temp.filePath(QStringLiteral("settings.ini")));
+        NoiseReductionSettings legacy;
+        legacy.bandPass = {true, BandPassPreset::Music, 30000, 48000};
+        legacy.logMmse.fftSize = 256;
+        legacy.logMmse.overlapRatio = 0.9999;
+        settings.saveNoiseReduction(legacy);
+        NoiseReductionPage workspace(&settings);
+        auto *preset = workspace.findChild<QComboBox *>(QStringLiteral("noiseReductionBandPassPresetCombo"));
+        auto *low = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionBandPassLowSpin"));
+        auto *high = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionBandPassHighSpin"));
+        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
+        auto *up = workspace.findChild<QPushButton *>(QStringLiteral("moveProcessingNodeUpButton"));
+        auto *down = workspace.findChild<QPushButton *>(QStringLiteral("moveProcessingNodeDownButton"));
+        QVERIFY(preset && low && high && list && up && down);
+        const double maxHz = BandPassFilter::maximumCutoffHz(AudioFrameDecoder::DefaultSampleRate);
+        QCOMPARE(workspace.currentSettings().bandPass.lowCutoffHz, maxHz - 1);
+        QCOMPARE(workspace.currentSettings().bandPass.highCutoffHz, maxHz);
+        QCOMPARE(workspace.currentSettings().bandPass.preset, BandPassPreset::Custom);
+        QCOMPARE(workspace.currentSettings().logMmse.overlapRatio, 0.875);
+        preset->setCurrentIndex(preset->findData(static_cast<int>(BandPassPreset::Voice)));
+        QCOMPARE(low->value(), 100.0);
+        QCOMPARE(high->value(), 8000.0);
+        low->setValue(10000);
+        QCOMPARE(low->value(), 7999.0);
+        QCOMPARE(high->minimum(), 8000.0);
+        QCOMPARE(settings.noiseReduction().bandPass.preset, BandPassPreset::Custom);
+        QWheelEvent wheel(QPointF(), QPointF(), {}, QPoint(0, -120), {}, {}, Qt::ScrollUpdate, false);
+        QApplication::sendEvent(low, &wheel);
+        QCOMPARE(low->value(), 7999.0);
+        preset->setCurrentIndex(preset->findData(static_cast<int>(BandPassPreset::Music)));
+        QCOMPARE(low->value(), 40.0);
+        QCOMPARE(high->value(), 16000.0);
+        QCOMPARE(high->minimum(), 41.0);
+        const auto originalOrder = list->postProcessingOrder();
+        list->setCurrentRow(0);
+        QVERIFY(!up->isEnabled() && !down->isEnabled());
+        list->setCurrentRow(1);
+        QVERIFY(!up->isEnabled() && down->isEnabled());
+        down->click();
+        QCOMPARE(list->currentRow(), 2);
+        QCOMPARE(settings.noiseReduction().postProcessingOrder.at(1), originalOrder.first());
+        up->click();
+        QCOMPARE(settings.noiseReduction().postProcessingOrder, originalOrder);
+    }
+
+    void developerStagesUseTheEditedValuesAndRespectBypass()
+    {
+        QTemporaryDir temp;
+        AppSettings settings(temp.filePath(QStringLiteral("settings.ini")));
+        NoiseReductionPage workspace(&settings);
+        workspace.resize(960, 640);
+        workspace.setDeveloperMode(true);
+        workspace.show();
+        workspace.functionTabs()->setCurrentIndex(3);
+        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
+        auto *log = workspace.findChild<QCheckBox *>(QStringLiteral("noiseReductionLogMmseEnabledCheck"));
+        auto *fft = workspace.findChild<QComboBox *>(QStringLiteral("noiseReductionLogMmseFftSizeCombo"));
+        auto *overlap = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionLogMmseOverlapSpin"));
+        auto *snr = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionLogMmsePriorSnrSpin"));
+        auto *agc = workspace.findChild<QCheckBox *>(QStringLiteral("noiseReductionAgcEnabledCheck"));
+        auto *target = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionAgcTargetSpin"));
+        QVERIFY(list && log && fft && overlap && snr && agc && target);
+        list->setCurrentRow(2);
+        QVERIFY(log->isVisible() && !agc->isVisible());
+        QTest::keyClick(log, Qt::Key_Space);
+        fft->setCurrentIndex(fft->findData(1024));
+        overlap->setValue(0.75);
+        snr->setValue(snr->maximum());
+        QVERIFY(snr->maximum() < 1.0);
+        auto saved = settings.noiseReduction();
+        QVERIFY(saved.logMmse.enabled);
+        QCOMPARE(saved.logMmse.fftSize, 1024);
+        QCOMPARE(saved.logMmse.overlapRatio, 0.75);
+        QCOMPARE(saved.logMmse.priorSnrSmoothing, snr->value());
+        list->setCurrentRow(3);
+        QVERIFY(agc->isVisible() && !log->isVisible());
+        QTest::keyClick(agc, Qt::Key_Space);
+        target->setValue(-24.5);
+        saved = settings.noiseReduction();
+        QVERIFY(saved.automaticGainControl.enabled);
+        QCOMPARE(saved.automaticGainControl.targetLevelDbfs, -24.5);
+        QTest::keyClick(agc, Qt::Key_Space);
+        QVERIFY(!settings.noiseReduction().automaticGainControl.enabled);
+        workspace.setDeveloperMode(false);
+        QCOMPARE(workspace.functionTabs()->currentIndex(), 1);
+        QVERIFY(!agc->isVisible());
+    }
+
     void migratesLegacyModesAndChangesCoefficients()
     {
         QTemporaryDir temp;
@@ -111,6 +438,15 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!spectrum->spectrum().isEmpty(), 10000);
         QCOMPARE(spectrum->sourceName(), noiseSignalSourceName(NoiseSignalSource::FirstElement));
         QTRY_COMPARE_WITH_TIMEOUT(workspace.pendingAudioFrames(), 0, 10000);
+        workspace.setMonitorPaused(true);
+        for (auto source : {NoiseSignalSource::EnhancedA, NoiseSignalSource::SuppressionB1,
+                            NoiseSignalSource::SuppressionB2, NoiseSignalSource::Denoised}) {
+            monitor->setCurrentIndex(monitor->findData(static_cast<int>(source)));
+            QVERIFY(spectrum->spectrum().isEmpty());
+            QTRY_COMPARE_WITH_TIMEOUT(spectrum->sourceName(), noiseSignalSourceName(source), 1000);
+            QVERIFY(!spectrum->spectrum().isEmpty());
+        }
+        workspace.setMonitorPaused(false);
         for (int i = 0; i < 32; ++i) {
             workspace.submitRawAudioFrame(raw, 2, i * 4167);
         }

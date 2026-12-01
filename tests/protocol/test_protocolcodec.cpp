@@ -23,6 +23,8 @@ private slots:
     void parsesStickyFrames();
     void keepsStructurallyValidUnknownTypeForDebug();
     void resynchronizesAfterGarbage();
+    void preservesSplitHeader_data();
+    void preservesSplitHeader();
     void reportsInvalidTailAndRecovers();
     void reportsParseMetrics();
     void capturesSixteenBytesAfterTailInSameChunk();
@@ -213,6 +215,35 @@ void ProtocolCodecTest::resynchronizesAfterGarbage()
     QCOMPARE(result.frames.size(), 1);
     QVERIFY(result.errors.size() >= 1);
     QCOMPARE(result.frames.first().type, FrameType::Audio);
+}
+
+void ProtocolCodecTest::preservesSplitHeader_data()
+{
+    QTest::addColumn<QByteArray>("prefix");
+    QTest::newRow("header alone") << QByteArray();
+    QTest::newRow("garbage before header") << QByteArray::fromHex("117e00ff");
+}
+
+void ProtocolCodecTest::preservesSplitHeader()
+{
+    QFETCH(QByteArray, prefix);
+    ProtocolCodec codec;
+    const QByteArray audio = QByteArray::fromHex("7e7e11ee010000000100000001000000010a0d");
+    const QByteArray video = QByteArray::fromHex("7e7e22ee020000000200000002000000aabb0a00");
+    const ParseResult first = codec.parseIncoming(prefix + audio.left(1));
+    QCOMPARE(first.bytesDiscarded, prefix.size());
+    QCOMPARE(first.bufferAfter, 1);
+    QCOMPARE(first.errors.size(), prefix.isEmpty() ? 0 : 1);
+    QCOMPARE(codec.parseIncoming({}).bufferAfter, 1);
+    const ParseResult second = codec.parseIncoming(audio.mid(1) + video);
+    QCOMPARE(second.bytesDiscarded, 0);
+    QCOMPARE(second.bytesParsed, audio.size() + video.size());
+    QCOMPARE(second.bufferBefore, 1);
+    QCOMPARE(second.bufferAfter, 0);
+    QVERIFY(second.errors.isEmpty());
+    QCOMPARE(second.frames.size(), 2);
+    QCOMPARE(second.frames[0].rawFrame, audio);
+    QCOMPARE(second.frames[1].rawFrame, video);
 }
 
 void ProtocolCodecTest::reportsInvalidTailAndRecovers()

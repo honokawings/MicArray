@@ -2,6 +2,7 @@
 
 #include "analysis/directionprojection.h"
 
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -100,8 +101,27 @@ void LiveLocalizationView::setHeatmapFocusExponent(double exponent)
 
 void LiveLocalizationView::setCalibrationMode(bool enabled)
 {
+    if (m_calibrationMode == enabled) {
+        return;
+    }
     m_calibrationMode = enabled;
+    if (enabled) {
+        m_calibrationCursor = {0.5, 0.5};
+        setFocusPolicy(Qt::StrongFocus);
+        setToolTip(QStringLiteral("点击声源位置采样。也可用方向键移动准星，Shift 加速，回车采样，Esc 取消。"));
+    } else {
+        setPreviewInteractionHint(m_interactionHint);
+    }
     update();
+}
+
+void LiveLocalizationView::setPreviewInteractionHint(const QString &hint)
+{
+    m_interactionHint = hint;
+    if (!m_calibrationMode) {
+        setFocusPolicy(hint.isEmpty() ? Qt::NoFocus : Qt::StrongFocus);
+        setToolTip(hint);
+    }
 }
 
 void LiveLocalizationView::setCalibrationSamples(
@@ -124,12 +144,45 @@ void LiveLocalizationView::mousePressEvent(QMouseEvent *event)
     if (m_calibrationMode && event->button() == Qt::LeftButton) {
         const auto point = normalizedVideoPoint(event->position());
         if (point.has_value()) {
+            m_calibrationCursor = *point;
+            update();
             emit calibrationPointClicked(*point);
             event->accept();
             return;
         }
     }
     VideoPreviewWidget::mousePressEvent(event);
+}
+
+void LiveLocalizationView::keyPressEvent(QKeyEvent *event)
+{
+    const QRectF video = videoRect();
+    if (!m_calibrationMode || video.isEmpty()) {
+        VideoPreviewWidget::keyPressEvent(event);
+        return;
+    }
+    const double step = event->modifiers().testFlag(Qt::ShiftModifier) ? 12 : 1;
+    switch (event->key()) {
+    case Qt::Key_Left: m_calibrationCursor.rx() -= step / video.width(); break;
+    case Qt::Key_Right: m_calibrationCursor.rx() += step / video.width(); break;
+    case Qt::Key_Up: m_calibrationCursor.ry() -= step / video.height(); break;
+    case Qt::Key_Down: m_calibrationCursor.ry() += step / video.height(); break;
+    case Qt::Key_Enter:
+    case Qt::Key_Return:
+        if (!event->isAutoRepeat()) {
+            emit calibrationPointClicked(m_calibrationCursor);
+        }
+        return;
+    case Qt::Key_Escape:
+        emit calibrationCancelRequested();
+        return;
+    default:
+        VideoPreviewWidget::keyPressEvent(event);
+        return;
+    }
+    m_calibrationCursor.rx() = std::clamp(m_calibrationCursor.x(), 0.0, 1.0);
+    m_calibrationCursor.ry() = std::clamp(m_calibrationCursor.y(), 0.0, 1.0);
+    update();
 }
 
 void LiveLocalizationView::paintEvent(QPaintEvent *event)
@@ -190,6 +243,17 @@ void LiveLocalizationView::paintEvent(QPaintEvent *event)
             painter.setPen(QPen(QColor(255, 220, 70), 2));
             painter.drawLine(point, predicted);
             painter.drawRect(QRectF(predicted - QPointF(5, 5), QSizeF(10, 10)));
+        }
+    }
+    if (m_calibrationMode && hasFocus()) {
+        const QPointF cursor(target.left() + m_calibrationCursor.x() * target.width(),
+                             target.top() + m_calibrationCursor.y() * target.height());
+        painter.setBrush(Qt::NoBrush);
+        for (const auto &pen : {QPen(Qt::black, 3), QPen(Qt::white, 1)}) {
+            painter.setPen(pen);
+            painter.drawEllipse(cursor, 6, 6);
+            painter.drawLine(cursor - QPointF(10, 0), cursor + QPointF(10, 0));
+            painter.drawLine(cursor - QPointF(0, 10), cursor + QPointF(0, 10));
         }
     }
     if (!m_statusText.isEmpty()) {

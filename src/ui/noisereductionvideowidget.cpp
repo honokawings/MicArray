@@ -1,8 +1,9 @@
 #include "ui/noisereductionvideowidget.h"
 
 #include "analysis/directionprojection.h"
-#include <QKeyEvent>
 
+#include <QApplication>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -18,9 +19,8 @@ NoiseReductionVideoWidget::NoiseReductionVideoWidget(QWidget *parent)
     qRegisterMetaType<NoiseDirectionSelection>(
         "MicArray::NoiseDirectionSelection");
     setObjectName(QStringLiteral("noiseReductionVideoView"));
-    setFocusPolicy(Qt::StrongFocus);
     setAccessibleName(QStringLiteral("视频预览与声源方向"));
-    setToolTip(QStringLiteral("拖动标记或点击视频设置方向，也可用方向键移动当前标记。"));
+    setMarkersVisible(true);
 }
 
 void NoiseReductionVideoWidget::setCameraView(
@@ -59,6 +59,15 @@ void NoiseReductionVideoWidget::setCurrentSelection(
 void NoiseReductionVideoWidget::setMarkersVisible(bool visible)
 {
     m_markersVisible = visible;
+    setPreviewInteractionHint(visible
+        ? QStringLiteral("拖动标记或点击视频设置方向。方向键微调，Shift 加速，Home 将当前标记移回画面中心。")
+        : QString());
+    if (!visible && m_dragSelection) {
+        m_dragSelection.reset();
+        if (m_dragMoved) {
+            emit directionDragCanceled();
+        }
+    }
     update();
 }
 
@@ -82,11 +91,16 @@ ScanDirection NoiseReductionVideoWidget::
 
 void NoiseReductionVideoWidget::keyPressEvent(QKeyEvent *event)
 {
-    const auto &target = m_selection == NoiseDirectionSelection::EnhancedA
-        ? m_enhancedA : (m_selection == NoiseDirectionSelection::SuppressionB1
-            ? m_suppressionB1 : m_suppressionB2);
-    const auto point = targetPoint(target);
-    if (!point || calibrationMode() || !m_markersVisible) {
+    if (calibrationMode() || !m_markersVisible || videoRect().isEmpty()) {
+        LiveLocalizationView::keyPressEvent(event);
+        return;
+    }
+    if (event->key() == Qt::Key_Home) {
+        emit directionDragFinished(m_selection, {0.5, 0.5});
+        return;
+    }
+    const auto point = selectedTargetPoint();
+    if (!point) {
         LiveLocalizationView::keyPressEvent(event);
         return;
     }
@@ -106,26 +120,28 @@ void NoiseReductionVideoWidget::keyPressEvent(QKeyEvent *event)
 
 void NoiseReductionVideoWidget::mousePressEvent(QMouseEvent *event)
 {
-    if (calibrationMode()) {
+    m_dragSelection.reset();
+    if (calibrationMode() || !m_markersVisible) {
         LiveLocalizationView::mousePressEvent(event);
         return;
     }
-    if (event->button() == Qt::LeftButton) {
+    const auto normalized = normalizedVideoPoint(event->position());
+    if (event->button() == Qt::LeftButton && normalized) {
         const auto hit = hitTarget(event->position());
         if (hit.has_value()) {
             m_dragSelection = *hit;
             m_selection = *hit;
+            m_pressPosition = event->position();
+            m_grabOffset = *selectedTargetPoint() - m_pressPosition;
+            m_dragMoved = false;
             emit directionDragStarted(*hit);
             update();
             event->accept();
             return;
         }
-        const auto normalized = normalizedVideoPoint(event->position());
-        if (normalized.has_value()) {
-            emit videoPointClicked(*normalized);
-            event->accept();
-            return;
-        }
+        emit videoPointClicked(*normalized);
+        event->accept();
+        return;
     }
     VideoPreviewWidget::mousePressEvent(event);
 }
@@ -134,8 +150,7 @@ void NoiseReductionVideoWidget::mouseMoveEvent(QMouseEvent *event)
 {
     if (m_dragSelection.has_value()
         && (event->buttons() & Qt::LeftButton)) {
-        const auto normalized =
-            clampedNormalizedPoint(event->position());
+        const auto normalized = dragPoint(event->position());
         if (normalized.has_value()) {
             emit directionDragged(*m_dragSelection, *normalized);
         }
@@ -151,8 +166,7 @@ void NoiseReductionVideoWidget::mouseReleaseEvent(QMouseEvent *event)
         && m_dragSelection.has_value()) {
         const NoiseDirectionSelection selection = *m_dragSelection;
         m_dragSelection.reset();
-        const auto normalized =
-            clampedNormalizedPoint(event->position());
+        const auto normalized = dragPoint(event->position());
         if (normalized.has_value()) {
             emit directionDragFinished(selection, *normalized);
         }
@@ -160,6 +174,25 @@ void NoiseReductionVideoWidget::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
     VideoPreviewWidget::mouseReleaseEvent(event);
+}
+
+std::optional<QPointF> NoiseReductionVideoWidget::selectedTargetPoint() const
+{
+    switch (m_selection) {
+    case NoiseDirectionSelection::EnhancedA: return targetPoint(m_enhancedA);
+    case NoiseDirectionSelection::SuppressionB1: return targetPoint(m_suppressionB1);
+    case NoiseDirectionSelection::SuppressionB2: return targetPoint(m_suppressionB2);
+    }
+    return std::nullopt;
+}
+
+std::optional<QPointF> NoiseReductionVideoWidget::dragPoint(const QPointF &position)
+{
+    if (!m_dragMoved && (position - m_pressPosition).manhattanLength() < QApplication::startDragDistance()) {
+        return std::nullopt;
+    }
+    m_dragMoved = true;
+    return clampedNormalizedPoint(position + m_grabOffset);
 }
 
 void NoiseReductionVideoWidget::paintEvent(QPaintEvent *event)
@@ -278,8 +311,17 @@ void NoiseReductionVideoWidget::drawTarget(
     painter.setPen(QPen(color, 2));
     painter.drawLine(point + QPointF(-14, 0), point + QPointF(14, 0));
     painter.drawLine(point + QPointF(0, -14), point + QPointF(0, 14));
-    painter.setPen(Qt::white);
-    const QRectF label(point.x() + 11, point.y() - 27, 28, 20);
+    const QRectF bounds = QRectF(rect()).adjusted(2, 2, -2, -2);
+    const QSizeF labelSize = painter.fontMetrics().size(Qt::TextSingleLine, name) + QSize(12, 4);
+    QRectF label(QPointF(point.x() + 11, point.y() - labelSize.height() - 7), labelSize);
+    if (label.right() > bounds.right()) {
+        label.moveRight(point.x() - 11);
+    }
+    if (label.top() < bounds.top()) {
+        label.moveTop(point.y() + 7);
+    }
+    label.moveLeft(qBound(bounds.left(), label.left(), bounds.right() - label.width()));
+    label.moveTop(qBound(bounds.top(), label.top(), bounds.bottom() - label.height()));
     painter.setPen(Qt::NoPen);
     painter.setBrush(QColor(12, 24, 38, 215));
     painter.drawRoundedRect(label, 4, 4);

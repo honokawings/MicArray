@@ -18,6 +18,7 @@ public:
 public slots:
     void ingestBytes(const QByteArray &data);
     void clear();
+    void clearStream();
 
 signals:
     void frameParsed(const HostFrame &frame);

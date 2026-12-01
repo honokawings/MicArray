@@ -50,19 +50,29 @@ void ProtocolWorker::ingestBytes(const QByteArray &data)
     emit bytesProcessed(static_cast<qint64>(data.size()));
 }
 
-void ProtocolWorker::clear()
+void ProtocolWorker::clearStream()
 {
+    const qsizetype incompleteBytes = m_codec.bufferedBytes();
     const QList<HostFrame> pendingDebugFrames = m_codec.clear();
     for (const HostFrame &frame : pendingDebugFrames) {
         emit frameParsed(frame);
     }
+    m_debugSampleTimer.invalidate();
+    m_warningCoalescer.clear();
+    if (incompleteBytes > 0) {
+        m_bytesDiscarded += static_cast<quint64>(incompleteBytes);
+        emit pipelineMetricsChanged(m_bytesAppended, m_bytesParsed, m_bytesDiscarded, 0);
+    }
+}
+
+void ProtocolWorker::clear()
+{
+    clearStream();
     m_frames = 0;
     m_errors = 0;
     m_bytesAppended = 0;
     m_bytesParsed = 0;
     m_bytesDiscarded = 0;
-    m_debugSampleTimer.invalidate();
-    m_warningCoalescer.clear();
     emit statisticsChanged(m_frames, m_errors);
     emit pipelineMetricsChanged(m_bytesAppended, m_bytesParsed, m_bytesDiscarded, 0);
 }

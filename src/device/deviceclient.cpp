@@ -41,12 +41,22 @@ DeviceClient::DeviceClient(QObject *parent)
     connect(&m_networkThread, &QThread::finished, m_networkWorker, &QObject::deleteLater);
     connect(&m_protocolThread, &QThread::finished, m_protocolWorker, &QObject::deleteLater);
 
-    connect(m_networkWorker, &NetworkWorker::stateChanged, this, &DeviceClient::setState, Qt::QueuedConnection);
+    // Queue transport boundaries behind the bytes from the same socket. The UI
+    // must receive its last parsed frames before it closes the recording on FIN.
+    connect(m_networkWorker, &NetworkWorker::stateChanged, m_protocolWorker, [this](DeviceState state) {
+        if (state == DeviceState::Connected) {
+            m_protocolWorker->clearStream();
+        }
+        QMetaObject::invokeMethod(this, [this, state] { setState(state); }, Qt::QueuedConnection);
+    });
     connect(m_networkWorker, &NetworkWorker::bytesReceivedChanged, this, &DeviceClient::onBytesReceivedChanged, Qt::QueuedConnection);
     connect(m_networkWorker, &NetworkWorker::bytesRead, m_protocolWorker, &ProtocolWorker::ingestBytes, Qt::QueuedConnection);
     connect(m_networkWorker, &NetworkWorker::logMessage, this, &DeviceClient::logMessage, Qt::QueuedConnection);
     connect(m_networkWorker, &NetworkWorker::warningMessage, this, &DeviceClient::warningMessage, Qt::QueuedConnection);
     connect(m_networkWorker, &NetworkWorker::errorMessage, this, &DeviceClient::errorMessage, Qt::QueuedConnection);
+    connect(m_networkWorker, &NetworkWorker::connectionProblem, m_protocolWorker, [this](const QString &message) {
+        QMetaObject::invokeMethod(this, [this, message] { emit connectionProblem(message); }, Qt::QueuedConnection);
+    });
     connect(m_networkWorker, &NetworkWorker::transportConfigured, this, [this](qint64 readBufferLimitBytes) {
         emit logMessage(QStringLiteral("network"),
                         QStringLiteral("TCP read buffer limit configured: %1 B").arg(readBufferLimitBytes));
@@ -79,8 +89,8 @@ DeviceClient::~DeviceClient()
 
     m_networkThread.quit();
     m_protocolThread.quit();
-    m_networkThread.wait(2000);
-    m_protocolThread.wait(2000);
+    m_networkThread.wait();
+    m_protocolThread.wait();
 }
 
 void DeviceClient::connectToDevice(const QString &host, quint16 port)

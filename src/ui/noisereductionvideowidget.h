@@ -43,6 +43,7 @@ signals:
     void directionDragStarted(NoiseDirectionSelection selection);
     void directionDragged(NoiseDirectionSelection selection,
                           const QPointF &normalizedPoint);
+    void directionDragCanceled();
     void directionDragFinished(NoiseDirectionSelection selection,
                                const QPointF &normalizedPoint);
 
@@ -56,6 +57,8 @@ protected:
 private:
     std::optional<QPointF> targetPoint(
         const ContinuousDirectionTarget &target) const;
+    std::optional<QPointF> selectedTargetPoint() const;
+    std::optional<QPointF> dragPoint(const QPointF &position);
     std::optional<NoiseDirectionSelection> hitTarget(
         const QPointF &point) const;
     std::optional<QPointF> clampedNormalizedPoint(
@@ -74,6 +77,9 @@ private:
     NoiseDirectionSelection m_selection =
         NoiseDirectionSelection::EnhancedA;
     std::optional<NoiseDirectionSelection> m_dragSelection;
+    QPointF m_pressPosition;
+    QPointF m_grabOffset;
+    bool m_dragMoved = false;
     NoiseDirectionProjectionMode m_projectionMode =
         NoiseDirectionProjectionMode::AngularWideAngle;
     bool m_markersVisible = true;

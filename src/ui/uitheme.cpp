@@ -143,6 +143,11 @@ QComboBox QLineEdit, QAbstractSpinBox QLineEdit {
     min-height: 0;
     padding: 0;
 }
+QToolButton#workspaceMenu::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 3px;
+}
 QSlider::groove:horizontal {
     height: 4px;
     border-radius: 2px;

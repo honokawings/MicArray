@@ -58,6 +58,9 @@ NoiseReductionWorker::NoiseReductionWorker(QObject *parent)
         "QVector<MicArray::NoiseReductionDataFlowStage>");
     m_monitorBuffer.configure(
         m_sampleRate, m_settings.monitorBufferMilliseconds);
+    m_monitorDrainTimer = new QTimer(this);
+    m_monitorDrainTimer->setInterval(10);
+    connect(m_monitorDrainTimer, &QTimer::timeout, this, &NoiseReductionWorker::pumpMonitorOutput);
 }
 
 QVector<float> NoiseReductionWorker::powerSpectrumDbfs(
@@ -186,7 +189,7 @@ void NoiseReductionWorker::configure(
     }
     if (m_settings.bandPass.enabled
         && (sampleRateChanged || bandPassChanged)) {
-        const double maximumCutoff = m_sampleRate * 0.5 * 0.99;
+        const double maximumCutoff = BandPassFilter::maximumCutoffHz(m_sampleRate);
         const double highCutoff =
             std::min(m_settings.bandPass.highCutoffHz, maximumCutoff);
         if (!m_bandPassFilter.configure(
@@ -241,6 +244,9 @@ void NoiseReductionWorker::configure(
         m_monitorBuffer.configure(
             m_sampleRate, m_settings.monitorBufferMilliseconds);
     }
+    if (monitorChanged && m_active && m_lastPlotTimestamp >= 0) {
+        publishPlot(m_lastPlotTimestamp);
+    }
     emit statusChanged(m_settings.enabled
                            ? QStringLiteral("降噪处理已启用")
                            : QStringLiteral("降噪处理已关闭"));
@@ -274,11 +280,55 @@ void NoiseReductionWorker::setActive(bool active)
     }
     m_active = active;
     if (!m_active) {
+        m_monitorPaused = false;
         closeAudioOutput();
         m_beamformer.reset();
         m_raw48InvalidWarningActive = false;
         resetProcessing();
     }
+}
+
+void NoiseReductionWorker::setMonitorPaused(bool paused)
+{
+    if (m_monitorPaused == paused) {
+        return;
+    }
+    m_monitorPaused = paused;
+    if (paused) {
+        m_monitorDrainTimer->stop();
+        if (m_audioSink) {
+            m_audioSink->suspend();
+        }
+    } else {
+        if (m_audioSink) {
+            m_audioSink->resume();
+        }
+        pumpMonitorOutput();
+    }
+}
+
+void NoiseReductionWorker::finishMonitorStream()
+{
+    if (!m_active || m_inputTimeline.empty()) {
+        return;
+    }
+    auto end = m_inputTimeline.back();
+    end.sampleOffset += end.sampleCount;
+    m_inputTimeline.clear();
+    // Release the final incomplete FFT hop before draining the sound card.
+    // LogMMSE is a streaming filter with an additional one-window delay.
+    QVector<float> tail = m_reducer.finish();
+    if (m_settings.logMmse.enabled) {
+        tail.resize(tail.size() + m_settings.logMmse.fftSize);
+    }
+    tail = applyPostProcessing(std::move(tail), nullptr);
+    appendHistory(NoiseSignalSource::Denoised, tail);
+    m_monitorFinishing = true;
+    if (m_settings.monitorSource == NoiseSignalSource::Denoised) {
+        writeMonitorSamples(tail);
+    }
+    pumpMonitorOutput();
+    publishPlot(segmentTimestampMicroseconds(end));
 }
 
 void NoiseReductionWorker::processRawFrame(
@@ -343,7 +393,7 @@ void NoiseReductionWorker::processRawFrame(
         std::move(denoised), &capturedStages);
     publishRecordingFrame(capturedStages, capturedTimeline);
     appendHistory(NoiseSignalSource::Denoised, denoised);
-    writeMonitorSamples(input, denoised);
+    writeMonitorSamples(sourceSamples(m_settings.monitorSource, input, denoised));
 
     const qint64 timestamp =
         static_cast<qint64>(timestampSeconds) * 1000000
@@ -351,17 +401,22 @@ void NoiseReductionWorker::processRawFrame(
     if (!denoised.isEmpty()
         && (m_lastPlotTimestamp < 0
             || timestamp - m_lastPlotTimestamp >= PlotIntervalMicroseconds)) {
-        NoiseReductionPlotFrame frame;
-        frame.streamGeneration = m_streamGeneration;
-        frame.first = plotSeries(m_settings.firstPlotSource);
-        frame.second = m_settings.firstPlotSource == m_settings.secondPlotSource
-            ? frame.first : plotSeries(m_settings.secondPlotSource);
-        frame.sampleRate = m_sampleRate;
-        frame.timestampMicroseconds = timestamp;
-        m_lastPlotTimestamp = timestamp;
-        emit plotFrameReady(frame);
+        publishPlot(timestamp);
     }
     emit frameConsumed();
+}
+
+void NoiseReductionWorker::publishPlot(qint64 timestamp)
+{
+    NoiseReductionPlotFrame frame;
+    frame.streamGeneration = m_streamGeneration;
+    frame.first = plotSeries(m_settings.firstPlotSource);
+    frame.second = m_settings.firstPlotSource == m_settings.secondPlotSource
+        ? frame.first : plotSeries(m_settings.secondPlotSource);
+    frame.sampleRate = m_sampleRate;
+    frame.timestampMicroseconds = timestamp;
+    m_lastPlotTimestamp = timestamp;
+    emit plotFrameReady(frame);
 }
 
 void NoiseReductionWorker::shutdown()
@@ -426,16 +481,9 @@ NoiseReductionPlotSeries NoiseReductionWorker::plotSeries(
     return series;
 }
 
-void NoiseReductionWorker::writeMonitorSamples(
-    const NoiseReductionInputFrame &input,
-    const QVector<float> &denoised)
+void NoiseReductionWorker::writeMonitorSamples(const QVector<float> &samples)
 {
-    if (!m_settings.monitorEnabled) {
-        return;
-    }
-    const QVector<float> &samples =
-        sourceSamples(m_settings.monitorSource, input, denoised);
-    if (samples.isEmpty()) {
+    if (!m_settings.monitorEnabled || samples.isEmpty()) {
         return;
     }
     const QByteArray pcm = pcm16WithGain(samples, m_settings.monitorGainDb);
@@ -447,23 +495,46 @@ void NoiseReductionWorker::writeMonitorSamples(
     } else if (dropped == 0) {
         m_monitorOverflowWarningActive = false;
     }
+    pumpMonitorOutput();
+}
 
-    if (m_audioOutput == nullptr && m_monitorBuffer.readyToStart()) {
+void NoiseReductionWorker::pumpMonitorOutput()
+{
+    if (m_monitorPaused || !m_monitorBuffer.availableBytes()) {
+        m_monitorDrainTimer->stop();
+        return;
+    }
+    if (m_audioOutput == nullptr && (m_monitorFinishing || m_monitorBuffer.readyToStart())) {
         ensureAudioOutput();
     }
     if (m_audioOutput == nullptr || m_audioSink == nullptr) {
+        m_monitorDrainTimer->stop();
         return;
     }
-
+    if (m_audioSink->state() == QAudio::StoppedState) {
+        closeAudioOutput();
+        m_audioOutputAttempted = true;
+        emit warningRaised(QStringLiteral("监听音频设备已停止，请检查输出设备"));
+        return;
+    }
     const qsizetype bytesToWrite = std::min(
         m_monitorBuffer.availableBytes(), m_audioSink->bytesFree());
-    if (bytesToWrite <= 0) {
-        return;
-    }
-    const QByteArray queued = m_monitorBuffer.peek(bytesToWrite);
-    const qint64 written = m_audioOutput->write(queued);
-    if (written > 0) {
+    if (bytesToWrite > 0) {
+        const qint64 written = m_audioOutput->write(m_monitorBuffer.peek(bytesToWrite));
+        if (written < 0) {
+            closeAudioOutput();
+            m_audioOutputAttempted = true;
+            emit warningRaised(QStringLiteral("无法写入监听音频设备"));
+            return;
+        }
         m_monitorBuffer.discard(written);
+    }
+    // The next source frame can be far away or the last one in the file.
+    // Keep draining the FIFO as the sound card frees space in either case.
+    if (!m_monitorBuffer.availableBytes()) {
+        m_monitorDrainTimer->stop();
+    } else if (!m_monitorDrainTimer->isActive()) {
+        m_monitorDrainTimer->start();
     }
 }
 
@@ -482,7 +553,7 @@ void NoiseReductionWorker::ensureAudioOutput()
             QStringLiteral("默认音频输出设备不支持降噪监听格式"));
         return;
     }
-    m_audioSink = std::make_unique<QAudioSink>(device, m_audioFormat);
+    m_audioSink = std::make_unique<QAudioSink>(device, m_audioFormat, this);
     m_audioSink->setBufferSize(static_cast<qsizetype>(
         m_audioFormat.bytesForDuration(
             static_cast<qint64>(m_settings.monitorBufferMilliseconds)
@@ -496,7 +567,12 @@ void NoiseReductionWorker::ensureAudioOutput()
 
 void NoiseReductionWorker::closeAudioOutput()
 {
+    m_monitorDrainTimer->stop();
+    m_monitorFinishing = false;
     m_audioOutput = nullptr;
+    if (m_audioSink) {
+        m_audioSink->reset();
+    }
     m_audioSink.reset();
     m_audioOutputAttempted = false;
     m_monitorBuffer.clear();

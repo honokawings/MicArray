@@ -46,6 +46,8 @@ NetworkWorker::~NetworkWorker()
 void NetworkWorker::connectToHost(const QString &host, quint16 port, bool autoReconnect)
 {
     ensureTransport();
+    m_manualDisconnect = true;
+    m_socket->abort();
     m_manualDisconnect = false;
     m_host = host;
     m_port = port;
@@ -58,7 +60,6 @@ void NetworkWorker::connectToHost(const QString &host, quint16 port, bool autoRe
     setReceiveBackpressure(false);
 
     m_reconnectTimer->stop();
-    m_socket->abort();
     setState(DeviceState::Connecting);
     emit logMessage(QStringLiteral("device"), QStringLiteral("Connecting to %1:%2").arg(m_host).arg(m_port));
     m_socket->connectToHost(m_host, m_port);
@@ -73,7 +74,11 @@ void NetworkWorker::disconnectFromHost()
     m_reconnectTimer->stop();
     m_heartbeatTimer->stop();
     m_healthTimer->stop();
-    m_socket->disconnectFromHost();
+    if (m_socket->state() == QAbstractSocket::ConnectedState) {
+        m_socket->disconnectFromHost();
+    } else {
+        m_socket->abort();
+    }
     if (m_socket->state() == QAbstractSocket::UnconnectedState) {
         setState(DeviceState::Disconnected);
     }
@@ -122,6 +127,10 @@ void NetworkWorker::onProtocolBytesProcessed(qint64 bytes)
 
 void NetworkWorker::onConnected()
 {
+    if (m_manualDisconnect) {
+        m_socket->abort();
+        return;
+    }
     setState(DeviceState::Connected);
     emit logMessage(QStringLiteral("device"), QStringLiteral("Connected to %1:%2").arg(m_host).arg(m_port));
     sendHeartbeat();
@@ -134,6 +143,9 @@ void NetworkWorker::onConnected()
 
 void NetworkWorker::onDisconnected()
 {
+    if (m_socket->bytesAvailable() > 0) {
+        onReadyRead();
+    }
     if (m_heartbeatTimer != nullptr) {
         m_heartbeatTimer->stop();
     }
@@ -157,6 +169,9 @@ void NetworkWorker::onReadyRead()
 
     m_bytesReceived += static_cast<quint64>(data.size());
     m_lastReceiveTimer.restart();
+    if (m_dataTimeoutReported) {
+        emit connectionProblem({});
+    }
     m_dataTimeoutReported = false;
     m_pendingProtocolBytes += data.size();
     emit bytesReceivedChanged(m_bytesReceived, QDateTime::currentDateTime());
@@ -166,10 +181,28 @@ void NetworkWorker::onReadyRead()
     }
 }
 
-void NetworkWorker::onSocketError(QAbstractSocket::SocketError)
+void NetworkWorker::onSocketError(QAbstractSocket::SocketError error)
 {
+    if (m_manualDisconnect) {
+        return;
+    }
     emit errorMessage(QStringLiteral("device"), m_socket->errorString());
-    if (!m_manualDisconnect && m_autoReconnect) {
+    switch (error) {
+    case QAbstractSocket::HostNotFoundError:
+        emit connectionProblem(tr("找不到设备，请检查设备地址。"));
+        break;
+    case QAbstractSocket::ConnectionRefusedError:
+        emit connectionProblem(tr("设备拒绝连接，请检查端口和设备服务。"));
+        break;
+    case QAbstractSocket::RemoteHostClosedError:
+        emit connectionProblem(tr("设备已断开连接。"));
+        // disconnected follows the final readyRead. Finalize recording only then.
+        return;
+    default:
+        emit connectionProblem(tr("无法连接设备，请检查网络和设备地址。"));
+        break;
+    }
+    if (m_autoReconnect) {
         scheduleReconnect();
     } else {
         setState(DeviceState::Error);
@@ -200,6 +233,7 @@ void NetworkWorker::checkConnectionHealth()
     if (!m_dataTimeoutReported && m_lastReceiveTimer.isValid() && m_lastReceiveTimer.elapsed() >= DataTimeoutMs) {
         m_dataTimeoutReported = true;
         emit warningMessage(QStringLiteral("device"), QStringLiteral("Data receive timeout; rebuilding connection"));
+        emit connectionProblem(tr("设备已超过 5 秒未发送数据。"));
         if (m_autoReconnect && !m_manualDisconnect) {
             m_socket->abort();
             scheduleReconnect();

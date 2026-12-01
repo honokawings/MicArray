@@ -17,6 +17,8 @@ class DeviceClientTest : public QObject
 private slots:
     void sendsHeartbeatAfterConnect();
     void emitsFramesFromServerData();
+    void deliversFinalFramesBeforeDisconnect();
+    void reconnectDiscardsPartialFrameAndCanBeCancelled();
     void emitsUnknownStructuredFramesOnlyToGenericSignal();
     void exposesProtocolPipelineCounters();
     void networkWorkerConfiguresBoundedReadBuffer();
@@ -69,7 +71,64 @@ void DeviceClientTest::emitsFramesFromServerData()
     QVERIFY(videoSpy.count() == 1 || videoSpy.wait(1000));
     QCOMPARE(audioSpy.count(), 1);
     QCOMPARE(videoSpy.count(), 1);
-    QCOMPARE(client.framesReceived(), 2u);
+    QTRY_COMPARE_WITH_TIMEOUT(client.framesReceived(), 2u, 1000);
+}
+
+void DeviceClientTest::deliversFinalFramesBeforeDisconnect()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    DeviceClient client;
+    client.setAutoReconnect(false);
+    QString events;
+    connect(&client, &DeviceClient::audioFrameReceived, this, [&] { events += 'a'; });
+    connect(&client, &DeviceClient::videoFrameReceived, this, [&] { events += 'v'; });
+    connect(&client, &DeviceClient::stateChanged, this, [&](DeviceState state) {
+        if (state == DeviceState::Disconnected || state == DeviceState::Error) {
+            events += 'd';
+        }
+    });
+    client.connectToDevice(QStringLiteral("127.0.0.1"), server.serverPort());
+    QTRY_VERIFY(server.hasPendingConnections() && client.state() == DeviceState::Connected);
+    auto *peer = server.nextPendingConnection();
+    const auto audio = QByteArray::fromHex("7e7e11ee010000000100000001000000010a0d");
+    const auto video = QByteArray::fromHex("7e7e22ee020000000200000002000000aabb0a0d");
+    peer->write(audio.repeated(100) + video);
+    peer->disconnectFromHost();
+    QTRY_COMPARE(client.state(), DeviceState::Disconnected);
+    QCOMPARE(events, QString(100, 'a') + QStringLiteral("vd"));
+}
+
+void DeviceClientTest::reconnectDiscardsPartialFrameAndCanBeCancelled()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    DeviceClient client;
+    client.setAutoReconnect(true);
+    QSignalSpy audio(&client, &DeviceClient::audioFrameReceived);
+    client.connectToDevice(QStringLiteral("127.0.0.1"), server.serverPort());
+    QTRY_VERIFY(server.hasPendingConnections() && client.state() == DeviceState::Connected);
+    auto *first = server.nextPendingConnection();
+    const auto frame = QByteArray::fromHex("7e7e11ee010000000100000001000000010a0d");
+    const auto partial = QByteArray::fromHex("7e7e11ee000001000100000001000000");
+    first->write(frame + partial);
+    first->disconnectFromHost();
+    QTRY_COMPARE(client.state(), DeviceState::Reconnecting);
+    QCOMPARE(audio.size(), 1);
+    QTRY_VERIFY(server.hasPendingConnections() && client.state() == DeviceState::Connected);
+    QCOMPARE(client.protocolBufferedBytes(), 0);
+    QCOMPARE(client.protocolBytesDiscarded(), quint64(partial.size()));
+    auto *second = server.nextPendingConnection();
+    second->write(frame);
+    QTRY_COMPARE(audio.size(), 2);
+    QTRY_COMPARE_WITH_TIMEOUT(client.framesReceived(), 2u, 1000);
+    second->disconnectFromHost();
+    QTRY_COMPARE(client.state(), DeviceState::Reconnecting);
+    client.disconnectFromDevice();
+    QTRY_COMPARE(client.state(), DeviceState::Disconnected);
+    QTest::qWait(2500);
+    QVERIFY(!server.hasPendingConnections());
+    QCOMPARE(client.reconnectCount(), 1u);
 }
 
 void DeviceClientTest::emitsUnknownStructuredFramesOnlyToGenericSignal()
@@ -97,7 +156,7 @@ void DeviceClientTest::emitsUnknownStructuredFramesOnlyToGenericSignal()
     QCOMPARE(frameSpy.count(), 1);
     QCOMPARE(audioSpy.count(), 0);
     QCOMPARE(videoSpy.count(), 0);
-    QCOMPARE(client.framesReceived(), 1u);
+    QTRY_COMPARE_WITH_TIMEOUT(client.framesReceived(), 1u, 1000);
     QCOMPARE(client.parseErrorCount(), 1u);
 }
 

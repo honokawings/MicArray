@@ -113,6 +113,18 @@ QVector<float> WienerNoiseReducer::process(
     return output;
 }
 
+QVector<float> WienerNoiseReducer::finish()
+{
+    const qsizetype remaining = m_enhancedInput.size();
+    if (remaining == 0) {
+        return {};
+    }
+    const QVector<float> padding(FftSize, 0.0f);
+    const QVector<float> tail = process(padding, padding, padding).first(remaining);
+    reset();
+    return tail;
+}
+
 void WienerNoiseReducer::initializeWindow()
 {
     m_window.resize(FftSize);

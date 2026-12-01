@@ -3,6 +3,7 @@
 #include "media/audioframedecoder.h"
 #include "ui/livelocalizationview.h"
 #include "ui/livelocalizationpage.h"
+#include "ui/developeraccess.h"
 #include "ui/displayformat.h"
 #include "ui/uitheme.h"
 #include "ui/videopreviewwidget.h"
@@ -13,14 +14,17 @@
 
 #include <QAction>
 #include <QBuffer>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QSlider>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -46,6 +50,8 @@ private slots:
     void initTestCase();
     void operatorWorkspaceStartsLockedAndRetainsTheme();
     void recordsFromDeviceAndReprocessesTheSavedFile();
+    void validatesAddressesAndRecoversFromRefusedConnection();
+    void offlineTransportSurvivesTabSwitchesAndFileErrors();
     void videoDoubleClickRequestsFullScreen();
     void videoPreviewReportsActualVideoRectangle();
     void liveLocalizationViewAcceptsOnlyVideoClicks();
@@ -101,10 +107,23 @@ void DashboardTest::operatorWorkspaceStartsLockedAndRetainsTheme()
         auto *diagnostics = window.findChild<QWidget *>(QStringLiteral("developerDiagnostics"));
         QVERIFY(diagnostics && !diagnostics->isVisible());
         QVERIFY(tabs->indexOf(diagnostics) < 0);
-        const QRect visibleArea = window.centralWidget()->rect();
-        for (QWidget *part : {workspace->connectionSlot(), static_cast<QWidget *>(tabs),
+        auto *access = window.findChild<DeveloperAccess *>();
+        QVERIFY(access && !access->changePasswordAction()->isVisible());
+        access->action()->trigger();
+        auto *login = window.findChild<QDialog *>(QStringLiteral("developerLoginDialog"));
+        QVERIFY(login && login->isVisible());
+        QTest::keyClick(login, Qt::Key_Escape);
+        QVERIFY(!access->isUnlocked());
+        QVERIFY(tabs->indexOf(diagnostics) < 0);
+        for (QSize size : {QSize(820, 520), QSize(1024, 650), QSize(1280, 760)}) {
+            window.resize(size);
+            QCoreApplication::processEvents();
+            QCOMPARE(window.size(), size);
+            const QRect visibleArea = window.centralWidget()->rect();
+            for (QWidget *part : {workspace->connectionSlot(), static_cast<QWidget *>(tabs),
                              static_cast<QWidget *>(window.findChild<VideoPreviewWidget *>())}) {
-            QVERIFY(visibleArea.contains(QRect(part->mapTo(window.centralWidget(), QPoint()), part->size())));
+                QVERIFY(visibleArea.contains(QRect(part->mapTo(window.centralWidget(), QPoint()), part->size())));
+            }
         }
         if (!toggle->isChecked()) {
             toggle->trigger();
@@ -141,19 +160,11 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     connect->click();
     QTRY_VERIFY(record->isEnabled() && server.hasPendingConnections());
     auto *peer = server.nextPendingConnection();
-    QTimer::singleShot(50, &window, [&] {
-        auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
-        if (dialog) {
-            dialog->selectFile(path);
-            static_cast<QDialog *>(dialog)->accept();
-        }
-    });
-    QTimer::singleShot(3000, &window, [] {
-        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
-            dialog->reject();
-        }
-    });
     record->click();
+    auto *save = window.findChild<QFileDialog *>();
+    QVERIFY(save && save->isVisible());
+    save->selectFile(path);
+    static_cast<QDialog *>(save)->accept();
     QVERIFY(!source->isEnabled());
 
     const auto wireFrame = [](FrameType type, const QByteArray &payload, quint32 micros) {
@@ -179,12 +190,16 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     peer->flush();
     QTRY_COMPARE(audio.size(), 1);
     QTRY_COMPARE(video->frame().size(), image.size());
-    record->click();
-    QVERIFY(QFileInfo(path).size() > 0);
+    workspace->functionTabs()->setCurrentIndex(1);
+    auto *stop = window.findChild<QPushButton *>(QStringLiteral("stopRecordingButton"));
+    QVERIFY(stop && stop->isVisible());
+    stop->click();
+    QTRY_VERIFY(QFileInfo(path).size() > 0 && source->isEnabled());
+    workspace->functionTabs()->setCurrentIndex(0);
     QVERIFY(review->isVisible());
     audio.clear();
     review->click();
-    QCOMPARE(source->currentIndex(), 1);
+    QTRY_COMPARE(source->currentIndex(), 1);
     QTRY_COMPARE(audio.size(), 1);
     QCOMPARE(audio.first().at(0).toByteArray(), raw);
     QCOMPARE(audio.first().at(1).toUInt(), 42u);
@@ -198,6 +213,150 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     peer->write(frames);
     peer->flush();
     QTRY_COMPARE(audio.size(), 2);
+
+    const QString finalPath = directory.filePath(QStringLiteral("disconnect.mav"));
+    record->click();
+    auto *lastSave = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+    QVERIFY(lastSave);
+    lastSave->selectFile(finalPath);
+    static_cast<QDialog *>(lastSave)->accept();
+    QVERIFY(!source->isEnabled());
+    peer->write(frames);
+    peer->disconnectFromHost();
+    QTRY_VERIFY(source->isEnabled() && QFileInfo(finalPath).size() > 0);
+    AvSessionPlayer recorded;
+    QString error;
+    QVERIFY2(recorded.open(finalPath, &error), qPrintable(error));
+    QSignalSpy contents(&recorded, &AvSessionPlayer::frameReady);
+    recorded.play();
+    QTRY_COMPARE(contents.size(), 2);
+    QCOMPARE(contents.last().at(0).value<HostFrame>().payload, jpeg);
+}
+
+void DashboardTest::validatesAddressesAndRecoversFromRefusedConnection()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    const quint16 unusedPort = server.serverPort();
+    server.close();
+    MainWindow window;
+    window.show();
+    auto *host = window.findChild<QComboBox *>(QStringLiteral("deviceHost"));
+    auto *port = window.findChild<QSpinBox *>(QStringLiteral("devicePort"));
+    auto *reconnect = window.findChild<QCheckBox *>(QStringLiteral("autoReconnect"));
+    auto *button = window.findChild<QPushButton *>(QStringLiteral("connectButton"));
+    auto *feedback = window.findChild<QLabel *>(QStringLiteral("connectionFeedback"));
+    QVERIFY(host && port && reconnect && button && feedback);
+    for (const QString &invalid : {QString(), QStringLiteral("192.168.1.999"), QStringLiteral("tcp://array.local"),
+                                  QStringLiteral("127.0.0.1:9000")}) {
+        host->setEditText(invalid);
+        QVERIFY(!button->isEnabled());
+        QVERIFY(feedback->isVisible() && !feedback->text().isEmpty());
+    }
+    for (const QString &valid : {QStringLiteral("[::1]"), QStringLiteral("array.lab"), QStringLiteral("127.0.0.1")}) {
+        host->setEditText(valid);
+        QVERIFY(button->isEnabled());
+        QVERIFY(!feedback->isVisible());
+    }
+    port->setValue(unusedPort);
+    reconnect->setChecked(false);
+    host->setFocus();
+    QTest::keyClick(host->lineEdit(), Qt::Key_Return);
+    QTRY_VERIFY(feedback->isVisible() && feedback->text().contains(QStringLiteral("拒绝")));
+    QVERIFY(button->isEnabled() && host->isEnabled());
+    QVERIFY(server.listen(QHostAddress::LocalHost, unusedPort));
+    button->click();
+    QTRY_COMPARE(button->text(), QStringLiteral("断开连接"));
+    QVERIFY(!host->isEnabled() && !feedback->isVisible());
+    button->click();
+    QTRY_COMPARE(button->text(), QStringLiteral("连接设备"));
+}
+
+void DashboardTest::offlineTransportSurvivesTabSwitchesAndFileErrors()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("定位复核.mav"));
+    const QString invalidPath = directory.filePath(QStringLiteral("invalid.mav"));
+    QFile corrupt(invalidPath);
+    QVERIFY(corrupt.open(QIODevice::WriteOnly));
+    corrupt.write("broken");
+    corrupt.close();
+    AvSessionRecorder recorder;
+    QString error;
+    QVERIFY2(recorder.start(path, &error), qPrintable(error));
+    HostFrame frame;
+    frame.timestampSeconds = 1;
+    frame.type = FrameType::Audio;
+    frame.payload = QByteArray(AudioFrameDecoder::FramePayloadBytes, 0);
+    recorder.append(frame);
+    for (int i = 0; i < 3; ++i) {
+        QImage image(160 + i * 10, 90, QImage::Format_RGB32);
+        image.fill(i == 0 ? Qt::red : Qt::blue);
+        frame.type = FrameType::Video;
+        frame.timestampSeconds = 1 + i * 2;
+        frame.payload.clear();
+        QBuffer output(&frame.payload);
+        QVERIFY(output.open(QIODevice::WriteOnly));
+        QVERIFY(image.save(&output, "JPEG"));
+        recorder.append(frame);
+    }
+    QVERIFY2(recorder.stop(&error), qPrintable(error));
+    MainWindow window;
+    window.resize(820, 540);
+    window.show();
+    auto *tabs = window.findChild<NoiseReductionPage *>()->functionTabs();
+    auto *source = window.findChild<QComboBox *>(QStringLiteral("sourceCombo"));
+    auto *open = window.findChild<QPushButton *>(QStringLiteral("openSessionButton"));
+    auto *play = window.findChild<QPushButton *>(QStringLiteral("playButton"));
+    auto *timeline = window.findChild<QSlider *>(QStringLiteral("sessionTimeline"));
+    auto *feedback = window.findChild<QLabel *>(QStringLiteral("playbackFeedback"));
+    auto *video = window.findChild<VideoPreviewWidget *>();
+    QVERIFY(source && open && play && timeline && feedback && video);
+    const auto choose = [&](const QString &file) {
+        open->click();
+        auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        QVERIFY(dialog);
+        if (file.isEmpty()) {
+            dialog->reject();
+        } else {
+            dialog->selectFile(file);
+            static_cast<QDialog *>(dialog)->accept();
+        }
+    };
+    tabs->setCurrentIndex(0);
+    source->setCurrentIndex(1);
+    QVERIFY(!play->isVisible());
+    choose(path);
+    QTRY_COMPARE(video->frame().width(), 160);
+    QVERIFY(window.windowTitle().contains(QFileInfo(path).fileName()));
+    tabs->setCurrentIndex(2);
+    QVERIFY(play->isVisible() && timeline->isVisible());
+    play->click();
+    QCOMPARE(play->text(), QStringLiteral("继续播放"));
+    QTest::mouseClick(timeline, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(timeline->width() * 3 / 4, timeline->height() / 2));
+    QTRY_COMPARE(video->frame().width(), 170);
+    const int position = timeline->value();
+    QVERIFY(position > 2000 && position < 4000);
+    QTest::qWait(300);
+    QCOMPARE(timeline->value(), position);
+    QTest::keyClick(timeline, Qt::Key_Right);
+    QTRY_COMPARE(timeline->value(), position + timeline->singleStep());
+    tabs->setCurrentIndex(0);
+    choose(invalidPath);
+    QTRY_VERIFY(!feedback->text().isEmpty());
+    QVERIFY(window.windowTitle().contains(QFileInfo(path).fileName()));
+    QCOMPARE(play->text(), QStringLiteral("继续播放"));
+    play->click();
+    choose(QString());
+    QCOMPARE(play->text(), QStringLiteral("暂停回放"));
+    QTRY_COMPARE_WITH_TIMEOUT(play->text(), QStringLiteral("重新播放"), 3000);
+    QTRY_COMPARE(video->frame().width(), 180);
+    play->click();
+    QTRY_COMPARE(video->frame().width(), 160);
+    source->setCurrentIndex(0);
+    QVERIFY(!timeline->isVisible() && video->frame().isNull());
 }
 
 void DashboardTest::videoDoubleClickRequestsFullScreen()
@@ -755,17 +914,16 @@ void DashboardTest::noiseReductionVideoAcceptsOnlyVisibleVideoClicks()
     NoiseReductionVideoWidget widget;
     widget.resize(640, 480);
     widget.setFrame(QImage(1600, 900, QImage::Format_RGB32));
-    widget.setMarkersVisible(false);
-    QVERIFY(!widget.markersVisible());
+    QVERIFY(widget.markersVisible());
     widget.show();
 
     QSignalSpy clicked(&widget,
                        &NoiseReductionVideoWidget::videoPointClicked);
     QTest::mouseClick(&widget, Qt::LeftButton, Qt::NoModifier,
-                      QPoint(320, 240));
+                      QPoint(240, 195));
     QCOMPARE(clicked.count(), 1);
     const QPointF point = clicked.first().at(0).toPointF();
-    QVERIFY(QLineF(point, QPointF(0.5, 0.5)).length() < 0.01);
+    QVERIFY(QLineF(point, QPointF(0.375, 0.375)).length() < 0.01);
     QTest::mouseClick(&widget, Qt::LeftButton, Qt::NoModifier,
                       QPoint(320, 20));
     QCOMPARE(clicked.count(), 1);

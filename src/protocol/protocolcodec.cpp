@@ -133,13 +133,15 @@ ParseResult ProtocolCodec::parseIncoming(QByteArrayView streamChunk)
     }
 
     while (true) {
-        const qsizetype headerIndex = m_buffer.indexOf(QByteArray::fromHex("7e7e"));
+        const qsizetype headerIndex = m_buffer.indexOf(QByteArrayLiteral("\x7e\x7e"));
         if (headerIndex < 0) {
-            if (!m_buffer.isEmpty()) {
-                result.bytesDiscarded += m_buffer.size();
+            // The next TCP read may complete a header that starts at the last byte.
+            const qsizetype discard = m_buffer.size() - (m_buffer.endsWith('\x7e') ? 1 : 0);
+            if (discard > 0) {
+                result.bytesDiscarded += discard;
                 result.errors.append({ParseErrorCode::GarbageDiscarded,
-                                      QStringLiteral("Discarded %1 bytes before frame header").arg(m_buffer.size())});
-                m_buffer.clear();
+                                      QStringLiteral("Discarded %1 bytes before frame header").arg(discard)});
+                m_buffer.remove(0, discard);
             }
             return finish();
         }

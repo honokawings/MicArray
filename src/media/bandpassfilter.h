@@ -7,6 +7,7 @@ namespace MicArray {
 class BandPassFilter
 {
 public:
+    static constexpr double maximumCutoffHz(int sampleRate) { return sampleRate * 0.5 * 0.99; }
     bool configure(int sampleRate,
                    double lowCutoffHz,
                    double highCutoffHz);

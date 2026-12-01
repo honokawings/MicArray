@@ -14,6 +14,7 @@
 #include <QByteArray>
 #include <QObject>
 #include <QSet>
+#include <QTimer>
 
 #include <array>
 #include <deque>
@@ -36,6 +37,8 @@ public:
 public slots:
     void configure(const NoiseReductionSettings &settings, int sampleRate);
     void setActive(bool active);
+    void setMonitorPaused(bool paused);
+    void finishMonitorStream();
     void setStreamGeneration(quint64 generation) { m_streamGeneration = generation; }
     void setRecordingStages(
         const QVector<NoiseReductionDataFlowStage> &stages);
@@ -69,8 +72,9 @@ private:
         const QVector<float> &denoised);
     void appendHistory(NoiseSignalSource source, const QVector<float> &samples);
     NoiseReductionPlotSeries plotSeries(NoiseSignalSource source) const;
-    void writeMonitorSamples(const NoiseReductionInputFrame &input,
-                             const QVector<float> &denoised);
+    void writeMonitorSamples(const QVector<float> &samples);
+    void pumpMonitorOutput();
+    void publishPlot(qint64 timestamp);
     void ensureAudioOutput();
     void closeAudioOutput();
     void resetProcessing();
@@ -118,6 +122,9 @@ private:
     std::unique_ptr<QAudioSink> m_audioSink;
     QIODevice *m_audioOutput = nullptr;
     bool m_audioOutputAttempted = false;
+    bool m_monitorPaused = false;
+    bool m_monitorFinishing = false;
+    QTimer *m_monitorDrainTimer = nullptr;
     bool m_monitorOverflowWarningActive = false;
     bool m_raw48InvalidWarningActive = false;
 };

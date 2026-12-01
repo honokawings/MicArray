@@ -6,6 +6,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QTemporaryDir>
+#ifdef Q_OS_WIN
+#include <QThread>
+#endif
 
 namespace MicArray {
 namespace {
@@ -13,34 +17,33 @@ namespace {
 bool writeFile(const QString &path, const QByteArray &contents, QString *errorMessage)
 {
     QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!file.open(QIODevice::WriteOnly) || file.write(contents) != contents.size() || !file.commit()) {
         if (errorMessage != nullptr) {
-            *errorMessage = file.errorString();
-        }
-        return false;
-    }
-    if (file.write(contents) != contents.size() || !file.commit()) {
-        if (errorMessage != nullptr) {
-            *errorMessage = file.errorString();
+            *errorMessage = QStringLiteral("无法写入 %1（%2）").arg(QFileInfo(path).fileName(), file.errorString());
         }
         return false;
     }
     return true;
 }
 
-QString createBundleDirectory(const QString &baseDirectory)
+bool publishDirectory(QDir &base, const QString &source, const QString &name)
 {
-    const QString stem = QStringLiteral("MicArray-diagnostics-%1")
-                             .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
-    QDir base(baseDirectory);
-    for (int suffix = 0; suffix < 1000; ++suffix) {
-        const QString name = suffix == 0 ? stem : QStringLiteral("%1-%2").arg(stem).arg(suffix, 3, 10, QLatin1Char('0'));
-        const QString path = base.filePath(name);
-        if (!QFileInfo::exists(path) && QDir().mkpath(path)) {
-            return QDir(path).absolutePath();
+    if (base.rename(source, name)) {
+        return true;
+    }
+#ifdef Q_OS_WIN
+    // Scanners can briefly hold a just-written file without delete sharing.
+    for (unsigned long delay : {10UL, 20UL, 40UL, 80UL}) {
+        if (base.exists(name)) {
+            break;
+        }
+        QThread::msleep(delay);
+        if (base.rename(source, name)) {
+            return true;
         }
     }
-    return {};
+#endif
+    return false;
 }
 
 QJsonObject sessionObject(const SessionMetrics &metrics)
@@ -72,15 +75,22 @@ QString DiagnosticExporter::exportBundle(const QString &baseDirectory,
     if (errorMessage != nullptr) {
         errorMessage->clear();
     }
-    const QString directory = createBundleDirectory(baseDirectory);
-    if (directory.isEmpty()) {
+    const auto fail = [errorMessage](const QString &message) {
         if (errorMessage != nullptr) {
-            *errorMessage = QStringLiteral("Could not create diagnostic directory");
+            *errorMessage = message;
         }
-        return {};
+        return QString();
+    };
+    QDir base(baseDirectory);
+    if (baseDirectory.isEmpty() || !QDir().mkpath(base.absolutePath())) {
+        return fail(QStringLiteral("无法创建诊断导出目录 %1").arg(baseDirectory));
+    }
+    QTemporaryDir staging(base.absoluteFilePath(QStringLiteral(".micarray-export-XXXXXX")));
+    if (!staging.isValid()) {
+        return fail(QStringLiteral("无法在 %1 创建临时目录（%2）").arg(base.absolutePath(), staging.errorString()));
     }
 
-    QDir output(directory);
+    QDir output(staging.path());
     if (!writeFile(output.filePath(QStringLiteral("session.json")),
                    QJsonDocument(sessionObject(bundle.session)).toJson(QJsonDocument::Indented),
                    errorMessage)
@@ -93,26 +103,38 @@ QString DiagnosticExporter::exportBundle(const QString &baseDirectory,
         return {};
     }
 
-    const QString logsDirectory = output.filePath(QStringLiteral("logs"));
-    QDir().mkpath(logsDirectory);
+    if (!output.mkdir(QStringLiteral("logs"))) {
+        return fail(QStringLiteral("无法创建诊断包的日志目录"));
+    }
+    const QDir logs(output.filePath(QStringLiteral("logs")));
     for (const QString &source : logFiles) {
         const QFileInfo info(source);
-        if (!info.exists()) {
-            continue;
+        if (!info.isFile()) {
+            return fail(QStringLiteral("日志文件不存在或不可读取：%1").arg(source));
         }
-        QString target = QDir(logsDirectory).filePath(info.fileName());
+        QString target = logs.filePath(info.fileName());
+        const QString extension = info.suffix().isEmpty() ? QString() : QLatin1Char('.') + info.suffix();
         for (int suffix = 1; QFileInfo::exists(target); ++suffix) {
-            target = QDir(logsDirectory).filePath(QStringLiteral("%1-%2.%3")
-                                                       .arg(info.completeBaseName())
-                                                       .arg(suffix)
-                                                       .arg(info.suffix()));
+            target = logs.filePath(QStringLiteral("%1-%2%3").arg(info.completeBaseName()).arg(suffix).arg(extension));
         }
-        if (!QFile::copy(source, target) && errorMessage != nullptr) {
-            *errorMessage = QStringLiteral("Could not copy log file %1").arg(source);
-            return {};
+        QFile input(source);
+        if (!input.copy(target)) {
+            return fail(QStringLiteral("无法复制日志 %1（%2）").arg(source, input.errorString()));
         }
     }
-    return directory;
+
+    const QString stem = QStringLiteral("MicArray-diagnostics-%1")
+                             .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
+    for (int suffix = 0; ; ++suffix) {
+        const QString name = suffix == 0 ? stem : QStringLiteral("%1-%2").arg(stem).arg(suffix, 3, 10, QLatin1Char('0'));
+        if (!base.exists(name) && publishDirectory(base, staging.path(), name)) {
+            staging.setAutoRemove(false);
+            return base.absoluteFilePath(name);
+        }
+        if (!base.exists(name)) {
+            return fail(QStringLiteral("无法保存诊断包 %1").arg(base.absoluteFilePath(name)));
+        }
+    }
 }
 
 } // namespace MicArray
