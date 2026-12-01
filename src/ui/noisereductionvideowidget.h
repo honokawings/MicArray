@@ -1,7 +1,7 @@
 #pragma once
 
 #include "media/noisereductiontypes.h"
-#include "ui/videopreviewwidget.h"
+#include "ui/livelocalizationview.h"
 
 #include <optional>
 
@@ -15,14 +15,14 @@ enum class NoiseDirectionProjectionMode {
     CalibratedPinhole,
 };
 
-class NoiseReductionVideoWidget : public VideoPreviewWidget
+class NoiseReductionVideoWidget : public LiveLocalizationView
 {
     Q_OBJECT
 
 public:
     explicit NoiseReductionVideoWidget(QWidget *parent = nullptr);
 
-    void setCameraView(const CameraViewSettings &camera);
+    void setCameraView(const CameraViewSettings &camera) override;
     void setControlMapping(const DirectionControlMapping &mapping);
     void setDirectionTargets(const ContinuousDirectionTarget &enhancedA,
                              const ContinuousDirectionTarget &suppressionB1,
@@ -47,6 +47,7 @@ signals:
                                const QPointF &normalizedPoint);
 
 protected:
+    void keyPressEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;

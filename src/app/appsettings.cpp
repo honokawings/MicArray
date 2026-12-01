@@ -996,6 +996,19 @@ LiveLocalizationSettings AppSettings::liveLocalization() const
     return sanitizeLiveLocalizationSettings(value);
 }
 
+bool AppSettings::hasSavedNoiseDirections() const
+{
+    for (const auto &target : {QStringLiteral("enhancedA"), QStringLiteral("suppressionB1"),
+                               QStringLiteral("suppressionB2")}) {
+        const QString prefix = QStringLiteral("noiseReduction/") + target;
+        if (m_settings->contains(prefix + QStringLiteral("AzimuthDegrees"))
+            || m_settings->contains(prefix + QStringLiteral("AzimuthCode"))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 NoiseReductionSettings AppSettings::noiseReduction() const
 {
     const NoiseReductionSettings defaults;

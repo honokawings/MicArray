@@ -36,6 +36,7 @@ public:
 public slots:
     void configure(const NoiseReductionSettings &settings, int sampleRate);
     void setActive(bool active);
+    void setStreamGeneration(quint64 generation) { m_streamGeneration = generation; }
     void setRecordingStages(
         const QVector<NoiseReductionDataFlowStage> &stages);
     void processRawFrame(const QByteArray &payload,
@@ -98,6 +99,7 @@ private:
     int m_sampleRate = 48000;
     bool m_active = false;
     bool m_shutdown = false;
+    quint64 m_streamGeneration = 0;
     qint64 m_lastPlotTimestamp = -1;
     NoiseReductionFrameDecoder m_decoder;
     FractionalDelayBeamformer m_beamformer;

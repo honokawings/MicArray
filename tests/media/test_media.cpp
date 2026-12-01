@@ -320,6 +320,7 @@ private slots:
     void rejectsInvalidNoiseReductionPayload();
     void suppressesOneAndTwoReferenceComponentsWithWienerFilter();
     void appliesFixedWienerCoefficientsIndependently();
+    void changingCoefficientsKeepsTheCurrentAudioWindow();
     void keepsWienerOutputFiniteForSilentAndDegenerateReferences();
     void appliesAndResetsFourthOrderBandPassFilter();
     void logMmseProducesFiniteChunkIndependentStreamingOutput();
@@ -2577,13 +2578,18 @@ void MediaTest::beamformerUsesCommonReferenceAndPreservesFrameHistory()
 void MediaTest::beamformerClampsAndFallsBackFromInvalidDirections()
 {
     FractionalDelayBeamformer sanitized;
-    sanitized.configure(48000, {0.0, 0.0}, {90.0, -90.0}, {-90.0, 90.0});
+    sanitized.configure(48000, {0.0, 0.0}, {180.0, -90.0}, {-180.0, 90.0});
     FractionalDelayBeamformer invalid;
     invalid.configure(48000,
                       {std::numeric_limits<double>::quiet_NaN(),
                        std::numeric_limits<double>::infinity()},
-                      {120.0, -120.0},
-                      {-120.0, 120.0});
+                      {240.0, -120.0},
+                      {-240.0, 120.0});
+    // The planar array has the same delays for directions mirrored across its plane.
+    FractionalDelayBeamformer front;
+    front.configure(48000, {60, 0}, {-55, 10}, {30, -18});
+    FractionalDelayBeamformer back;
+    back.configure(48000, {120, 0}, {-125, 10}, {150, -18});
 
     for (int frameIndex = 0; frameIndex < 3; ++frameIndex) {
         const QByteArray payload = planeWavePayload(
@@ -2593,6 +2599,11 @@ void MediaTest::beamformerClampsAndFallsBackFromInvalidDirections()
             4200.0);
         const BeamformedDirectionFrame expected = sanitized.process(payload);
         const BeamformedDirectionFrame actual = invalid.process(payload);
+        const auto frontFrame = front.process(payload);
+        const auto backFrame = back.process(payload);
+        QCOMPARE(frontFrame.enhancedA, backFrame.enhancedA);
+        QCOMPARE(frontFrame.suppressionB1, backFrame.suppressionB1);
+        QCOMPARE(frontFrame.suppressionB2, backFrame.suppressionB2);
         QVERIFY2(actual.valid, qPrintable(actual.error));
         QCOMPARE(actual.enhancedA, expected.enhancedA);
         QCOMPARE(actual.suppressionB1, expected.suppressionB1);
@@ -2795,6 +2806,17 @@ void MediaTest::appliesFixedWienerCoefficientsIndependently()
     QVERIFY(toneAmplitude(b2Output, 3000.0, SampleRate, SettlingSamples)
             < toneAmplitude(b2Output, 750.0, SampleRate, SettlingSamples)
                 * 0.2);
+}
+
+void MediaTest::changingCoefficientsKeepsTheCurrentAudioWindow()
+{
+    WienerNoiseReducer reducer;
+    reducer.setMode(NoiseReductionMode::TwoPoint);
+    const QVector<float> prefix(WienerNoiseReducer::FftSize - 1, 0.2f);
+    QVERIFY(reducer.process(prefix, prefix, prefix).isEmpty());
+    reducer.setSuppressionCoefficients(3.0, 2.0, 6.0);
+    const QVector<float> sample{0.2f};
+    QCOMPARE(reducer.process(sample, sample, sample).size(), WienerNoiseReducer::HopSize);
 }
 
 void MediaTest::keepsWienerOutputFiniteForSilentAndDegenerateReferences()

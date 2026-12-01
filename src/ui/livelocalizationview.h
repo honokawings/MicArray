@@ -14,7 +14,7 @@ class LiveLocalizationView : public VideoPreviewWidget
 public:
     explicit LiveLocalizationView(QWidget *parent = nullptr);
 
-    void setCameraView(const CameraViewSettings &camera);
+    virtual void setCameraView(const CameraViewSettings &camera);
     void setDirections(const QVector<SoundSourceDirection> &directions);
     void setSpatialResponseActive(bool active);
     void setExpectedSpatialResponseGeneration(quint64 generation);
@@ -31,6 +31,7 @@ signals:
     void calibrationPointClicked(const QPointF &normalizedPoint);
 
 protected:
+    bool calibrationMode() const { return m_calibrationMode; }
     void mousePressEvent(QMouseEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
 

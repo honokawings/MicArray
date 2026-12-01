@@ -1,13 +1,17 @@
 cmake_minimum_required(VERSION 3.19)
 project(MicArray LANGUAGES CXX)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Multimedia Test Charts Concurrent)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Multimedia Test Concurrent)
 
 qt_standard_project_setup()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-get_filename_component(QT_BIN_DIR "${QT_QMAKE_EXECUTABLE}" DIRECTORY)
+if(WIN32)
+    get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    string(REPLACE ";" "\;" test_path "$ENV{PATH}")
+    set(test_environment "PATH=$<TARGET_FILE_DIR:Qt6::Core>\;${compiler_bin}\;${test_path}")
+endif()
 
 set(MICARRAY_SOURCES
     src/analysis/arraygeometry.cpp
@@ -35,6 +39,7 @@ set(MICARRAY_SOURCES
     src/media/automaticgaincontrol.cpp
     src/media/audioprocessor.cpp
     src/media/audiorecorder.cpp
+    src/media/avsession.cpp
     src/media/bandpassfilter.cpp
     src/media/channelgainprocessor.cpp
     src/media/fractionaldelaybeamformer.cpp
@@ -50,10 +55,8 @@ set(MICARRAY_SOURCES
     src/monitoring/healthmonitor.cpp
     src/protocol/protocolcodec.cpp
     src/protocol/protocolworker.cpp
-    src/ui/arrayheatmapwidget.cpp
-    src/ui/audioanalysispage.cpp
-    src/ui/audiowaveformwidget.cpp
-    src/ui/directionphotowidget.cpp
+    src/ui/coefficientpad.cpp
+    src/ui/developeraccess.cpp
     src/ui/livelocalizationview.cpp
     src/ui/livelocalizationpage.cpp
     src/ui/noisereductionvideowidget.cpp
@@ -62,7 +65,6 @@ set(MICARRAY_SOURCES
     src/ui/processingnodelistwidget.cpp
     src/ui/displayformat.cpp
     src/ui/mainwindow.cpp
-    src/ui/trendchartwidget.cpp
     src/ui/uitheme.cpp
     src/ui/videopreviewwidget.cpp
 )
@@ -97,6 +99,7 @@ set(MICARRAY_HEADERS
     src/media/automaticgaincontrol.h
     src/media/audioprocessor.h
     src/media/audiorecorder.h
+    src/media/avsession.h
     src/media/bandpassfilter.h
     src/media/channelgainprocessor.h
     src/media/fractionaldelaybeamformer.h
@@ -112,10 +115,8 @@ set(MICARRAY_HEADERS
     src/monitoring/healthmonitor.h
     src/protocol/protocolcodec.h
     src/protocol/protocolworker.h
-    src/ui/arrayheatmapwidget.h
-    src/ui/audioanalysispage.h
-    src/ui/audiowaveformwidget.h
-    src/ui/directionphotowidget.h
+    src/ui/coefficientpad.h
+    src/ui/developeraccess.h
     src/ui/livelocalizationview.h
     src/ui/livelocalizationpage.h
     src/ui/noisereductionvideowidget.h
@@ -124,7 +125,6 @@ set(MICARRAY_HEADERS
     src/ui/processingnodelistwidget.h
     src/ui/displayformat.h
     src/ui/mainwindow.h
-    src/ui/trendchartwidget.h
     src/ui/uitheme.h
     src/ui/videopreviewwidget.h
 )
@@ -135,21 +135,6 @@ list(TRANSFORM MICARRAY_HEADERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 qt_add_executable(MicArray
     WIN32 MACOSX_BUNDLE
     main.cpp
-    ${MICARRAY_SOURCES}
-    ${MICARRAY_HEADERS}
-)
-
-target_include_directories(MicArray PRIVATE src)
-
-target_link_libraries(MicArray
-    PRIVATE
-        Qt::Core
-        Qt::Gui
-        Qt::Widgets
-        Qt::Network
-        Qt::Multimedia
-        Qt::Charts
-        Qt::Concurrent
 )
 
 enable_testing()
@@ -166,51 +151,29 @@ target_link_libraries(MicArrayCore
         Qt::Widgets
         Qt::Network
         Qt::Multimedia
-        Qt::Charts
         Qt::Concurrent
 )
+target_link_libraries(MicArray PRIVATE MicArrayCore)
 
-qt_add_executable(test_protocol
-    tests/protocol/test_protocolcodec.cpp
-)
-target_link_libraries(test_protocol PRIVATE MicArrayCore Qt::Test)
-add_test(NAME test_protocol COMMAND test_protocol)
-set_tests_properties(test_protocol PROPERTIES ENVIRONMENT "PATH=${QT_BIN_DIR};$ENV{PATH}")
+function(add_micarray_test name source)
+    qt_add_executable(${name} ${source})
+    set_target_properties(${name} PROPERTIES WIN32_EXECUTABLE FALSE)
+    target_link_libraries(${name} PRIVATE MicArrayCore Qt::Test)
+    add_test(NAME ${name} COMMAND ${name})
+    if(WIN32)
+        set_tests_properties(${name} PROPERTIES ENVIRONMENT "${test_environment}")
+    endif()
+endfunction()
 
-qt_add_executable(test_device
-    tests/device/test_deviceclient.cpp
-)
-target_link_libraries(test_device PRIVATE MicArrayCore Qt::Test Qt::Network)
-add_test(NAME test_device COMMAND test_device)
-set_tests_properties(test_device PROPERTIES ENVIRONMENT "PATH=${QT_BIN_DIR};$ENV{PATH}")
-
-qt_add_executable(test_media
-    tests/media/test_media.cpp
-)
-target_link_libraries(test_media PRIVATE MicArrayCore Qt::Test Qt::Gui Qt::Multimedia)
-add_test(NAME test_media COMMAND test_media)
-set_tests_properties(test_media PROPERTIES ENVIRONMENT "PATH=${QT_BIN_DIR};$ENV{PATH}")
-
-qt_add_executable(test_app
-    tests/app/test_app.cpp
-)
-target_link_libraries(test_app PRIVATE MicArrayCore Qt::Test)
-add_test(NAME test_app COMMAND test_app)
-set_tests_properties(test_app PROPERTIES ENVIRONMENT "PATH=${QT_BIN_DIR};$ENV{PATH}")
-
-qt_add_executable(test_ui
-    tests/ui/test_dashboard.cpp
-)
-target_link_libraries(test_ui PRIVATE MicArrayCore Qt::Test Qt::Charts)
-add_test(NAME test_ui COMMAND test_ui)
-set_tests_properties(test_ui PROPERTIES ENVIRONMENT "PATH=${QT_BIN_DIR};$ENV{PATH}")
-
-qt_add_executable(test_analysis
-    tests/analysis/test_audioanalysis.cpp
-)
-target_link_libraries(test_analysis PRIVATE MicArrayCore Qt::Test Qt::Gui Qt::Multimedia)
-add_test(NAME test_analysis COMMAND test_analysis)
-set_tests_properties(test_analysis PROPERTIES ENVIRONMENT "PATH=${QT_BIN_DIR};$ENV{PATH}")
+add_micarray_test(test_protocol tests/protocol/test_protocolcodec.cpp)
+add_micarray_test(test_device tests/device/test_deviceclient.cpp)
+add_micarray_test(test_media tests/media/test_media.cpp)
+add_micarray_test(test_app tests/app/test_app.cpp)
+add_micarray_test(test_ui tests/ui/test_dashboard.cpp)
+add_micarray_test(test_analysis tests/analysis/test_audioanalysis.cpp)
+add_micarray_test(test_avsession tests/media/test_avsession.cpp)
+add_micarray_test(test_developeraccess tests/ui/test_developeraccess.cpp)
+add_micarray_test(test_processingworkspace tests/ui/test_processingworkspace.cpp)
 
 qt_add_executable(train_neural_srp_peak
     tools/train_neural_srp_peak.cpp

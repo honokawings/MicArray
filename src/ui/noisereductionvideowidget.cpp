@@ -1,7 +1,7 @@
 #include "ui/noisereductionvideowidget.h"
 
 #include "analysis/directionprojection.h"
-#include "control/directioncontrolmapper.h"
+#include <QKeyEvent>
 
 #include <QMouseEvent>
 #include <QPainter>
@@ -13,16 +13,20 @@
 namespace MicArray {
 
 NoiseReductionVideoWidget::NoiseReductionVideoWidget(QWidget *parent)
-    : VideoPreviewWidget(parent)
+    : LiveLocalizationView(parent)
 {
     qRegisterMetaType<NoiseDirectionSelection>(
         "MicArray::NoiseDirectionSelection");
     setObjectName(QStringLiteral("noiseReductionVideoView"));
+    setFocusPolicy(Qt::StrongFocus);
+    setAccessibleName(QStringLiteral("视频预览与声源方向"));
+    setToolTip(QStringLiteral("拖动标记或点击视频设置方向，也可用方向键移动当前标记。"));
 }
 
 void NoiseReductionVideoWidget::setCameraView(
     const CameraViewSettings &camera)
 {
+    LiveLocalizationView::setCameraView(camera);
     m_camera = camera;
     update();
 }
@@ -76,8 +80,36 @@ ScanDirection NoiseReductionVideoWidget::
     return unprojectVideoPointAngular(normalizedPoint, m_camera);
 }
 
+void NoiseReductionVideoWidget::keyPressEvent(QKeyEvent *event)
+{
+    const auto &target = m_selection == NoiseDirectionSelection::EnhancedA
+        ? m_enhancedA : (m_selection == NoiseDirectionSelection::SuppressionB1
+            ? m_suppressionB1 : m_suppressionB2);
+    const auto point = targetPoint(target);
+    if (!point || calibrationMode() || !m_markersVisible) {
+        LiveLocalizationView::keyPressEvent(event);
+        return;
+    }
+    QPointF delta;
+    switch (event->key()) {
+    case Qt::Key_Left: delta.setX(-1); break;
+    case Qt::Key_Right: delta.setX(1); break;
+    case Qt::Key_Up: delta.setY(-1); break;
+    case Qt::Key_Down: delta.setY(1); break;
+    default: LiveLocalizationView::keyPressEvent(event); return;
+    }
+    const auto next = clampedNormalizedPoint(*point + delta * (event->modifiers().testFlag(Qt::ShiftModifier) ? 12 : 3));
+    if (next) {
+        emit directionDragFinished(m_selection, *next);
+    }
+}
+
 void NoiseReductionVideoWidget::mousePressEvent(QMouseEvent *event)
 {
+    if (calibrationMode()) {
+        LiveLocalizationView::mousePressEvent(event);
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         const auto hit = hitTarget(event->position());
         if (hit.has_value()) {
@@ -132,8 +164,8 @@ void NoiseReductionVideoWidget::mouseReleaseEvent(QMouseEvent *event)
 
 void NoiseReductionVideoWidget::paintEvent(QPaintEvent *event)
 {
-    VideoPreviewWidget::paintEvent(event);
-    if (!m_markersVisible || !m_mapping.isValid()) {
+    LiveLocalizationView::paintEvent(event);
+    if (calibrationMode() || !m_markersVisible || !m_mapping.isValid()) {
         return;
     }
     const QRectF target = videoRect();
@@ -247,20 +279,12 @@ void NoiseReductionVideoWidget::drawTarget(
     painter.drawLine(point + QPointF(-14, 0), point + QPointF(14, 0));
     painter.drawLine(point + QPointF(0, -14), point + QPointF(0, 14));
     painter.setPen(Qt::white);
-    const qint16 azimuthCode =
-        DirectionControlMapper::azimuthCode(
-            target.azimuthDegrees, m_mapping);
-    const qint16 elevationCode =
-        DirectionControlMapper::elevationCode(
-            target.elevationDegrees, m_mapping);
-    painter.drawText(
-        point + QPointF(13, -10),
-        QStringLiteral("%1  %2°/%3°  [%4,%5]")
-            .arg(name)
-            .arg(target.azimuthDegrees, 0, 'f', 1)
-            .arg(target.elevationDegrees, 0, 'f', 1)
-            .arg(azimuthCode)
-            .arg(elevationCode));
+    const QRectF label(point.x() + 11, point.y() - 27, 28, 20);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(12, 24, 38, 215));
+    painter.drawRoundedRect(label, 4, 4);
+    painter.setPen(Qt::white);
+    painter.drawText(label, Qt::AlignCenter, name);
 }
 
 } // namespace MicArray

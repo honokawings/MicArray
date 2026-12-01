@@ -20,9 +20,10 @@
 #include <QMetaObject>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
-#include <QSplitter>
+#include <QSlider>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTimer>
@@ -49,10 +50,11 @@ QDoubleSpinBox *angleSpin(QWidget *parent, const QString &objectName,
 
 } // namespace
 
-LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, QWidget *parent)
+LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, LiveLocalizationView *view, QWidget *parent)
     : QWidget(parent)
     , m_settingsStore(settings)
     , m_worker(new LiveLocalizationWorker)
+    , m_view(view)
 {
     setObjectName(QStringLiteral("liveLocalizationPage"));
     buildUi();
@@ -81,7 +83,6 @@ LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, QWidget *paren
                          != m_gridGeneration) {
                     return;
                 }
-                m_view->setDirections(result.directions);
                 if (result.directions.isEmpty()) {
                     m_resultLabel->setText(QStringLiteral("方位角 --　俯仰角 --"));
                     return;
@@ -99,22 +100,7 @@ LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, QWidget *paren
     connect(m_worker, &LiveLocalizationWorker::statusChanged, this,
             [this](const QString &status) {
                 m_statusLabel->setText(status);
-                m_view->setStatusText(status);
-            });
-    connect(m_worker, &LiveLocalizationWorker::spatialResponseSupported,
-            this, [this](bool supported) {
-                const int heatmap =
-                    m_displayModeCombo->findData(QStringLiteral("heatmap"));
-                if (heatmap >= 0) {
-                    m_displayModeCombo->setItemData(
-                        heatmap, supported ? QVariant() : QVariant(0), Qt::UserRole - 1);
-                }
-                if (!supported
-                    && m_displayModeCombo->currentData().toString()
-                        == QStringLiteral("heatmap")) {
-                    m_displayModeCombo->setCurrentIndex(
-                        m_displayModeCombo->findData(QStringLiteral("marker")));
-                }
+
             });
     connect(m_worker, &LiveLocalizationWorker::calibrationSampleReady,
             this, &LiveLocalizationPage::acceptCalibrationDirection);
@@ -129,7 +115,7 @@ LiveLocalizationPage::~LiveLocalizationPage()
     if (m_workerThread.isRunning()) {
         QMetaObject::invokeMethod(m_worker, "shutdown", Qt::BlockingQueuedConnection);
         m_workerThread.quit();
-        m_workerThread.wait(3000);
+        m_workerThread.wait();
     }
 }
 
@@ -139,6 +125,9 @@ void LiveLocalizationPage::setActive(bool active)
         return;
     }
     m_active = active;
+    if (!active && m_calibrating) {
+        cancelCalibration();
+    }
     startNewProcessingEpoch();
     const bool processingActive =
         active && m_settings.enabled;
@@ -191,6 +180,7 @@ bool LiveLocalizationPage::loadCalibrationProfile(
     }
 
     m_calibrating = false;
+    ++m_calibrationRequestId;
     m_workingSamples.clear();
     m_settings.camera = profile.camera;
     m_settings.calibrationReferenceVideoSize = profile.referenceVideoSize;
@@ -219,15 +209,34 @@ bool LiveLocalizationPage::loadCalibrationProfile(
 void LiveLocalizationPage::buildUi()
 {
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
-    auto *splitter = new QSplitter(Qt::Horizontal, this);
-    splitter->setChildrenCollapsible(false);
-    m_view = new LiveLocalizationView(splitter);
-    auto *controlTabs = new QTabWidget(splitter);
-    controlTabs->setObjectName(
-        QStringLiteral("liveLocalizationControlTabs"));
-    controlTabs->setMinimumWidth(520);
-    controlTabs->setMaximumWidth(680);
+    root->setContentsMargins(12, 14, 12, 12);
+    root->setSpacing(12);
+    auto *speedRow = new QHBoxLayout;
+    auto *speedLabel = new QLabel(QStringLiteral("处理速度"), this);
+    auto *speedValue = new QLabel(this);
+    speedRow->addWidget(speedLabel);
+    speedRow->addStretch();
+    speedRow->addWidget(speedValue);
+    root->addLayout(speedRow);
+    m_speedSlider = new QSlider(Qt::Horizontal, this);
+    m_speedSlider->setObjectName(QStringLiteral("localizationSpeedSlider"));
+    m_speedSlider->setAccessibleName(QStringLiteral("声源定位处理速度"));
+    m_speedSlider->setRange(20, 1000);
+    m_speedSlider->setPageStep(50);
+    m_speedSlider->setTracking(false);
+    speedLabel->setBuddy(m_speedSlider);
+    root->addWidget(m_speedSlider);
+    auto showInterval = [speedValue](int position) {
+        speedValue->setText(QStringLiteral("%1 ms / 次").arg(1020 - position));
+    };
+    connect(m_speedSlider, &QSlider::valueChanged, this, showInterval);
+    connect(m_speedSlider, &QSlider::sliderMoved, this, showInterval);
+    showInterval(m_speedSlider->value());
+    auto *controlTabs = new QTabWidget(this);
+    m_developerTabs = controlTabs;
+    controlTabs->setObjectName(QStringLiteral("localizationDeveloperTabs"));
+    controlTabs->setVisible(false);
+    root->addWidget(controlTabs, 1);
 
     auto *realtimeTab = new QScrollArea(controlTabs);
     realtimeTab->setObjectName(
@@ -238,16 +247,14 @@ void LiveLocalizationPage::buildUi()
     auto *realtimePanelLayout = new QVBoxLayout(realtimePanel);
 
     auto *calibrationTab = new QWidget(controlTabs);
-    calibrationTab->setObjectName(
-        QStringLiteral("liveLocalizationCalibrationTab"));
     auto *calibrationTabLayout =
         new QVBoxLayout(calibrationTab);
+    calibrationTabLayout->setContentsMargins(4, 8, 4, 8);
 
     auto *localizationGroup = new QGroupBox(
         QStringLiteral("实时定位"), realtimePanel);
     auto *localizationLayout = new QFormLayout(localizationGroup);
-    m_enabledCheck = new QCheckBox(QStringLiteral("启用实时定位"), localizationGroup);
-    m_enabledCheck->setObjectName(QStringLiteral("liveLocalizationEnabledCheck"));
+    localizationLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_locatorCombo = new QComboBox(localizationGroup);
     m_locatorCombo->setObjectName(QStringLiteral("liveLocalizationLocatorCombo"));
     SoundSourceLocatorRegistry registry;
@@ -255,11 +262,6 @@ void LiveLocalizationPage::buildUi()
     for (const LocatorDescriptor &descriptor : registry.descriptors()) {
         m_locatorCombo->addItem(descriptor.displayName, descriptor.id);
     }
-    m_displayModeCombo = new QComboBox(localizationGroup);
-    m_displayModeCombo->setObjectName(QStringLiteral("liveLocalizationDisplayModeCombo"));
-    m_displayModeCombo->addItem(QStringLiteral("纯标记"), QStringLiteral("marker"));
-    m_displayModeCombo->addItem(QStringLiteral("真实空间响应热力图"),
-                                QStringLiteral("heatmap"));
     m_spatialResolutionModeCombo =
         new QComboBox(localizationGroup);
     m_spatialResolutionModeCombo->setObjectName(
@@ -324,9 +326,21 @@ void LiveLocalizationPage::buildUi()
         "综合判断声源是否可信的阈值。数值越低越容易检出弱声源，"
         "但误报风险越高；数值越高则判定越严格。建议从 0.40 开始调节。"));
     m_confidenceSpin->installEventFilter(this);
-    localizationLayout->addRow(m_enabledCheck);
     localizationLayout->addRow(QStringLiteral("算法"), m_locatorCombo);
-    localizationLayout->addRow(QStringLiteral("显示方式"), m_displayModeCombo);
+    m_windowSizeCombo = new QComboBox(localizationGroup);
+    for (const int size : {512, 1024, 2048, 4096, 8192}) {
+        m_windowSizeCombo->addItem(QString::number(size), size);
+    }
+    m_soundSpeedSpin = new QDoubleSpinBox(localizationGroup);
+    m_soundSpeedSpin->setRange(300.0, 380.0);
+    m_soundSpeedSpin->setDecimals(1);
+    m_soundSpeedSpin->setSuffix(QStringLiteral(" m/s"));
+    m_smoothingSpin = new QDoubleSpinBox(localizationGroup);
+    m_smoothingSpin->setRange(0.0, 1.0);
+    m_smoothingSpin->setSingleStep(0.05);
+    localizationLayout->addRow(QStringLiteral("分析窗长（采样点）"), m_windowSizeCombo);
+    localizationLayout->addRow(QStringLiteral("声速"), m_soundSpeedSpin);
+    localizationLayout->addRow(QStringLiteral("平滑系数"), m_smoothingSpin);
     localizationLayout->addRow(
         QStringLiteral("空间精度"),
         m_spatialResolutionModeCombo);
@@ -355,6 +369,7 @@ void LiveLocalizationPage::buildUi()
     auto *cameraGroup = new QGroupBox(
         QStringLiteral("视频视角参数"), calibrationTab);
     auto *cameraLayout = new QFormLayout(cameraGroup);
+    cameraLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_centerAzimuthSpin = angleSpin(
         cameraGroup, QStringLiteral("liveCameraCenterAzimuthSpin"), -180.0, 180.0);
     m_centerElevationSpin = angleSpin(
@@ -419,11 +434,11 @@ void LiveLocalizationPage::buildUi()
     m_calibrationSamplesTable->setSelectionMode(QAbstractItemView::NoSelection);
     m_calibrationSamplesTable->verticalHeader()->setVisible(false);
     m_calibrationSamplesTable->horizontalHeader()->setSectionResizeMode(
-        QHeaderView::Stretch);
+        QHeaderView::ResizeToContents);
     m_calibrationSamplesTable->setVerticalScrollBarPolicy(
         Qt::ScrollBarAlwaysOff);
     m_calibrationSamplesTable->setHorizontalScrollBarPolicy(
-        Qt::ScrollBarAlwaysOff);
+        Qt::ScrollBarAsNeeded);
     updateCalibrationTableHeight();
     m_exportCalibrationButton = new QPushButton(QStringLiteral("保存校准文件"),
                                                 calibrationGroup);
@@ -450,17 +465,37 @@ void LiveLocalizationPage::buildUi()
     calibrationTabLayout->addWidget(calibrationGroup, 1);
     controlTabs->addTab(
         realtimeTab, QStringLiteral("实时定位"));
-    controlTabs->addTab(
-        calibrationTab, QStringLiteral("视角校准"));
-    splitter->addWidget(m_view);
-    splitter->addWidget(controlTabs);
-    splitter->setStretchFactor(0, 1);
-    root->addWidget(splitter, 1);
-    m_resultLabel = new QLabel(QStringLiteral("方位角 --　俯仰角 --"), this);
-    m_resultLabel->setAlignment(Qt::AlignCenter);
-    m_statusLabel = new QLabel(QStringLiteral("等待实时音视频"), this);
-    root->addWidget(m_resultLabel);
+    auto *calibrationScroll = new QScrollArea(controlTabs);
+    calibrationScroll->setObjectName(QStringLiteral("liveLocalizationCalibrationTab"));
+    calibrationScroll->setFrameShape(QFrame::NoFrame);
+    calibrationScroll->setWidgetResizable(true);
+    calibrationScroll->setWidget(calibrationTab);
+    controlTabs->addTab(calibrationScroll, QStringLiteral("视角校准"));
+    m_resultLabel = new QLabel(QStringLiteral("方位角 --　俯仰角 --"), realtimePanel);
+    m_resultLabel->setWordWrap(true);
+    m_statusLabel = new QLabel(QStringLiteral("等待音视频"), this);
+    m_statusLabel->setWordWrap(true);
+    m_statusLabel->setVisible(false);
     root->addWidget(m_statusLabel);
+    realtimePanelLayout->insertWidget(1, m_resultLabel);
+    root->setAlignment(Qt::AlignTop);
+    connect(m_speedSlider, &QSlider::valueChanged, this, [this](int position) {
+        m_updateIntervalSpin->setValue(1020 - position);
+    });
+    connect(m_updateIntervalSpin, &QSpinBox::valueChanged, this, [this](int interval) {
+        m_speedSlider->setValue(1020 - interval);
+    });
+}
+
+void LiveLocalizationPage::setDeveloperMode(bool enabled)
+{
+    m_developerMode = enabled;
+    if (!enabled && m_calibrating) {
+        cancelCalibration();
+    }
+    m_developerTabs->setVisible(enabled);
+    m_statusLabel->setVisible(enabled);
+    refreshCalibrationOverlay();
 }
 
 void LiveLocalizationPage::changeEvent(QEvent *event)
@@ -508,6 +543,7 @@ void LiveLocalizationPage::updateCalibrationTableHeight()
         m_calibrationSamplesTable->horizontalHeader()
             ->sizeHint().height());
     const int requiredHeight = headerHeight + rowsHeight
+        + m_calibrationSamplesTable->horizontalScrollBar()->sizeHint().height()
         + 2 * m_calibrationSamplesTable->frameWidth() + 2;
     if (m_calibrationSamplesTable->minimumHeight()
         != requiredHeight) {
@@ -518,24 +554,22 @@ void LiveLocalizationPage::updateCalibrationTableHeight()
 
 void LiveLocalizationPage::connectUi()
 {
-    connect(m_enabledCheck, &QCheckBox::toggled, this, [this](bool enabled) {
-        m_settings.enabled = enabled;
+    auto updateAnalysis = [this] {
+        m_settings.windowSamples = m_windowSizeCombo->currentData().toInt();
+        m_settings.soundSpeedMetersPerSecond = m_soundSpeedSpin->value();
+        m_settings.smoothingFactor = m_smoothingSpin->value();
         startNewProcessingEpoch();
-        m_view->setSpatialResponseActive(
-            m_active && enabled);
         persistSettings();
-        emit workerActiveRequested(m_active && enabled);
-    });
+        emit configureWorkerRequested(m_settings);
+    };
+    connect(m_windowSizeCombo, &QComboBox::currentIndexChanged, this, updateAnalysis);
+    connect(m_soundSpeedSpin, &QDoubleSpinBox::valueChanged, this, updateAnalysis);
+    connect(m_smoothingSpin, &QDoubleSpinBox::valueChanged, this, updateAnalysis);
     connect(m_locatorCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         m_settings.locatorId = m_locatorCombo->itemData(index).toString();
         startNewProcessingEpoch();
         persistSettings();
         emit configureWorkerRequested(m_settings);
-    });
-    connect(m_displayModeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
-        m_settings.displayMode = m_displayModeCombo->itemData(index).toString();
-        m_view->setDisplayMode(m_settings.displayMode);
-        persistSettings();
     });
     connect(m_spatialResolutionModeCombo,
             &QComboBox::currentIndexChanged,
@@ -684,11 +718,14 @@ void LiveLocalizationPage::restoreSettings()
     m_settings = m_settingsStore != nullptr
         ? m_settingsStore->liveLocalization() : LiveLocalizationSettings {};
     m_savedCamera = m_settings.camera;
-    m_enabledCheck->setChecked(m_settings.enabled);
+    m_settings.enabled = true;
+    m_settings.displayMode = QStringLiteral("heatmap");
     m_locatorCombo->setCurrentIndex(
         std::max(0, m_locatorCombo->findData(m_settings.locatorId)));
-    m_displayModeCombo->setCurrentIndex(
-        std::max(0, m_displayModeCombo->findData(m_settings.displayMode)));
+    m_settings.locatorId = m_locatorCombo->currentData().toString();
+    m_windowSizeCombo->setCurrentIndex(m_windowSizeCombo->findData(m_settings.windowSamples));
+    m_soundSpeedSpin->setValue(m_settings.soundSpeedMetersPerSecond);
+    m_smoothingSpin->setValue(m_settings.smoothingFactor);
     m_spatialResolutionModeCombo->setCurrentIndex(
         std::max(0, m_spatialResolutionModeCombo->findData(
             static_cast<int>(
@@ -705,6 +742,7 @@ void LiveLocalizationPage::restoreSettings()
     m_heatmapGridColumnsSpin->setValue(m_settings.heatmapGridColumns);
     m_heatmapGridRowsSpin->setValue(m_settings.heatmapGridRows);
     m_updateIntervalSpin->setValue(m_settings.updateIntervalMs);
+    m_speedSlider->setValue(1020 - m_settings.updateIntervalMs);
     m_confidenceSpin->setValue(m_settings.confidenceThreshold);
     m_showCalibrationOverlayCheck->setChecked(m_settings.showCalibrationOverlay);
     applyCameraToUi(m_settings.camera);
@@ -791,6 +829,9 @@ void LiveLocalizationPage::rebuildSpatialGrid()
 
 void LiveLocalizationPage::startCalibration()
 {
+    if (!m_developerMode) {
+        return;
+    }
     if (m_videoFrame.isNull()) {
         m_statusLabel->setText(QStringLiteral("没有实时视频，无法开始校准"));
         return;
@@ -812,6 +853,7 @@ void LiveLocalizationPage::startCalibration()
 void LiveLocalizationPage::cancelCalibration()
 {
     m_calibrating = false;
+    ++m_calibrationRequestId;
     m_workingSamples.clear();
     m_view->setCalibrationMode(false);
     m_startCalibrationButton->setEnabled(true);
@@ -939,7 +981,7 @@ void LiveLocalizationPage::refreshCalibrationOverlay()
     QVector<VideoCalibrationSample> samples;
     if (m_calibrating) {
         samples = m_workingSamples;
-    } else if (m_settings.showCalibrationOverlay) {
+    } else if (m_developerMode && m_settings.showCalibrationOverlay) {
         samples = m_settings.calibrationSamples;
     }
     predicted.reserve(samples.size());

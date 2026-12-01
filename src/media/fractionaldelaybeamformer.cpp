@@ -14,10 +14,10 @@ namespace {
 constexpr double SoundSpeedMetresPerSecond = 343.0;
 constexpr int InterpolationGuardSamples = 2;
 
-double sanitizedAngle(double degrees)
+double sanitizedAngle(double degrees, double maximum)
 {
     return std::isfinite(degrees)
-        ? std::clamp(degrees, -90.0, 90.0)
+        ? std::clamp(degrees, -maximum, maximum)
         : 0.0;
 }
 
@@ -131,8 +131,8 @@ FractionalDelayBeamformer::tapsForDirection(
     const ContinuousDirectionTarget &target) const
 {
     const QVector3D direction = directionFromAngles(
-        sanitizedAngle(target.azimuthDegrees),
-        sanitizedAngle(target.elevationDegrees));
+        sanitizedAngle(target.azimuthDegrees, 180.0),
+        sanitizedAngle(target.elevationDegrees, 90.0));
     const QVector<MicrophonePosition> microphones = createDefaultArrayGeometry();
     DirectionDelayTaps taps;
     for (int channel = 0; channel < microphones.size(); ++channel) {

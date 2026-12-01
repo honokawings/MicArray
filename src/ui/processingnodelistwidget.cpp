@@ -22,21 +22,21 @@ ProcessingNodeListWidget::ProcessingNodeListWidget(QWidget *parent)
     setDragDropMode(QAbstractItemView::InternalMove);
     setDefaultDropAction(Qt::MoveAction);
     setDropIndicatorShown(true);
-    setFlow(QListView::LeftToRight);
+    setFlow(QListView::TopToBottom);
     setWrapping(false);
     setResizeMode(QListView::Adjust);
     setUniformItemSizes(true);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setWordWrap(false);
-    setSpacing(5);
-    setFixedHeight(88);
+    setSpacing(2);
+    setFixedHeight(160);
     setStyleSheet(QStringLiteral(
         "QListWidget { border: none; background: transparent; }"
         "QListWidget::item {"
         " border: 1px solid palette(mid);"
         " border-radius: 8px;"
-        " padding: 9px 12px;"
+        " padding: 2px 8px;"
         " margin: 1px;"
         " background: palette(base);"
         "}"
@@ -157,7 +157,7 @@ QListWidgetItem *ProcessingNodeListWidget::createItem(int nodeId)
     node->setData(NodeIdRole, nodeId);
     node->setData(EnabledRole, false);
     node->setData(SummaryRole, QString());
-    node->setTextAlignment(Qt::AlignCenter);
+    node->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     if (nodeId == SuppressionNodeId) {
         node->setFlags(node->flags() & ~Qt::ItemIsDragEnabled);
     } else {
@@ -176,17 +176,7 @@ void ProcessingNodeListWidget::refreshItemTexts()
         const QString state =
             enabled ? QStringLiteral("已启用")
                     : QStringLiteral("已旁路");
-        const QString arrow =
-            row + 1 < count() ? QStringLiteral("  →")
-                              : QString();
-        node->setText(
-            QStringLiteral("%1  %2\n%3%4")
-                .arg(nodeId == SuppressionNodeId
-                         ? QStringLiteral("●")
-                         : QStringLiteral("☰"),
-                     nodeName(nodeId),
-                     state,
-                     arrow));
+        node->setText(QStringLiteral("%1　%2").arg(nodeName(nodeId), state));
         node->setToolTip(
             summary.isEmpty()
                 ? QStringLiteral("%1\n%2")
@@ -217,12 +207,8 @@ void ProcessingNodeListWidget::updateItemSizes()
     if (count() <= 0 || viewport()->width() <= 0) {
         return;
     }
-    const int availableWidth =
-        viewport()->width() - 2 * spacing() * count();
-    const int itemWidth =
-        std::max(1, availableWidth / count());
-    const int itemHeight =
-        std::max(1, viewport()->height() - 2 * spacing());
+    const int itemWidth = std::max(1, viewport()->width() - 2 * spacing());
+    const int itemHeight = std::max(1, viewport()->height() / count() - 2 * spacing());
     for (int row = 0; row < count(); ++row) {
         item(row)->setSizeHint(QSize(itemWidth, itemHeight));
     }

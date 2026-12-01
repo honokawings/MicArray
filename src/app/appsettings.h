@@ -108,6 +108,7 @@ public:
     AudioAnalysisSettings audioAnalysis() const;
     LiveLocalizationSettings liveLocalization() const;
     NoiseReductionSettings noiseReduction() const;
+    bool hasSavedNoiseDirections() const;
     GainConfiguration gainConfiguration() const;
 
     void saveConnection(const ConnectionSettings &settings);

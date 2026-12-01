@@ -1,6 +1,7 @@
 param(
     [string]$BuildDir = "build\Desktop_Qt_6_11_1_MinGW_64_bit_Release",
     [string]$DistDir = "dist",
+    [ValidateSet("Release", "Debug", "MinSizeRel", "RelWithDebInfo")]
     [string]$Configuration = "Release",
     [string]$Generator = "Ninja",
     [string]$CMakePrefixPath = "",
@@ -33,29 +34,24 @@ function Read-CMakeCacheValue {
     return ($line -replace "^[^=]+=", "").Trim()
 }
 
-function Require-Command {
-    param([string]$Name)
-    $command = Get-Command $Name -ErrorAction SilentlyContinue
-    if (-not $command) {
-        throw "Required command '$Name' was not found in PATH."
+function Invoke-Checked {
+    param([string]$Command, [string[]]$Arguments)
+    & $Command @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed (exit ${LASTEXITCODE}): $Command $($Arguments -join ' ')"
     }
-    return $command.Source
 }
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $buildPath = Resolve-RepoPath $BuildDir
 $distPath = Resolve-RepoPath $DistDir
-$stageRoot = Join-Path $distPath "MicArray"
-$packageName = "MicArray-$Configuration-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-$packagePath = Join-Path $distPath $packageName
-$zipPath = "$packagePath.zip"
+$cachePath = Join-Path $buildPath "CMakeCache.txt"
 $debugCache = Join-Path $repoRoot "build\Desktop_Qt_6_11_1_MinGW_64_bit_Debug\CMakeCache.txt"
+$originalPath = $env:PATH
 
 Push-Location $repoRoot
 try {
-    Require-Command "cmake" | Out-Null
-
-    if ([string]::IsNullOrWhiteSpace($CMakePrefixPath)) {
+    if (!$CMakePrefixPath -and !(Test-Path -LiteralPath $cachePath) -and !$env:CMAKE_PREFIX_PATH) {
         $CMakePrefixPath = Read-CMakeCacheValue -CachePath $debugCache -Name "CMAKE_PREFIX_PATH"
     }
 
@@ -70,48 +66,61 @@ try {
     }
 
     Write-Host "==> Configure $Configuration build"
-    & cmake @cmakeArgs
-
-    Write-Host "==> Build MicArray"
-    & cmake --build $buildPath --config $Configuration --target MicArray
-
-    if (-not $SkipTests) {
-        Write-Host "==> Build tests"
-        & cmake --build $buildPath --config $Configuration --target test_protocol test_device test_media
-
-        Write-Host "==> Run tests"
-        & ctest --test-dir $buildPath --output-on-failure -C $Configuration
+    Invoke-Checked "cmake" $cmakeArgs
+    $qtDir = Read-CMakeCacheValue $cachePath "Qt6_DIR"
+    $qmake = Read-CMakeCacheValue $cachePath "QT_QMAKE_EXECUTABLE"
+    if ($qtDir -and (Test-Path -LiteralPath (Join-Path $qtDir "..\..\..\bin\windeployqt.exe"))) {
+        $qtBin = [IO.Path]::GetFullPath((Join-Path $qtDir "..\..\..\bin"))
+    } elseif ($qmake) {
+        $qtBin = Split-Path -Parent $qmake
+    } else {
+        throw "Could not locate windeployqt.exe for the configured Qt kit."
     }
-
-    $cachePath = Join-Path $buildPath "CMakeCache.txt"
-    $qmake = Read-CMakeCacheValue -CachePath $cachePath -Name "QT_QMAKE_EXECUTABLE"
-    if ([string]::IsNullOrWhiteSpace($qmake)) {
-        $qmake = Read-CMakeCacheValue -CachePath $debugCache -Name "QT_QMAKE_EXECUTABLE"
-    }
-    if ([string]::IsNullOrWhiteSpace($qmake)) {
-        throw "Could not locate QT_QMAKE_EXECUTABLE from CMake cache. Pass -CMakePrefixPath or configure the project with Qt first."
-    }
-
-    $qtBin = Split-Path -Parent $qmake
     $windeployqt = Join-Path $qtBin "windeployqt.exe"
-    if (-not (Test-Path -LiteralPath $windeployqt)) {
-        throw "windeployqt.exe was not found at '$windeployqt'."
+    if (!(Test-Path -LiteralPath $windeployqt -PathType Leaf)) {
+        throw "Could not locate $windeployqt"
+    }
+    $compiler = Read-CMakeCacheValue $cachePath "CMAKE_CXX_COMPILER"
+    if ($compiler) { $env:PATH = "$(Split-Path -Parent $compiler);$env:PATH" }
+    $env:PATH = "$qtBin;$env:PATH"
+
+    Write-Host "==> Build $Configuration"
+    $buildArgs = @("--build", $buildPath, "--config", $Configuration)
+    if ($SkipTests) { $buildArgs += @("--target", "MicArray") }
+    Invoke-Checked "cmake" $buildArgs
+    if (-not $SkipTests) {
+        Write-Host "==> Run tests"
+        Invoke-Checked "ctest" @("--test-dir", $buildPath, "--output-on-failure", "--no-tests=error", "-C", $Configuration)
     }
 
-    $exePath = Join-Path $buildPath "MicArray.exe"
+    $binaryDir = $buildPath
+    if (Read-CMakeCacheValue $cachePath "CMAKE_CONFIGURATION_TYPES") {
+        $binaryDir = Join-Path $buildPath $Configuration
+    }
+    $exePath = Join-Path $binaryDir "MicArray.exe"
     if (-not (Test-Path -LiteralPath $exePath)) {
         throw "Built executable was not found at '$exePath'."
     }
 
-    if (Test-Path -LiteralPath $stageRoot) {
-        Remove-Item -LiteralPath $stageRoot -Recurse -Force
+    $id = [Guid]::NewGuid().ToString("N")
+    $packageName = "MicArray-$Configuration-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$($id.Substring(0, 8))"
+    $packagePath = Join-Path $distPath $packageName
+    $zipPath = "$packagePath.zip"
+    if ((Test-Path -LiteralPath $packagePath) -or (Test-Path -LiteralPath $zipPath)) {
+        throw "Package name already exists: $packageName"
     }
+    [IO.Directory]::CreateDirectory($distPath) | Out-Null
+    $stageRoot = Join-Path $distPath ".staging-$id"
     New-Item -ItemType Directory -Path $stageRoot | Out-Null
-
-    Copy-Item -LiteralPath $exePath -Destination $stageRoot
+    $stagedPackage = Join-Path $stageRoot $packageName
+    New-Item -ItemType Directory -Path $stagedPackage | Out-Null
+    Copy-Item -LiteralPath $exePath -Destination $stagedPackage
+    $adminDir = New-Item -ItemType Directory -Path (Join-Path $stagedPackage "admin")
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "set-developer-password.ps1") -Destination $adminDir.FullName
 
     Write-Host "==> Deploy Qt runtime"
-    & $windeployqt --release --compiler-runtime --no-translations (Join-Path $stageRoot "MicArray.exe")
+    $deployMode = if ($Configuration -eq "Debug") { "--debug" } else { "--release" }
+    Invoke-Checked $windeployqt @($deployMode, "--compiler-runtime", "--no-translations", (Join-Path $stagedPackage "MicArray.exe"))
 
     $manifest = @(
         "MicArray Release Package",
@@ -119,26 +128,32 @@ try {
         "Configuration: $Configuration",
         "BuildDir: $buildPath",
         "QtBin: $qtBin",
+        "Tests: $(if ($SkipTests) { 'skipped' } else { 'passed' })",
         "",
         "Run: MicArray.exe",
+        "Developer access: run admin\set-developer-password.ps1 from an elevated PowerShell.",
         "Default device endpoints:",
         "  Wired: 192.168.2.10:9968",
         "  Wireless: 192.168.5.1:9968"
     )
-    $manifest | Set-Content -LiteralPath (Join-Path $stageRoot "RELEASE.txt") -Encoding UTF8
-
-    if (Test-Path -LiteralPath $packagePath) {
-        Remove-Item -LiteralPath $packagePath -Recurse -Force
-    }
-    Move-Item -LiteralPath $stageRoot -Destination $packagePath
+    $manifest | Set-Content -LiteralPath (Join-Path $stagedPackage "RELEASE.txt") -Encoding UTF8
 
     if (-not $NoZip) {
-        if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
-        }
         Write-Host "==> Create zip package"
-        Compress-Archive -LiteralPath $packagePath -DestinationPath $zipPath -Force
+        $stagedZip = "$stagedPackage.zip"
+        Compress-Archive -LiteralPath $stagedPackage -DestinationPath $stagedZip
     }
+    # Publish only from this run's staging directory into its named output directory.
+    $stageFull = (Resolve-Path -LiteralPath $stagedPackage).ProviderPath
+    $distFull = (Resolve-Path -LiteralPath $distPath).ProviderPath
+    if ([IO.Directory]::GetParent($stageFull).FullName -ne $stageRoot -or
+        [IO.Directory]::GetParent($stageRoot).FullName -ne $distFull -or
+        [IO.Directory]::GetParent($packagePath).FullName -ne $distFull) {
+        throw "Unexpected publication path."
+    }
+    [IO.Directory]::Move($stageFull, $packagePath)
+    if (-not $NoZip) { [IO.File]::Move($stagedZip, $zipPath) }
+    [IO.Directory]::Delete($stageRoot, $false)
 
     Write-Host ""
     Write-Host "Package directory: $packagePath"
@@ -147,5 +162,6 @@ try {
     }
 }
 finally {
+    $env:PATH = $originalPath
     Pop-Location
 }

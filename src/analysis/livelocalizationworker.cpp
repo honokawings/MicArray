@@ -65,6 +65,13 @@ void LiveLocalizationWorker::setActive(bool active)
     }
     m_active = active;
     clearStreamState();
+    if (!active) {
+        // The locator retains temporal correlations between windows.
+        m_spatialProvider = nullptr;
+        m_locator.reset();
+    } else if (!m_locator) {
+        rebuildLocator();
+    }
     emit statusChanged(active ? QStringLiteral("正在积累实时阵列音频")
                               : QStringLiteral("实时定位已暂停"));
 }
@@ -99,6 +106,7 @@ void LiveLocalizationWorker::pushAdjustedFrame(const QByteArray &payload,
     if (m_lastAnalysisTimestamp >= 0
         && timestamp < m_lastAnalysisTimestamp) {
         clearStreamState();
+        rebuildLocator();
         publishEmptySpatialResponse(timestamp);
     }
     for (int sample = 0; sample < AudioFrameDecoder::SamplesPerFrame; ++sample) {

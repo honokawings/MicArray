@@ -8,6 +8,8 @@
 #include <QWidget>
 
 class QCheckBox;
+class QSlider;
+class QTabWidget;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
@@ -24,10 +26,12 @@ class LiveLocalizationPage : public QWidget
     Q_OBJECT
 
 public:
-    explicit LiveLocalizationPage(AppSettings *settings, QWidget *parent = nullptr);
+    LiveLocalizationPage(AppSettings *settings, LiveLocalizationView *view, QWidget *parent = nullptr);
+    void setDeveloperMode(bool enabled);
     ~LiveLocalizationPage() override;
 
     void setActive(bool active);
+    bool canAcceptAudioFrame() const { return m_active && m_pendingAudioFrames < MaxPendingAudioFrames; }
     void setVideoFrame(const QImage &image,
                        quint32 timestampSeconds,
                        quint32 timestampMicros);
@@ -91,9 +95,13 @@ private:
     bool m_active = false;
     bool m_calibrating = false;
 
-    QCheckBox *m_enabledCheck = nullptr;
+    bool m_developerMode = false;
+    QTabWidget *m_developerTabs = nullptr;
+    QSlider *m_speedSlider = nullptr;
     QComboBox *m_locatorCombo = nullptr;
-    QComboBox *m_displayModeCombo = nullptr;
+    QComboBox *m_windowSizeCombo = nullptr;
+    QDoubleSpinBox *m_soundSpeedSpin = nullptr;
+    QDoubleSpinBox *m_smoothingSpin = nullptr;
     QComboBox *m_spatialResolutionModeCombo = nullptr;
     QCheckBox *m_neuralPeakEnhancementCheck = nullptr;
     QDoubleSpinBox

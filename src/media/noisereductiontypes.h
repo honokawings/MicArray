@@ -161,6 +161,7 @@ struct NoiseReductionPlotSeries {
 };
 
 struct NoiseReductionPlotFrame {
+    quint64 streamGeneration = 0;
     NoiseReductionPlotSeries first;
     NoiseReductionPlotSeries second;
     int sampleRate = 48000;

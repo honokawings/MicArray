@@ -6,10 +6,11 @@
 namespace MicArray {
 
 VideoPreviewWidget::VideoPreviewWidget(QWidget *parent)
-    : QLabel(QStringLiteral("等待视频帧（双击进入演示全屏）"), parent)
+    : QLabel(QStringLiteral("等待视频"), parent)
 {
     setAlignment(Qt::AlignCenter);
-    setMinimumSize(640, 360);
+    setMinimumSize(260, 180);
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     setStyleSheet(QStringLiteral("QLabel { background:#07111c; color:#9fb3c8; border:1px solid #29445d; border-radius:6px; }"));
 }
 
@@ -61,6 +62,7 @@ void VideoPreviewWidget::resizeEvent(QResizeEvent *event)
 void VideoPreviewWidget::refreshPixmap()
 {
     if (m_frame.isNull()) {
+        setText(QStringLiteral("等待视频"));
         return;
     }
     setPixmap(QPixmap::fromImage(m_frame).scaled(

@@ -229,7 +229,7 @@ void NoiseReductionWorker::configure(
     const bool processingChanged =
         sampleRateChanged || inputModeChanged || enabledChanged
         || algorithmChanged
-        || modeChanged || coefficientChanged || bandPassChanged
+        || modeChanged || bandPassChanged
         || logMmseChanged || automaticGainControlChanged
         || postProcessingOrderChanged;
     if (processingChanged) {
@@ -352,8 +352,10 @@ void NoiseReductionWorker::processRawFrame(
         && (m_lastPlotTimestamp < 0
             || timestamp - m_lastPlotTimestamp >= PlotIntervalMicroseconds)) {
         NoiseReductionPlotFrame frame;
+        frame.streamGeneration = m_streamGeneration;
         frame.first = plotSeries(m_settings.firstPlotSource);
-        frame.second = plotSeries(m_settings.secondPlotSource);
+        frame.second = m_settings.firstPlotSource == m_settings.secondPlotSource
+            ? frame.first : plotSeries(m_settings.secondPlotSource);
         frame.sampleRate = m_sampleRate;
         frame.timestampMicroseconds = timestamp;
         m_lastPlotTimestamp = timestamp;

@@ -1,8 +1,6 @@
 #include "ui/uitheme.h"
 
 #include <QColor>
-#include <QPainter>
-#include <QPixmap>
 
 namespace MicArray {
 
@@ -21,252 +19,173 @@ QString uiThemeName(UiTheme theme)
 QPalette paletteForUiTheme(UiTheme theme)
 {
     const bool dark = theme == UiTheme::Dark;
-    const QColor window = dark ? QColor(QStringLiteral("#151a21")) : QColor(QStringLiteral("#f3f6fa"));
-    const QColor windowText = dark ? QColor(QStringLiteral("#e8eef5")) : QColor(QStringLiteral("#1d2a36"));
-    const QColor base = dark ? QColor(QStringLiteral("#0f141a")) : QColor(QStringLiteral("#ffffff"));
-    const QColor alternateBase = dark ? QColor(QStringLiteral("#1c242e")) : QColor(QStringLiteral("#edf2f7"));
-    const QColor button = dark ? QColor(QStringLiteral("#252e3a")) : QColor(QStringLiteral("#ffffff"));
-    const QColor border = dark ? QColor(QStringLiteral("#3b4858")) : QColor(QStringLiteral("#b9c5d1"));
-    const QColor highlight = dark ? QColor(QStringLiteral("#3b92e8")) : QColor(QStringLiteral("#1677c8"));
+    const QColor canvas(dark ? "#141c27" : "#f1f4f8");
+    const QColor surface(dark ? "#202b39" : "#ffffff");
+    const QColor subtle(dark ? "#2a384a" : "#e7edf5");
+    const QColor text(dark ? "#edf3fa" : "#172738");
+    const QColor muted(dark ? "#b2c0cf" : "#516579");
+    const QColor line(dark ? "#50617a" : "#bfccd9");
+    const QColor accent(dark ? "#8ec4ff" : "#155cad");
+    const QColor onAccent(dark ? "#112236" : "#ffffff");
+    const QColor disabled(dark ? "#94a3b3" : "#65788a");
 
     QPalette palette;
-    palette.setColor(QPalette::Window, window);
-    palette.setColor(QPalette::WindowText, windowText);
-    palette.setColor(QPalette::Base, base);
-    palette.setColor(QPalette::AlternateBase, alternateBase);
-    palette.setColor(QPalette::ToolTipBase, dark ? QColor(QStringLiteral("#27313e"))
-                                                 : QColor(QStringLiteral("#fff7d6")));
-    palette.setColor(QPalette::ToolTipText, windowText);
-    palette.setColor(QPalette::Text, windowText);
-    palette.setColor(QPalette::Button, button);
-    palette.setColor(QPalette::ButtonText, windowText);
-    palette.setColor(QPalette::BrightText, QColor(QStringLiteral("#ffffff")));
-    palette.setColor(QPalette::Highlight, highlight);
-    palette.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
-    palette.setColor(QPalette::Mid, border);
-    palette.setColor(QPalette::Shadow, dark ? QColor(QStringLiteral("#070a0d"))
-                                            : QColor(QStringLiteral("#7d8995")));
-    palette.setColor(QPalette::Link, dark ? QColor(QStringLiteral("#69b7ff"))
-                                          : QColor(QStringLiteral("#0969a9")));
-    palette.setColor(QPalette::Disabled, QPalette::WindowText,
-                     dark ? QColor(QStringLiteral("#778392")) : QColor(QStringLiteral("#7f8b96")));
-    palette.setColor(QPalette::Disabled, QPalette::Text,
-                     dark ? QColor(QStringLiteral("#778392")) : QColor(QStringLiteral("#7f8b96")));
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText,
-                     dark ? QColor(QStringLiteral("#778392")) : QColor(QStringLiteral("#7f8b96")));
-    palette.setColor(QPalette::Disabled, QPalette::Button,
-                     dark ? QColor(QStringLiteral("#202730")) : QColor(QStringLiteral("#e5e9ee")));
+    palette.setColor(QPalette::Window, canvas);
+    palette.setColor(QPalette::WindowText, text);
+    palette.setColor(QPalette::Base, surface);
+    palette.setColor(QPalette::AlternateBase, subtle);
+    palette.setColor(QPalette::Button, surface);
+    palette.setColor(QPalette::ButtonText, text);
+    palette.setColor(QPalette::Text, text);
+    palette.setColor(QPalette::PlaceholderText, muted);
+    palette.setColor(QPalette::ToolTipBase, surface);
+    palette.setColor(QPalette::ToolTipText, text);
+    palette.setColor(QPalette::Mid, line);
+    palette.setColor(QPalette::Dark, muted);
+    palette.setColor(QPalette::Light, subtle);
+    palette.setColor(QPalette::Highlight, accent);
+    palette.setColor(QPalette::HighlightedText, onAccent);
+    palette.setColor(QPalette::Link, accent);
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, disabled);
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabled);
+    palette.setColor(QPalette::Disabled, QPalette::Text, disabled);
+    palette.setColor(QPalette::Disabled, QPalette::Button, subtle);
     return palette;
 }
 
 QString styleSheetForUiTheme(UiTheme theme)
 {
-    const bool dark = theme == UiTheme::Dark;
-    const QString border = dark ? QStringLiteral("#3b4858") : QStringLiteral("#b9c5d1");
-    const QString panel = dark ? QStringLiteral("#1b222c") : QStringLiteral("#ffffff");
-    const QString control = dark ? QStringLiteral("#252e3a") : QStringLiteral("#ffffff");
-    const QString hover = dark ? QStringLiteral("#303c4b") : QStringLiteral("#e7f1fb");
-    const QString pressed = dark ? QStringLiteral("#17202a") : QStringLiteral("#d5e7f8");
-    const QString accent = dark ? QStringLiteral("#52a8ff") : QStringLiteral("#1677c8");
-    const QString text = dark ? QStringLiteral("#e8eef5") : QStringLiteral("#1d2a36");
-    const QString disabledText = dark ? QStringLiteral("#778392") : QStringLiteral("#7f8b96");
-    const QString disabledButton = dark ? QStringLiteral("#202730") : QStringLiteral("#e5e9ee");
-
-    QString styleSheet = QStringLiteral(R"(
-QMainWindow {
-    background: %1;
+    const auto palette = paletteForUiTheme(theme);
+    return QStringLiteral(R"(
+QMainWindow, QDialog {
+    background: palette(window);
+}
+QFrame[panel="true"], QGroupBox, QTabWidget::pane {
+    background: palette(base);
+    border: 1px solid palette(mid);
+    border-radius: 6px;
 }
 QGroupBox {
-    background: %2;
-    border: 1px solid %3;
-    border-radius: 8px;
     margin-top: 10px;
-    padding-top: 8px;
+    padding-top: 9px;
     font-weight: 600;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
     left: 10px;
-    padding: 0 4px;
-    color: %4;
+    padding: 0 5px;
+    color: palette(window-text);
 }
-QTabWidget::pane {
-    border: 1px solid %3;
-    border-radius: 7px;
-    background: %2;
+QTabWidget::tab-bar {
+    alignment: left;
 }
 QTabBar::tab {
-    background: %5;
-    color: %4;
-    border: 1px solid %3;
-    border-bottom: none;
-    padding: 7px 13px;
-    margin-right: 2px;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
+    color: palette(dark);
+    border: none;
+    border-bottom: 3px solid transparent;
+    background: transparent;
+    padding: 7px 11px 5px 11px;
+}
+QTabBar::tab:hover {
+    background: palette(alternate-base);
 }
 QTabBar::tab:selected {
-    background: %2;
-    color: %6;
+    color: palette(highlight);
+    border-bottom-color: palette(highlight);
+    font-weight: 600;
 }
-QPushButton, QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
-    background: %5;
-    color: %4;
-    border: 1px solid %3;
-    border-radius: 6px;
+QTabBar:focus::tab:selected {
+    background: palette(alternate-base);
+}
+QPushButton, QComboBox, QAbstractSpinBox, QLineEdit,
+QToolButton#workspaceMenu {
+    min-height: 1.35em;
+    color: palette(button-text);
+    background: palette(button);
+    border: 1px solid palette(mid);
+    border-radius: 5px;
     padding: 5px 8px;
 }
-QPushButton:hover, QComboBox:hover, QSpinBox:hover,
-QDoubleSpinBox:hover, QLineEdit:hover {
-    background: %7;
-    border-color: %6;
+QPushButton:hover, QComboBox:hover, QAbstractSpinBox:hover, QLineEdit:hover,
+QToolButton#workspaceMenu:hover {
+    border-color: palette(dark);
 }
-QPushButton:pressed {
-    background: %8;
+QPushButton:pressed, QToolButton#workspaceMenu:pressed {
+    background: palette(alternate-base);
 }
-QPushButton:disabled, QComboBox:disabled,
-QSpinBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled {
-    color: @disabledText@;
-    background: @disabledButton@;
+QPushButton:focus, QComboBox:focus, QAbstractSpinBox:focus, QLineEdit:focus,
+QToolButton#workspaceMenu:focus {
+    border: 2px solid palette(highlight);
+    padding: 4px 7px;
+}
+QPushButton[primaryAction="true"]:enabled {
+    background: palette(highlight);
+    color: palette(highlighted-text);
+    border: 1px solid palette(highlight);
+}
+QPushButton[primaryAction="true"]:enabled:hover {
+    background: %1;
+}
+QPushButton[primaryAction="true"]:enabled:pressed {
+    background: %2;
+}
+QPushButton[primaryAction="true"]:enabled:focus {
+    border: 2px solid palette(window-text);
+}
+QPushButton:disabled, QComboBox:disabled, QAbstractSpinBox:disabled,
+QLineEdit:disabled {
+    color: %3;
+    background: palette(alternate-base);
+}
+QComboBox QLineEdit, QAbstractSpinBox QLineEdit {
+    background: transparent;
+    border: none;
+    min-height: 0;
+    padding: 0;
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    border-radius: 2px;
+    background: palette(mid);
+}
+QSlider::sub-page:horizontal {
+    background: palette(highlight);
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    width: 14px;
+    margin: -6px 0;
+    background: palette(base);
+    border: 2px solid palette(highlight);
+    border-radius: 8px;
+}
+QSlider::handle:horizontal:focus, QSlider::handle:horizontal:pressed {
+    background: palette(highlight);
 }
 QPlainTextEdit, QTextEdit, QTableView, QListView {
     background: palette(base);
-    color: %4;
-    border: 1px solid %3;
-    border-radius: 6px;
-    selection-background-color: %6;
+    color: palette(text);
+    border: 1px solid palette(mid);
+    border-radius: 5px;
+    selection-background-color: palette(highlight);
+    selection-color: palette(highlighted-text);
 }
 QHeaderView::section {
-    background: %5;
-    color: %4;
+    background: palette(alternate-base);
+    color: palette(text);
     border: none;
-    border-right: 1px solid %3;
-    border-bottom: 1px solid %3;
     padding: 5px;
-}
-QProgressBar {
-    border: 1px solid %3;
-    border-radius: 5px;
-    background: palette(base);
-    text-align: center;
-}
-QProgressBar::chunk {
-    background: %6;
-    border-radius: 4px;
-}
-QScrollBar:vertical, QScrollBar:horizontal {
-    background: transparent;
-    border: none;
-    margin: 2px;
-}
-QScrollBar::handle {
-    background: %3;
-    border-radius: 4px;
-    min-height: 24px;
-    min-width: 24px;
-}
-QScrollBar::add-line, QScrollBar::sub-line {
-    width: 0;
-    height: 0;
 }
 QToolTip {
-    color: %4;
-    background: %2;
-    border: 1px solid %3;
-    padding: 5px;
-}
-QToolButton#themeToggleButton {
-    background: %5;
-    color: %4;
-    border: 1px solid %3;
-    border-radius: 15px;
-    padding: 3px;
-}
-QToolButton#themeToggleButton:hover {
-    background: %7;
-    border-color: %6;
-}
-QToolButton#themeToggleButton:pressed {
-    background: %8;
-}
-QToolButton:checked {
-    background: %6;
-    color: white;
-    border: 1px solid %6;
-}
-QToolButton[recordingChannelButton="true"] {
-    background: %5;
-    color: %4;
-    border: 1px solid %3;
-    border-radius: 6px;
-    padding: 5px;
-}
-QToolButton[recordingChannelButton="true"]:hover {
-    background: %7;
-    color: %4;
-    border-color: %6;
-}
-QToolButton[recordingChannelButton="true"]:checked {
-    background: %6;
-    color: #ffffff;
-    border-color: %6;
-}
-QToolButton[recordingChannelButton="true"]:disabled {
-    background: @disabledButton@;
-    color: @disabledText@;
-    border-color: %3;
+    color: palette(tool-tip-text);
+    background: palette(tool-tip-base);
+    border: 1px solid palette(mid);
+    padding: 4px 6px;
 }
 )")
-        .arg(dark ? QStringLiteral("#151a21") : QStringLiteral("#f3f6fa"),
-             panel,
-             border,
-             text,
-             control,
-             accent,
-             hover,
-             pressed);
-    styleSheet.replace(QStringLiteral("@disabledText@"), disabledText);
-    styleSheet.replace(QStringLiteral("@disabledButton@"), disabledButton);
-    return styleSheet;
-}
-
-QIcon bulbIconForUiTheme(UiTheme theme)
-{
-    constexpr int logicalSize = 24;
-    const bool light = theme == UiTheme::Light;
-    const QColor stroke = light ? QColor(QStringLiteral("#b56a00"))
-                                : QColor(QStringLiteral("#d5dde7"));
-    const QColor glow = QColor(QStringLiteral("#ffd54f"));
-    const auto render = [light, stroke, glow](qreal scale) {
-        QPixmap pixmap(static_cast<int>(logicalSize * scale),
-                       static_cast<int>(logicalSize * scale));
-        pixmap.setDevicePixelRatio(scale);
-        pixmap.fill(Qt::transparent);
-
-        QPainter painter(&pixmap);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setPen(QPen(stroke, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.setBrush(light ? QBrush(glow) : Qt::NoBrush);
-        painter.drawEllipse(QRectF(6.3, 3.4, 11.4, 11.4));
-        painter.drawLine(QPointF(8.7, 13.0), QPointF(10.0, 16.0));
-        painter.drawLine(QPointF(15.3, 13.0), QPointF(14.0, 16.0));
-        painter.drawLine(QPointF(10.0, 16.0), QPointF(14.0, 16.0));
-        painter.drawLine(QPointF(9.8, 18.2), QPointF(14.2, 18.2));
-        painter.drawLine(QPointF(10.7, 20.2), QPointF(13.3, 20.2));
-        if (light) {
-            painter.drawLine(QPointF(12.0, 0.8), QPointF(12.0, 2.2));
-            painter.drawLine(QPointF(3.8, 4.0), QPointF(5.0, 5.2));
-            painter.drawLine(QPointF(20.2, 4.0), QPointF(19.0, 5.2));
-            painter.drawLine(QPointF(2.0, 10.4), QPointF(4.0, 10.4));
-            painter.drawLine(QPointF(20.0, 10.4), QPointF(22.0, 10.4));
-        }
-        return pixmap;
-    };
-
-    QIcon icon;
-    icon.addPixmap(render(2.0));
-    icon.addPixmap(render(4.0));
-    return icon;
+        .arg(theme == UiTheme::Dark ? QStringLiteral("#aed4ff") : QStringLiteral("#104e95"),
+             theme == UiTheme::Dark ? QStringLiteral("#79b3f1") : QStringLiteral("#113e72"),
+             palette.color(QPalette::Disabled, QPalette::ButtonText).name());
 }
 
 } // namespace MicArray
