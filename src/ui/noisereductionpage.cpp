@@ -22,6 +22,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTabBar>
@@ -98,6 +99,7 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
 NoiseReductionPage::~NoiseReductionPage()
 {
     savePendingMonitorGain();
+    saveBeamOutlineScale();
     QMetaObject::invokeMethod(m_worker, &NoiseReductionWorker::shutdown, Qt::BlockingQueuedConnection);
     m_workerThread.quit();
     m_workerThread.wait();
@@ -123,7 +125,11 @@ void NoiseReductionPage::setDeveloperMode(bool enabled)
     m_monitorPanel->setDeveloperMode(enabled);
     if (!enabled) {
         m_nodeOrderToggle->setChecked(false);
+        if (m_beamOutlineScale->hasFocus()) {
+            m_pad->setFocus(Qt::OtherFocusReason);
+        }
     }
+    m_beamOutlineRow->setVisible(enabled);
     m_nodeControls->setVisible(enabled);
     const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
     m_nodeParameterStack->setCurrentIndex(enabled ? node + 1 : 0);
@@ -359,6 +365,35 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_pad->setMaximumHeight(205);
     coeffLabel->setBuddy(m_pad);
     coefficients->addWidget(m_pad);
+    m_beamOutlineRow = new QWidget(suppression);
+    auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
+    outlineLayout->setContentsMargins(0, 0, 0, 0);
+    auto *outlineLabel = new QLabel(tr("虚线范围"), m_beamOutlineRow);
+    m_beamOutlineScale = new QSlider(Qt::Horizontal, m_beamOutlineRow);
+    m_beamOutlineScale->setObjectName(QStringLiteral("beamOutlineScaleSlider"));
+    m_beamOutlineScale->setRange(BeamOutlineMinimumPercent, BeamOutlineMaximumPercent);
+    m_beamOutlineScale->setSingleStep(5);
+    m_beamOutlineScale->setPageStep(25);
+    m_beamOutlineScale->setMinimumHeight(30);
+    m_beamOutlineScale->setAccessibleName(tr("虚线范围（百分比）"));
+    const auto outlineHint = tr("调整视频中 A、B1、B2 的虚线显示大小。100% 对应 2 kHz 半功率范围。");
+    m_beamOutlineScale->setToolTip(outlineHint);
+    m_beamOutlineScale->setAccessibleDescription(outlineHint);
+    m_beamOutlineScale->installEventFilter(this);
+    outlineLabel->setBuddy(m_beamOutlineScale);
+    auto *outlineValue = new QLabel(m_beamOutlineRow);
+    outlineValue->setObjectName(QStringLiteral("beamOutlineScaleValue"));
+    outlineValue->setMinimumWidth(outlineValue->fontMetrics().horizontalAdvance(QStringLiteral("200%")));
+    outlineValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    outlineLayout->addWidget(outlineLabel);
+    outlineLayout->addWidget(m_beamOutlineScale, 1);
+    outlineLayout->addWidget(outlineValue);
+    coefficients->addWidget(m_beamOutlineRow);
+    connect(m_beamOutlineScale, &QSlider::valueChanged, this, [this, outlineValue](int percent) {
+        outlineValue->setText(tr("%1%").arg(percent));
+        m_videoView->setBeamOutlineScalePercent(percent);
+    });
+    m_beamOutlineScale->setValue(BeamOutlineDefaultPercent);
     m_nodeParameterStack->addWidget(suppression);
     layout->addWidget(m_nodeParameterStack);
     auto *bandPassGroup =
@@ -570,6 +605,7 @@ void NoiseReductionPage::restoreSettings()
     m_settings.firstPlotSource = m_settings.monitorSource;
     m_settings.secondPlotSource = m_settings.monitorSource;
     m_pad->setCoefficients(m_settings.dualB1SuppressionCoefficient, m_settings.dualB2SuppressionCoefficient);
+    m_beamOutlineScale->setValue(m_settings.beamOutlineScalePercent);
     refreshCoefficients();
     refreshDirectionMarkers();
     m_monitorPanel->restore(m_settings);
@@ -617,6 +653,12 @@ void NoiseReductionPage::restoreSettings()
 
 void NoiseReductionPage::connectUi()
 {
+    connect(m_beamOutlineScale, &QSlider::valueChanged, this, [this] {
+        if (!m_beamOutlineScale->isSliderDown()) {
+            saveBeamOutlineScale();
+        }
+    });
+    connect(m_beamOutlineScale, &QSlider::sliderReleased, this, &NoiseReductionPage::saveBeamOutlineScale);
     auto settingsChanged = [this] { applyDeveloperSettings(); };
     connect(m_monitorPanel, &MonitorOutputPanel::gainChanged, this, [this](double gainDb) {
         m_settings.monitorGainDb = gainDb;
@@ -806,6 +848,18 @@ void NoiseReductionPage::savePendingMonitorGain()
     m_monitorGainDirty = false;
 }
 
+void NoiseReductionPage::saveBeamOutlineScale()
+{
+    const int percent = m_beamOutlineScale->value();
+    if (m_settings.beamOutlineScalePercent == percent) {
+        return;
+    }
+    m_settings.beamOutlineScalePercent = percent;
+    if (m_settingsStore) {
+        m_settingsStore->saveBeamOutlineScalePercent(percent);
+    }
+}
+
 void NoiseReductionPage::configure(bool persist)
 {
     emit configureWorkerRequested(m_settings, AudioFrameDecoder::DefaultSampleRate);
@@ -831,6 +885,9 @@ bool NoiseReductionPage::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_connectionSlot && event->type() == QEvent::LayoutRequest) {
         m_leftPanes->refreshDefaultSizes();
+    } else if (watched == m_beamOutlineScale && event->type() == QEvent::Hide
+               && m_beamOutlineScale->isSliderDown()) {
+        m_beamOutlineScale->setSliderDown(false);
     } else if (watched != m_connectionSlot && event->type() == QEvent::Wheel) {
         event->ignore();
         return true;

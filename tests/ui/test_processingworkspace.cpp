@@ -19,11 +19,14 @@
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSlider>
+#include <QStyleOptionSlider>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QWheelEvent>
 #include <QtMath>
 #include <QtTest>
+
+#include <array>
 
 using namespace MicArray;
 
@@ -174,6 +177,15 @@ private slots:
         QVERIFY(traceNear(rotated, pixel(11.02, 0), green));
         QVERIFY(traceNear(rotated, pixel(0, -14.85), green));
         QVERIFY(traceNear(rotated, pixel(26.76, 0), magenta));
+        // Scale the direction-cosine offset before applying camera roll and perspective.
+        view.setBeamOutlineScalePercent(200);
+        const auto expanded = render();
+        QVERIFY(traceNear(expanded, pixel(22.48, 0), green));
+        QVERIFY(!traceNear(expanded, pixel(11.02, 0), green));
+        view.setBeamOutlineScalePercent(50);
+        QVERIFY(traceNear(render(), pixel(5.49, 0), green));
+        view.setBeamOutlineScalePercent(100);
+        QVERIFY(traceNear(render(), pixel(11.02, 0), green));
         view.setCalibrationMode(true);
         QVERIFY(!traceNear(render(), pixel(11.02, 0), green));
         view.setCalibrationMode(false);
@@ -556,6 +568,138 @@ private slots:
         const auto saved = AppSettings(ini).noiseReduction();
         QCOMPARE(saved.dualB1SuppressionCoefficient, 5.25);
         QCOMPARE(saved.dualB2SuppressionCoefficient, 5.0);
+    }
+
+    void developerBeamSliderPreviewsAllThreeOutlinesAndRestoresTheDisplay()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(QStringLiteral("beam.ini"));
+        const auto savedPercent = [&path] {
+            return QSettings(path, QSettings::IniFormat)
+                .value(QStringLiteral("noiseReduction/beamOutlineScalePercent"), 100).toInt();
+        };
+        QImage frame(640, 360, QImage::Format_RGB32);
+        frame.fill(Qt::black);
+        const auto outlineDepths = [](NoiseReductionVideoWidget *view) {
+            QImage image(view->size(), QImage::Format_RGB32);
+            view->render(&image);
+            const QRect area = view->videoRect().toAlignedRect().intersected(image.rect());
+            const std::array<QColor, 3> colors {QColor(70, 225, 125), QColor(255, 165, 55), QColor(225, 75, 205)};
+            std::array<int, 3> depths {};
+            // Sample below the marker handles, from the outside toward each dashed arc.
+            for (int y = area.bottom(); y > area.center().y() + 16; --y) {
+                for (int x = area.left(); x <= area.right(); ++x) {
+                    const QColor pixel = image.pixelColor(x, y);
+                    for (size_t i = 0; i < colors.size(); ++i) {
+                        if (depths[i] == 0 && qAbs(pixel.red() - colors[i].red()) < 38
+                            && qAbs(pixel.green() - colors[i].green()) < 38
+                            && qAbs(pixel.blue() - colors[i].blue()) < 38) {
+                            depths[i] = qRound(1000.0 * (y - area.center().y()) / area.height());
+                        }
+                    }
+                }
+                if (depths[0] && depths[1] && depths[2]) {
+                    break;
+                }
+            }
+            return depths;
+        };
+        std::array<int, 3> savedDepths;
+        {
+            AppSettings settings(path);
+            NoiseReductionPage workspace(&settings);
+            workspace.resize(1100, 720);
+            workspace.show();
+            workspace.setVideoFrame(frame, 0, 0);
+            auto *slider = workspace.findChild<QSlider *>(QStringLiteral("beamOutlineScaleSlider"));
+            auto *label = workspace.findChild<QLabel *>(QStringLiteral("beamOutlineScaleValue"));
+            auto *view = workspace.findChild<NoiseReductionVideoWidget *>();
+            auto *localization = workspace.findChild<LiveLocalizationPage *>();
+            auto *nodes = workspace.findChild<ProcessingNodeListWidget *>();
+            QVERIFY(slider && label && view && localization && nodes);
+            QVERIFY(!slider->isVisible() && !label->isVisible());
+            workspace.setDeveloperMode(true);
+            nodes->setCurrentRow(1);
+            QVERIFY(!slider->isVisible());
+            nodes->setCurrentRow(0);
+            QCoreApplication::processEvents();
+            QVERIFY(slider->isVisible() && label->isVisible());
+            QCOMPARE(slider->orientation(), Qt::Horizontal);
+            QCOMPARE(slider->minimum(), 50);
+            QCOMPARE(slider->maximum(), 200);
+            QCOMPARE(slider->value(), 100);
+            QVERIFY(label->text().contains(QStringLiteral("100%")));
+            const auto baseline = outlineDepths(view);
+            QSignalSpy noiseConfiguration(&workspace, &NoiseReductionPage::configureWorkerRequested);
+            QSignalSpy locationConfiguration(localization, &LiveLocalizationPage::configureWorkerRequested);
+
+            QStyleOptionSlider option;
+            option.initFrom(slider);
+            option.orientation = Qt::Horizontal;
+            option.minimum = slider->minimum();
+            option.maximum = slider->maximum();
+            option.sliderValue = option.sliderPosition = slider->value();
+            const QPoint start = slider->style()->subControlRect(
+                QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, slider).center();
+            const QPoint end((start.x() + slider->width()) / 2, start.y());
+            QTest::mousePress(slider, Qt::LeftButton, {}, start);
+            QVERIFY(slider->isSliderDown());
+            QTest::mouseMove(slider, end);
+            QTRY_VERIFY(slider->value() > 125);
+            const int preview = slider->value();
+            QVERIFY(label->text().contains(QString::number(preview) + QLatin1Char('%')));
+            const auto enlarged = outlineDepths(view);
+            for (size_t i = 0; i < baseline.size(); ++i) {
+                QVERIFY(baseline[i] > 0 && enlarged[i] > baseline[i] + 10);
+            }
+            QCOMPARE(savedPercent(), 100);
+            QTest::mouseRelease(slider, Qt::LeftButton, {}, end);
+            QCOMPARE(savedPercent(), preview);
+            QTest::keyClick(slider, Qt::Key_End);
+            QCOMPARE(slider->value(), 200);
+            QTest::keyClick(slider, Qt::Key_Home);
+            QCOMPARE(slider->value(), 50);
+            QTest::keyClick(slider, Qt::Key_Right);
+            QCOMPARE(slider->value(), 55);
+            QTest::keyClick(slider, Qt::Key_PageUp);
+            QCOMPARE(slider->value(), 80);
+            QWheelEvent wheel(QPointF(), QPointF(), {}, QPoint(0, -120), {}, {}, Qt::ScrollUpdate, false);
+            QApplication::sendEvent(slider, &wheel);
+            QCOMPARE(slider->value(), 80);
+            QCOMPARE(savedPercent(), 80);
+            QTest::keyClick(slider, Qt::Key_Home);
+            QCOMPARE(savedPercent(), 50);
+            const auto reduced = outlineDepths(view);
+            for (size_t i = 0; i < baseline.size(); ++i) {
+                QVERIFY(reduced[i] > 0 && reduced[i] < baseline[i] - 5);
+            }
+            QVERIFY(noiseConfiguration.isEmpty() && locationConfiguration.isEmpty());
+            workspace.setDeveloperMode(false);
+            QVERIFY(!slider->isVisible() && !label->isVisible());
+            QCoreApplication::processEvents();
+            savedDepths = outlineDepths(view);
+            for (size_t i = 0; i < reduced.size(); ++i) {
+                QVERIFY(qAbs(savedDepths[i] - reduced[i]) <= 4);
+            }
+        }
+        AppSettings reopened(path);
+        NoiseReductionPage workspace(&reopened);
+        workspace.resize(1100, 720);
+        workspace.show();
+        workspace.setVideoFrame(frame, 0, 0);
+        QCoreApplication::processEvents();
+        auto *view = workspace.findChild<NoiseReductionVideoWidget *>();
+        auto *slider = workspace.findChild<QSlider *>(QStringLiteral("beamOutlineScaleSlider"));
+        QVERIFY(view && slider && !slider->isVisible());
+        QCOMPARE(slider->value(), 50);
+        const auto restored = outlineDepths(view);
+        for (size_t i = 0; i < restored.size(); ++i) {
+            QVERIFY(qAbs(restored[i] - savedDepths[i]) <= 4);
+        }
+        workspace.setDeveloperMode(true);
+        auto *label = workspace.findChild<QLabel *>(QStringLiteral("beamOutlineScaleValue"));
+        QVERIFY(label && label->isVisible() && label->text().contains(QStringLiteral("50%")));
     }
 
     void developerControlsAndCameraShareOneView()

@@ -33,6 +33,7 @@ public:
                              const ContinuousDirectionTarget &suppressionB1,
                              const ContinuousDirectionTarget &suppressionB2);
     void setCurrentSelection(NoiseDirectionSelection selection);
+    void setBeamOutlineScalePercent(int percent);
     void setMarkersVisible(bool visible);
     bool markersVisible() const { return m_markersVisible; }
     void setProjectionMode(NoiseDirectionProjectionMode mode);
@@ -60,6 +61,7 @@ protected:
     void paintEvent(QPaintEvent *event) override;
 
 private:
+    void updateMarkerHint();
     ProjectionResult project(const SoundSourceDirection &direction) const;
     QPainterPath beamOutline(const ContinuousDirectionTarget &target) const;
     std::optional<QPointF> targetPoint(
@@ -82,6 +84,7 @@ private:
     ContinuousDirectionTarget m_suppressionB1;
     ContinuousDirectionTarget m_suppressionB2;
     std::array<QPainterPath, 3> m_beamOutlines;
+    int m_beamOutlineScalePercent = BeamOutlineDefaultPercent;
     bool m_beamOutlinesDirty = true;
     NoiseDirectionSelection m_selection =
         NoiseDirectionSelection::EnhancedA;

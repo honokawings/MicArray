@@ -464,6 +464,12 @@ double sanitizedMonitorGainDb(double gainDb)
     return gainDb >= -60.0 && gainDb <= 48.0 ? gainDb : 0.0;
 }
 
+int sanitizedBeamOutlineScalePercent(int percent)
+{
+    return percent >= BeamOutlineMinimumPercent && percent <= BeamOutlineMaximumPercent
+        ? percent : BeamOutlineDefaultPercent;
+}
+
 NoiseReductionSettings sanitizeNoiseReductionSettings(
     NoiseReductionSettings value)
 {
@@ -503,6 +509,7 @@ NoiseReductionSettings sanitizeNoiseReductionSettings(
         value.secondPlotSource = defaults.secondPlotSource;
     }
     value.monitorGainDb = sanitizedMonitorGainDb(value.monitorGainDb);
+    value.beamOutlineScalePercent = sanitizedBeamOutlineScalePercent(value.beamOutlineScalePercent);
     if (value.monitorBufferMilliseconds < 50
         || value.monitorBufferMilliseconds > 1000) {
         value.monitorBufferMilliseconds = defaults.monitorBufferMilliseconds;
@@ -1090,6 +1097,8 @@ NoiseReductionSettings AppSettings::noiseReduction() const
     value.showMarkers =
         m_settings->value(group + QStringLiteral("showMarkers"),
                           defaults.showMarkers).toBool();
+    readIntegerSetting(m_settings->value(group + QStringLiteral("beamOutlineScalePercent")),
+                       &value.beamOutlineScalePercent);
     value.bandPass.enabled =
         m_settings->value(group + QStringLiteral("bandPassEnabled"),
                           defaults.bandPass.enabled).toBool();
@@ -1510,6 +1519,12 @@ void AppSettings::saveMonitorGainDb(double gainDb)
     m_settings->setValue(QStringLiteral("noiseReduction/monitorGainDb"), sanitizedMonitorGainDb(gainDb));
 }
 
+void AppSettings::saveBeamOutlineScalePercent(int percent)
+{
+    m_settings->setValue(QStringLiteral("noiseReduction/beamOutlineScalePercent"),
+                         sanitizedBeamOutlineScalePercent(percent));
+}
+
 void AppSettings::saveNoiseReduction(
     const NoiseReductionSettings &settingsValue)
 {
@@ -1545,6 +1560,7 @@ void AppSettings::saveNoiseReduction(
                          noiseSourceKey(value.secondPlotSource));
     m_settings->setValue(group + QStringLiteral("showMarkers"),
                          value.showMarkers);
+    saveBeamOutlineScalePercent(value.beamOutlineScalePercent);
     m_settings->setValue(group + QStringLiteral("bandPassEnabled"),
                          value.bandPass.enabled);
     m_settings->setValue(group + QStringLiteral("bandPassPreset"),

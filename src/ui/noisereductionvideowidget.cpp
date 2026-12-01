@@ -113,12 +113,30 @@ void NoiseReductionVideoWidget::setCurrentSelection(
     update();
 }
 
+void NoiseReductionVideoWidget::setBeamOutlineScalePercent(int percent)
+{
+    const int scale = std::clamp(percent, BeamOutlineMinimumPercent, BeamOutlineMaximumPercent);
+    if (scale == m_beamOutlineScalePercent) {
+        return;
+    }
+    m_beamOutlineScalePercent = scale;
+    m_beamOutlinesDirty = true;
+    updateMarkerHint();
+    update();
+}
+
+void NoiseReductionVideoWidget::updateMarkerHint()
+{
+    setPreviewInteractionHint(m_markersVisible
+        ? tr("虚线显示比例 %1%（100% 对应 2 kHz 半功率范围）。拖动标记或点击视频设置方向，方向键微调，Shift 加速，Home 回到中心。")
+              .arg(m_beamOutlineScalePercent)
+        : QString());
+}
+
 void NoiseReductionVideoWidget::setMarkersVisible(bool visible)
 {
     m_markersVisible = visible;
-    setPreviewInteractionHint(visible
-        ? QStringLiteral("虚线为 2 kHz 参考拾音范围（−3 dB）。拖动标记或点击视频设置方向，方向键微调，Shift 加速，Home 回到中心。")
-        : QString());
+    updateMarkerHint();
     if (!visible && m_dragSelection) {
         m_dragSelection.reset();
         if (m_dragMoved) {
@@ -313,10 +331,11 @@ QPainterPath NoiseReductionVideoWidget::beamOutline(const ContinuousDirectionTar
 {
     QPainterPath path;
     const auto center = directionFromAngles(target.azimuthDegrees, target.elevationDegrees);
+    const double scale = m_beamOutlineScalePercent / 100.0;
     std::optional<QPointF> previous;
     for (const QPointF &offset : referenceBeamHalfPowerOffsets()) {
-        const double x = center.x() + offset.x();
-        const double y = center.y() + offset.y();
+        const double x = center.x() + scale * offset.x();
+        const double y = center.y() + scale * offset.y();
         const double zSquared = 1.0 - x * x - y * y;
         if (zSquared < 0.0) {
             previous.reset();

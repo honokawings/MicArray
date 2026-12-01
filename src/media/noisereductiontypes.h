@@ -117,6 +117,10 @@ struct DirectionControlMapping {
     bool operator==(const DirectionControlMapping &) const = default;
 };
 
+inline constexpr int BeamOutlineMinimumPercent = 50;
+inline constexpr int BeamOutlineMaximumPercent = 200;
+inline constexpr int BeamOutlineDefaultPercent = 100;
+
 struct NoiseReductionSettings {
     bool enabled = false;
     NoiseReductionInputMode inputMode =
@@ -145,6 +149,7 @@ struct NoiseReductionSettings {
     int controlTabIndex = 0;
     int selectedDataFlowNode = -1;
     bool showMarkers = true;
+    int beamOutlineScalePercent = BeamOutlineDefaultPercent;
     ContinuousDirectionTarget enhancedA;
     ContinuousDirectionTarget suppressionB1;
     ContinuousDirectionTarget suppressionB2;

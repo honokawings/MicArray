@@ -53,6 +53,7 @@ private slots:
     void retainsExplicitMonitorSourceFromExistingSettings();
     void persistsNoiseReductionInputSettings();
     void persistsNoiseReductionSettings();
+    void persistsBeamOutlineScaleIndependently();
     void migratesLegacyNoiseDirectionCodesToContinuousAngles();
     void invalidNoiseReductionFieldsFallBackIndependently();
     void invalidMonitorBufferMillisecondsFallsBackIndependently();
@@ -826,6 +827,7 @@ void AppTest::persistsNoiseReductionSettings()
         static_cast<int>(
             NoisePostProcessingNode::AutomaticGainControl);
     expected.showMarkers = false;
+    expected.beamOutlineScalePercent = 145;
     expected.enhancedA = {11.2, -7.4};
     expected.suppressionB1 = {-38.8, 12.6};
     expected.suppressionB2 = {74.9, -29.3};
@@ -841,6 +843,38 @@ void AppTest::persistsNoiseReductionSettings()
         settings.saveNoiseReduction(expected);
     }
     QCOMPARE(AppSettings(path).noiseReduction(), expected);
+}
+
+void AppTest::persistsBeamOutlineScaleIndependently()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("settings.ini"));
+    const QString scaleKey = QStringLiteral("noiseReduction/beamOutlineScalePercent");
+    const QString gainKey = QStringLiteral("noiseReduction/monitorGainDb");
+    {
+        QSettings legacy(path, QSettings::IniFormat);
+        legacy.setValue(gainKey, -4.5);
+    }
+    QCOMPARE(AppSettings(path).noiseReduction().beamOutlineScalePercent, 100);
+    for (int percent : {50, 125, 200}) {
+        AppSettings(path).saveBeamOutlineScalePercent(percent);
+        const auto restored = AppSettings(path).noiseReduction();
+        QCOMPARE(restored.beamOutlineScalePercent, percent);
+        QCOMPARE(restored.monitorGainDb, -4.5);
+        QSettings raw(path, QSettings::IniFormat);
+        QCOMPARE(raw.value(scaleKey).toInt(), percent);
+        raw.beginGroup(QStringLiteral("noiseReduction"));
+        QCOMPARE(raw.allKeys().size(), 2);
+    }
+    for (const QVariant &invalid : QVariantList{49, 201, QStringLiteral("bad"), 62.5}) {
+        QSettings(path, QSettings::IniFormat).setValue(scaleKey, invalid);
+        const auto restored = AppSettings(path).noiseReduction();
+        QCOMPARE(restored.beamOutlineScalePercent, 100);
+        QCOMPARE(restored.monitorGainDb, -4.5);
+    }
+    AppSettings(path).saveBeamOutlineScalePercent(0);
+    QCOMPARE(QSettings(path, QSettings::IniFormat).value(scaleKey).toInt(), 100);
 }
 
 void AppTest::usesNoiseReductionProcessingDefaults()

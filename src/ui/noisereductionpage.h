@@ -11,6 +11,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
+class QSlider;
 class QSpinBox;
 class QStackedWidget;
 class QTabWidget;
@@ -70,6 +71,7 @@ private:
     void applyDeveloperSettings();
     void configure(bool persist = true);
     void savePendingMonitorGain();
+    void saveBeamOutlineScale();
     void advanceStreamGeneration();
     void moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished);
     void refreshNodeSummaries();
@@ -100,6 +102,8 @@ private:
     PowerSpectrumWidget *m_spectrum = nullptr;
     CoefficientPad *m_pad = nullptr;
     QLabel *m_coefficientValues = nullptr;
+    QWidget *m_beamOutlineRow = nullptr;
+    QSlider *m_beamOutlineScale = nullptr;
     QComboBox *m_directionSelectionCombo = nullptr;
     QCheckBox *m_bandPassEnabledCheck = nullptr;
     QComboBox *m_bandPassPresetCombo = nullptr;
