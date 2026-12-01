@@ -604,6 +604,8 @@ private slots:
     void workerDisablesLocalizationForPartialRecording();
     void workerShutsDownCleanlyInDedicatedThread();
     void liveWorkerAccumulatesRealtimeFrames();
+    void liveWorkerRequiresContiguousAudioAfterQueueOverflow();
+    void liveWorkerAppliesDisabledSettingsOnNextStart();
     void liveWorkerSchedulesCompleteGridPasses_data();
     void liveWorkerSchedulesCompleteGridPasses();
     void liveWorkerSpatialGridMatchesRefinedPeakAfterDirectionChange();
@@ -2595,6 +2597,63 @@ void AudioAnalysisTest::liveWorkerAccumulatesRealtimeFrames()
             return std::isfinite(value)
                 && value >= 0.0f && value <= 1.0f;
         }));
+}
+
+void AudioAnalysisTest::liveWorkerRequiresContiguousAudioAfterQueueOverflow()
+{
+    LiveLocalizationWorker worker;
+    LiveLocalizationSettings settings;
+    settings.windowSamples = 2048;
+    worker.configure(settings);
+    worker.setSpatialGrid(fieldOfViewGrid(16, 9), 1);
+    worker.setActive(true);
+    QSignalSpy located(&worker, &LiveLocalizationWorker::localizationReady);
+
+    const auto first = syntheticPlaneWave(-24.0, 4.0);
+    const auto next = syntheticPlaneWave(22.0, -8.0);
+    for (int frame = 0; frame < 10; ++frame) {
+        worker.pushAdjustedFrame(syntheticPayload(first, frame), 0, frame * 4167);
+    }
+    worker.discardIncompleteWindow();
+    for (int frame = 0; frame < 10; ++frame) {
+        worker.pushAdjustedFrame(syntheticPayload(next, frame), 1, frame * 4167);
+    }
+    QCOMPARE(located.count(), 0);
+    worker.pushAdjustedFrame(syntheticPayload(next, 10), 1, 41670);
+    QCOMPARE(located.count(), 1);
+    const auto result = qvariant_cast<LiveLocalizationResult>(located.first().first());
+    QCOMPARE(result.directions.size(), 1);
+    QVERIFY(std::abs(result.directions.first().azimuthDegrees - 22.0) < 6.0);
+}
+
+void AudioAnalysisTest::liveWorkerAppliesDisabledSettingsOnNextStart()
+{
+    LiveLocalizationWorker worker;
+    QSignalSpy built(&worker, &LiveLocalizationWorker::spatialResponseSupported);
+    LiveLocalizationSettings settings;
+    worker.configure(settings);
+    worker.setActive(true);
+    QCOMPARE(built.size(), 1);
+
+    settings.enabled = false;
+    worker.configure(settings);
+    worker.setActive(true);
+    settings.neuralPeakEnhancementEnabled = !settings.neuralPeakEnhancementEnabled;
+    settings.windowSamples = 4096;
+    worker.configure(settings);
+    settings.enabled = true;
+    worker.configure(settings);
+    QCOMPARE(built.size(), 1);
+    worker.setActive(true);
+    QCOMPARE(built.size(), 2);
+    QSignalSpy located(&worker, &LiveLocalizationWorker::localizationReady);
+    const QByteArray silence(AudioFrameDecoder::FramePayloadBytes, '\0');
+    for (int frame = 0; frame < 20; ++frame) {
+        worker.pushAdjustedFrame(silence, 0, frame * 4167);
+    }
+    QCOMPARE(located.size(), 0);
+    worker.pushAdjustedFrame(silence, 0, 83340);
+    QCOMPARE(located.size(), 1);
 }
 
 void AudioAnalysisTest::liveWorkerSchedulesCompleteGridPasses_data()

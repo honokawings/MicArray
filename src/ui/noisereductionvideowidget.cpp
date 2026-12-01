@@ -1,5 +1,6 @@
 #include "ui/noisereductionvideowidget.h"
 
+#include "analysis/arraygeometry.h"
 #include "analysis/directionprojection.h"
 
 #include <QApplication>
@@ -9,9 +10,56 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 
 namespace MicArray {
+namespace {
+
+// Clip in normalized video coordinates before stroking dashes near the camera horizon.
+bool clipToAxis(double start, double delta, double &enter, double &leave)
+{
+    if (qFuzzyIsNull(delta)) {
+        return start >= 0.0 && start <= 1.0;
+    }
+    const double a = -start / delta;
+    const double b = (1.0 - start) / delta;
+    enter = std::max(enter, std::min(a, b));
+    leave = std::min(leave, std::max(a, b));
+    return enter <= leave;
+}
+
+void appendVisibleSegment(QPainterPath &path, const QPointF &start, const QPointF &end)
+{
+    const QPointF delta = end - start;
+    double enter = 0.0;
+    double leave = 1.0;
+    if (!clipToAxis(start.x(), delta.x(), enter, leave)
+        || !clipToAxis(start.y(), delta.y(), enter, leave)) {
+        return;
+    }
+    const QPointF first = enter == 0.0 ? start : start + enter * delta;
+    if (path.isEmpty() || path.currentPosition() != first) {
+        path.moveTo(first);
+    }
+    path.lineTo(leave == 1.0 ? end : start + leave * delta);
+}
+
+void drawBeamOutline(QPainter &painter, const QPainterPath &path, const QColor &color)
+{
+    // Match dash lengths in pixels for both strokes, including the contrasting rim.
+    QPen rim(QColor(14, 21, 30, 200), 3.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    rim.setDashPattern({6.0 / rim.widthF(), 6.0 / rim.widthF()});
+    QPen line(color, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    line.setDashPattern({6.0 / line.widthF(), 6.0 / line.widthF()});
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(rim);
+    painter.drawPath(path);
+    painter.setPen(line);
+    painter.drawPath(path);
+}
+
+} // namespace
 
 NoiseReductionVideoWidget::NoiseReductionVideoWidget(QWidget *parent)
     : LiveLocalizationView(parent)
@@ -27,7 +75,11 @@ void NoiseReductionVideoWidget::setCameraView(
     const CameraViewSettings &camera)
 {
     LiveLocalizationView::setCameraView(camera);
+    if (m_camera == camera) {
+        return;
+    }
     m_camera = camera;
+    m_beamOutlinesDirty = true;
     update();
 }
 
@@ -43,9 +95,14 @@ void NoiseReductionVideoWidget::setDirectionTargets(
     const ContinuousDirectionTarget &suppressionB1,
     const ContinuousDirectionTarget &suppressionB2)
 {
+    if (m_enhancedA == enhancedA && m_suppressionB1 == suppressionB1
+        && m_suppressionB2 == suppressionB2) {
+        return;
+    }
     m_enhancedA = enhancedA;
     m_suppressionB1 = suppressionB1;
     m_suppressionB2 = suppressionB2;
+    m_beamOutlinesDirty = true;
     update();
 }
 
@@ -60,7 +117,7 @@ void NoiseReductionVideoWidget::setMarkersVisible(bool visible)
 {
     m_markersVisible = visible;
     setPreviewInteractionHint(visible
-        ? QStringLiteral("拖动标记或点击视频设置方向。方向键微调，Shift 加速，Home 将当前标记移回画面中心。")
+        ? QStringLiteral("虚线为 2 kHz 参考拾音范围（−3 dB）。拖动标记或点击视频设置方向，方向键微调，Shift 加速，Home 回到中心。")
         : QString());
     if (!visible && m_dragSelection) {
         m_dragSelection.reset();
@@ -74,7 +131,11 @@ void NoiseReductionVideoWidget::setMarkersVisible(bool visible)
 void NoiseReductionVideoWidget::setProjectionMode(
     NoiseDirectionProjectionMode mode)
 {
+    if (m_projectionMode == mode) {
+        return;
+    }
     m_projectionMode = mode;
+    m_beamOutlinesDirty = true;
     update();
 }
 
@@ -207,12 +268,72 @@ void NoiseReductionVideoWidget::paintEvent(QPaintEvent *event)
     }
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
-    drawTarget(painter, QStringLiteral("A"), QColor(70, 225, 125),
-               m_enhancedA, NoiseDirectionSelection::EnhancedA);
-    drawTarget(painter, QStringLiteral("B1"), QColor(255, 165, 55),
-               m_suppressionB1, NoiseDirectionSelection::SuppressionB1);
-    drawTarget(painter, QStringLiteral("B2"), QColor(225, 75, 205),
-               m_suppressionB2, NoiseDirectionSelection::SuppressionB2);
+    painter.setClipRect(target);
+    struct Marker {
+        QString name;
+        QColor color;
+        const ContinuousDirectionTarget &direction;
+        NoiseDirectionSelection selection;
+    };
+    const std::array<Marker, 3> markers {{
+        {QStringLiteral("A"), QColor(70, 225, 125), m_enhancedA, NoiseDirectionSelection::EnhancedA},
+        {QStringLiteral("B1"), QColor(255, 165, 55), m_suppressionB1, NoiseDirectionSelection::SuppressionB1},
+        {QStringLiteral("B2"), QColor(225, 75, 205), m_suppressionB2, NoiseDirectionSelection::SuppressionB2}
+    }};
+    std::array<size_t, 3> order{0, 1, 2};
+    const auto selected = std::find_if(order.begin(), order.end(), [&](size_t i) {
+        return markers[i].selection == m_selection;
+    });
+    if (selected != order.end()) {
+        std::rotate(selected, selected + 1, order.end());
+    }
+    QTransform toVideo;
+    toVideo.translate(target.left(), target.top());
+    toVideo.scale(target.width(), target.height());
+    for (size_t i : order) {
+        if (m_beamOutlinesDirty) {
+            m_beamOutlines[i] = beamOutline(markers[i].direction);
+        }
+        drawBeamOutline(painter, toVideo.map(m_beamOutlines[i]), markers[i].color);
+    }
+    m_beamOutlinesDirty = false;
+    for (size_t i : order) {
+        const auto &marker = markers[i];
+        drawTarget(painter, marker.name, marker.color, marker.direction, marker.selection);
+    }
+}
+
+ProjectionResult NoiseReductionVideoWidget::project(const SoundSourceDirection &direction) const
+{
+    return m_projectionMode == NoiseDirectionProjectionMode::CalibratedPinhole
+        ? projectDirection(direction, m_camera) : projectDirectionAngular(direction, m_camera);
+}
+
+QPainterPath NoiseReductionVideoWidget::beamOutline(const ContinuousDirectionTarget &target) const
+{
+    QPainterPath path;
+    const auto center = directionFromAngles(target.azimuthDegrees, target.elevationDegrees);
+    std::optional<QPointF> previous;
+    for (const QPointF &offset : referenceBeamHalfPowerOffsets()) {
+        const double x = center.x() + offset.x();
+        const double y = center.y() + offset.y();
+        const double zSquared = 1.0 - x * x - y * y;
+        if (zSquared < 0.0) {
+            previous.reset();
+            continue;
+        }
+        const double z = std::copysign(std::sqrt(zSquared), center.z());
+        const auto projected = project(anglesFromDirection(QVector3D(x, y, z)));
+        if (!projected.valid || !projected.inFront) {
+            previous.reset();
+            continue;
+        }
+        if (previous) {
+            appendVisibleSegment(path, *previous, projected.normalizedPoint);
+        }
+        previous = projected.normalizedPoint;
+    }
+    return path;
 }
 
 std::optional<QPointF> NoiseReductionVideoWidget::targetPoint(
@@ -225,11 +346,7 @@ std::optional<QPointF> NoiseReductionVideoWidget::targetPoint(
     SoundSourceDirection direction;
     direction.azimuthDegrees = target.azimuthDegrees;
     direction.elevationDegrees = target.elevationDegrees;
-    const ProjectionResult projected =
-        m_projectionMode
-                == NoiseDirectionProjectionMode::CalibratedPinhole
-            ? projectDirection(direction, m_camera)
-            : projectDirectionAngular(direction, m_camera);
+    const ProjectionResult projected = project(direction);
     if (!projected.valid || !projected.inFront) {
         return std::nullopt;
     }
@@ -311,8 +428,11 @@ void NoiseReductionVideoWidget::drawTarget(
     painter.setPen(QPen(color, 2));
     painter.drawLine(point + QPointF(-14, 0), point + QPointF(14, 0));
     painter.drawLine(point + QPointF(0, -14), point + QPointF(0, 14));
-    const QRectF bounds = QRectF(rect()).adjusted(2, 2, -2, -2);
+    const QRectF bounds = videoRect().adjusted(2, 2, -2, -2);
     const QSizeF labelSize = painter.fontMetrics().size(Qt::TextSingleLine, name) + QSize(12, 4);
+    if (bounds.width() < labelSize.width() || bounds.height() < labelSize.height()) {
+        return;
+    }
     QRectF label(QPointF(point.x() + 11, point.y() - labelSize.height() - 7), labelSize);
     if (label.right() > bounds.right()) {
         label.moveRight(point.x() - 11);

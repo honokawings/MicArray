@@ -30,7 +30,6 @@ LiveLocalizationWorker::LiveLocalizationWorker(QObject *parent)
     qRegisterMetaType<VideoCalibrationSample>("MicArray::VideoCalibrationSample");
     registerBuiltInSoundSourceLocators(&m_registry);
     m_channels.resize(AudioFrameDecoder::ChannelCount);
-    rebuildLocator();
 }
 
 void LiveLocalizationWorker::configure(const LiveLocalizationSettings &settings)
@@ -50,7 +49,11 @@ void LiveLocalizationWorker::configure(const LiveLocalizationSettings &settings)
         || settings.neuralPeakEnhancementStrength
             != m_settings.neuralPeakEnhancementStrength;
     m_settings = settings;
-    if (locatorChanged || m_locator == nullptr) {
+    if (!m_settings.enabled) {
+        setActive(false);
+        return;
+    }
+    if (m_active && (locatorChanged || m_locator == nullptr)) {
         rebuildLocator();
     }
     if (locatorChanged || updateIntervalChanged) {
@@ -60,6 +63,7 @@ void LiveLocalizationWorker::configure(const LiveLocalizationSettings &settings)
 
 void LiveLocalizationWorker::setActive(bool active)
 {
+    active = active && m_settings.enabled;
     if (m_active == active) {
         return;
     }
@@ -72,8 +76,8 @@ void LiveLocalizationWorker::setActive(bool active)
     } else if (!m_locator) {
         rebuildLocator();
     }
-    emit statusChanged(active ? QStringLiteral("正在积累实时阵列音频")
-                              : QStringLiteral("实时定位已暂停"));
+    emit statusChanged(active ? QStringLiteral("正在积累阵列音频")
+                              : QStringLiteral("声源定位已暂停"));
 }
 
 void LiveLocalizationWorker::setSpatialGrid(const SpatialResponseGrid &grid,
@@ -98,7 +102,7 @@ void LiveLocalizationWorker::pushAdjustedFrame(const QByteArray &payload,
         return;
     }
     if (payload.size() != AudioFrameDecoder::FramePayloadBytes) {
-        emit statusChanged(QStringLiteral("实时音频帧长度无效"));
+        emit statusChanged(QStringLiteral("音频帧长度无效"));
         return;
     }
     const qint64 timestamp =
@@ -203,15 +207,20 @@ void LiveLocalizationWorker::shutdown()
     emit shutdownFinished();
 }
 
-void LiveLocalizationWorker::clearStreamState()
+void LiveLocalizationWorker::discardIncompleteWindow()
 {
     for (QVector<float> &channel : m_channels) {
         channel.clear();
     }
     m_directionHistory.clear();
+    m_latestFrameTimestamp = -1;
+}
+
+void LiveLocalizationWorker::clearStreamState()
+{
+    discardIncompleteWindow();
     m_totalSamples = 0;
     m_lastAnalysisTimestamp = -1;
-    m_latestFrameTimestamp = -1;
     m_processingCostMs = 0;
 }
 
@@ -227,7 +236,7 @@ bool LiveLocalizationWorker::rebuildLocator()
     m_spatialProvider = dynamic_cast<ISpatialResponseProvider *>(m_locator.get());
     if (m_locator == nullptr) {
         emit spatialResponseSupported(false);
-        emit statusChanged(QStringLiteral("实时定位算法不存在"));
+        emit statusChanged(QStringLiteral("定位算法不存在"));
         return false;
     }
     LocatorConfiguration configuration;
@@ -310,7 +319,7 @@ void LiveLocalizationWorker::analyzeLatest(qint64 timestampMicroseconds)
         emit statusChanged(
             directions.isEmpty()
                 ? QStringLiteral("未检测到可信声源")
-                : QStringLiteral("实时声源定位正常"));
+                : QStringLiteral("声源定位正常"));
         return;
     }
     const SpatialResponseResult spatial =
@@ -363,7 +372,7 @@ void LiveLocalizationWorker::analyzeLatest(qint64 timestampMicroseconds)
         spatial.neuralElevationCorrectionDegrees;
     emit spatialResponseReady(response);
     if (!directions.isEmpty()) {
-        emit statusChanged(QStringLiteral("实时声源定位正常"));
+        emit statusChanged(QStringLiteral("声源定位正常"));
     } else if (spatial.reliability
                < m_settings.confidenceThreshold) {
         emit statusChanged(

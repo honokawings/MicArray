@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 #include <QtEndian>
 
+#include <complex>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -307,6 +308,7 @@ private slots:
     void mapsNoiseReductionDirectionsToSixControlInterfaces();
     void quantizesContinuousNoiseDirectionsOnlyAtControlBoundary();
     void clampsAndRejectsInvalidNoiseReductionDirectionMappings();
+    void referenceContourMatchesHalfPowerOfRaw48Array();
     void beamformerProcessesFrontToneAndDecodesFirstElement();
     void beamformerSaturatesRaw48SamplesLikeFrameDecoder();
     void beamformerPreservesDirectionSignAndFractionalDelaySelectivity();
@@ -2326,6 +2328,44 @@ void MediaTest::clampsAndRejectsInvalidNoiseReductionDirectionMappings()
     QVERIFY(!mapping.isValid());
     QCOMPARE(DirectionControlMapper::azimuthCode(30.0, mapping), qint16(0));
     QCOMPARE(DirectionControlMapper::azimuthDegrees(3, mapping), 0.0);
+}
+
+void MediaTest::referenceContourMatchesHalfPowerOfRaw48Array()
+{
+    const auto &contour = referenceBeamHalfPowerOffsets();
+    QVERIFY(contour.size() > 4);
+    QCOMPARE(contour.first(), contour.last());
+    const auto microphones = createDefaultArrayGeometry();
+    constexpr double waveNumber = 2.0 * std::numbers::pi * 2000.0 / 343.0;
+    double horizontalRadius = 0.0;
+    double verticalRadius = 0.0;
+    for (const auto &offset : contour) {
+        std::complex<double> sum;
+        for (const auto &mic : microphones) {
+            const double phase = waveNumber * (mic.xMeters * offset.x() + mic.yMeters * offset.y());
+            sum += std::polar(1.0, phase);
+        }
+        const double power = std::norm(sum / static_cast<double>(microphones.size()));
+        QVERIFY(std::abs(power - 0.5) < 1.0e-7);
+        horizontalRadius = std::max(horizontalRadius, offset.x());
+        verticalRadius = std::max(verticalRadius, offset.y());
+    }
+    const double degreesPerRadian = 180.0 / std::numbers::pi;
+    const double horizontalDegrees = std::asin(horizontalRadius) * degreesPerRadian;
+    const double verticalDegrees = std::asin(verticalRadius) * degreesPerRadian;
+    QVERIFY(std::abs(horizontalDegrees - 11.02) < 0.01);
+    QVERIFY(std::abs(verticalDegrees - 14.85) < 0.01);
+
+    FractionalDelayBeamformer beamformer;
+    beamformer.configure(48000, {0, 0}, {horizontalDegrees, 0}, {0, verticalDegrees});
+    const auto beams = beamformer.process(planeWavePayload(0, 0, 0, 2000.0));
+    QVERIFY(beams.valid);
+    // Samples 80..199 contain five complete cycles after the startup delay.
+    const double centre = toneAmplitude(beams.enhancedA, 2000.0, 48000, 80);
+    for (const auto *edge : {&beams.suppressionB1, &beams.suppressionB2}) {
+        const double ratio = toneAmplitude(*edge, 2000.0, 48000, 80) / centre;
+        QVERIFY(std::abs(ratio * ratio - 0.5) < 0.002);
+    }
 }
 
 void MediaTest::beamformerProcessesFrontToneAndDecodesFirstElement()

@@ -102,7 +102,7 @@ LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, LiveLocalizati
             m_worker, &LiveLocalizationWorker::captureStableDirection, Qt::QueuedConnection);
     connect(m_worker, &LiveLocalizationWorker::localizationReady, this,
              [this](const LiveLocalizationResult &result) {
-                 if (!m_active || !m_settings.enabled
+                 if (!processingActive()
                      || result.generation
                          != m_gridGeneration) {
                     return;
@@ -128,8 +128,9 @@ LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, LiveLocalizati
             m_view, &LiveLocalizationView::setSpatialResponse);
     connect(m_worker, &LiveLocalizationWorker::statusChanged, this,
             [this](const QString &status) {
-                m_statusLabel->setText(status);
-
+                if (processingActive()) {
+                    m_statusLabel->setText(status);
+                }
             });
     connect(m_worker, &LiveLocalizationWorker::calibrationSampleReady,
             this, &LiveLocalizationPage::acceptCalibrationDirection);
@@ -154,15 +155,23 @@ void LiveLocalizationPage::setActive(bool active)
         return;
     }
     m_active = active;
-    if (!active && m_calibrating) {
+    updateProcessingState();
+}
+
+void LiveLocalizationPage::updateProcessingState()
+{
+    const bool running = processingActive();
+    if (!running && m_calibrating) {
         cancelCalibration();
     }
-    m_startCalibrationButton->setEnabled(active && !m_videoFrame.isNull() && !m_calibrating);
+    m_startCalibrationButton->setEnabled(running && !m_videoFrame.isNull() && !m_calibrating);
+    m_statusLabel->setText(!m_settings.enabled ? tr("定位已关闭")
+                            : running ? tr("正在积累阵列音频") : tr("等待音视频"));
+    m_audioGap = false;
     startNewProcessingEpoch();
-    const bool processingActive =
-        active && m_settings.enabled;
-    m_view->setSpatialResponseActive(processingActive);
-    emit workerActiveRequested(processingActive);
+    m_view->setSpatialResponseActive(running);
+    refreshCalibrationOverlay();
+    emit workerActiveRequested(running);
 }
 
 void LiveLocalizationPage::setVideoFrame(const QImage &image,
@@ -176,7 +185,7 @@ void LiveLocalizationPage::setVideoFrame(const QImage &image,
         if (m_calibrating) {
             cancelCalibration();
         }
-        m_startCalibrationButton->setEnabled(m_active && !image.isNull());
+        m_startCalibrationButton->setEnabled(processingActive() && !image.isNull());
         rebuildSpatialGrid();
     }
 }
@@ -185,9 +194,16 @@ void LiveLocalizationPage::submitAdjustedAudioFrame(const QByteArray &payload,
                                                     quint32 timestampSeconds,
                                                     quint32 timestampMicros)
 {
-    if (!m_active || !m_settings.enabled
-        || m_pendingAudioFrames >= MaxPendingAudioFrames) {
+    if (!processingActive()) {
         return;
+    }
+    if (!canAcceptAudioFrame()) {
+        m_audioGap = true;
+        return;
+    }
+    if (m_audioGap) {
+        QMetaObject::invokeMethod(m_worker, &LiveLocalizationWorker::discardIncompleteWindow, Qt::QueuedConnection);
+        m_audioGap = false;
     }
     ++m_pendingAudioFrames;
     emit audioFrameRequested(payload, timestampSeconds, timestampMicros);
@@ -222,7 +238,7 @@ bool LiveLocalizationPage::loadCalibrationProfile(
     m_settings.calibrationSamples = profile.samples;
     m_savedCamera = profile.camera;
     m_view->setCalibrationMode(false);
-    m_startCalibrationButton->setEnabled(m_active && !m_videoFrame.isNull());
+    m_startCalibrationButton->setEnabled(processingActive() && !m_videoFrame.isNull());
     m_cancelCalibrationButton->setEnabled(false);
     m_undoCalibrationButton->setEnabled(false);
     applyCameraToUi(profile.camera);
@@ -254,11 +270,14 @@ void LiveLocalizationPage::buildUi()
     speedLayout->setContentsMargins(0, 0, 0, 0);
     speedLayout->setSpacing(5);
     auto *speedRow = new QHBoxLayout;
+    m_enabledCheck = new QCheckBox(tr("启用声源定位"), speedPanel);
+    m_enabledCheck->setObjectName(QStringLiteral("liveLocalizationEnabledCheck"));
+    speedRow->addWidget(m_enabledCheck);
+    speedRow->addStretch();
     auto *speedLabel = new QLabel(QStringLiteral("处理速度"), speedPanel);
     m_speedName = new QLabel(speedPanel);
     m_speedName->setObjectName(QStringLiteral("localizationSpeedName"));
     speedRow->addWidget(speedLabel);
-    speedRow->addStretch();
     speedRow->addWidget(m_speedName);
     speedLayout->addLayout(speedRow);
     m_speedSlider = new QSlider(Qt::Horizontal, speedPanel);
@@ -601,6 +620,12 @@ void LiveLocalizationPage::updateCalibrationTableHeight()
 
 void LiveLocalizationPage::connectUi()
 {
+    connect(m_enabledCheck, &QCheckBox::toggled, this, [this](bool enabled) {
+        m_settings.enabled = enabled;
+        emit configureWorkerRequested(m_settings);
+        updateProcessingState();
+        persistSettings();
+    });
     connect(m_speedSlider, &QSlider::valueChanged, this, &LiveLocalizationPage::applySpeed);
     connect(m_speedSlider, &QSlider::sliderMoved, this, [this](int position) {
         const auto &profile = SpeedProfiles.at(position);
@@ -782,7 +807,10 @@ void LiveLocalizationPage::restoreSettings()
     m_settings = m_settingsStore != nullptr
         ? m_settingsStore->liveLocalization() : LiveLocalizationSettings {};
     m_savedCamera = m_settings.camera;
-    m_settings.enabled = true;
+    m_enabledCheck->setChecked(m_settings.enabled);
+    if (!m_settings.enabled) {
+        m_statusLabel->setText(tr("定位已关闭"));
+    }
     m_settings.displayMode = QStringLiteral("heatmap");
     m_settings.locatorId = LiveLocalizationSettings{}.locatorId;
     m_windowSizeCombo->setCurrentIndex(m_windowSizeCombo->findData(m_settings.windowSamples));
@@ -919,7 +947,7 @@ void LiveLocalizationPage::rebuildSpatialGrid()
     const quint64 generation = ++m_gridGeneration;
     m_view->setExpectedSpatialResponseGeneration(generation);
     SpatialResponseGrid grid;
-    if (m_videoFrame.isNull()) {
+    if (m_videoFrame.isNull() || !m_settings.enabled) {
         emit spatialGridRequested(grid, generation);
         return;
     }
@@ -939,7 +967,7 @@ void LiveLocalizationPage::rebuildSpatialGrid()
 
 void LiveLocalizationPage::startCalibration()
 {
-    if (!m_developerMode || !m_active || m_videoFrame.isNull() || m_calibrating) {
+    if (!m_developerMode || !processingActive() || m_videoFrame.isNull() || m_calibrating) {
         return;
     }
     m_calibrating = true;
@@ -962,7 +990,7 @@ void LiveLocalizationPage::cancelCalibration()
     ++m_calibrationRequestId;
     m_workingSamples.clear();
     m_view->setCalibrationMode(false);
-    m_startCalibrationButton->setEnabled(m_active && !m_videoFrame.isNull());
+    m_startCalibrationButton->setEnabled(processingActive() && !m_videoFrame.isNull());
     m_cancelCalibrationButton->setEnabled(false);
     m_undoCalibrationButton->setEnabled(false);
     m_progressLabel->setText(QStringLiteral("校准已取消"));
@@ -1071,7 +1099,7 @@ void LiveLocalizationPage::finishCalibration()
     applyCameraToUi(fitted.camera);
     m_view->setCameraView(fitted.camera);
     m_view->setCalibrationMode(false);
-    m_startCalibrationButton->setEnabled(m_active && !m_videoFrame.isNull());
+    m_startCalibrationButton->setEnabled(processingActive() && !m_videoFrame.isNull());
     m_cancelCalibrationButton->setEnabled(false);
     m_undoCalibrationButton->setEnabled(false);
     m_progressLabel->setText(QStringLiteral("四点校准完成"));
@@ -1091,7 +1119,7 @@ void LiveLocalizationPage::refreshCalibrationOverlay()
     m_view->setCalibrationMode(capturing);
     if (capturing) {
         samples = m_workingSamples;
-    } else if (!m_calibrating && m_developerMode && m_settings.showCalibrationOverlay) {
+    } else if (m_settings.enabled && !m_calibrating && m_developerMode && m_settings.showCalibrationOverlay) {
         samples = m_settings.calibrationSamples;
     }
     predicted.reserve(samples.size());

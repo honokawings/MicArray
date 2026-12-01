@@ -1,3 +1,4 @@
+#include "analysis/directionprojection.h"
 #include "app/appsettings.h"
 #include "media/audioframedecoder.h"
 #include "media/bandpassfilter.h"
@@ -21,6 +22,7 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QWheelEvent>
+#include <QtMath>
 #include <QtTest>
 
 using namespace MicArray;
@@ -55,7 +57,9 @@ private slots:
         auto *loc = workspace.findChild<LiveLocalizationPage *>();
         auto *advanced = workspace.findChild<QTabWidget *>(QStringLiteral("localizationDeveloperTabs"));
         auto *list = workspace.findChild<ProcessingNodeListWidget *>();
-        QVERIFY(tabs && loc && advanced && list);
+        auto *enabled = workspace.findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
+        auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationSpeedName"));
+        QVERIFY(tabs && loc && advanced && list && enabled && speed);
         for (int index : {1, 2}) {
             tabs->setCurrentIndex(index);
             for (int inner = 0; inner < (index == 2 ? advanced->count() : list->count()); ++inner) {
@@ -67,6 +71,12 @@ private slots:
                 auto *panel = qobject_cast<QScrollArea *>(index == 2 ? advanced->currentWidget() : tabs->currentWidget());
                 QVERIFY(panel);
                 QCoreApplication::processEvents();
+                if (index == 2) {
+                    const QRect switchRect(enabled->mapTo(loc, QPoint()), enabled->size());
+                    const QRect speedRect(speed->mapTo(loc, QPoint()), speed->size());
+                    QVERIFY(loc->rect().contains(switchRect) && loc->rect().contains(speedRect));
+                    QVERIFY(!switchRect.intersects(speedRect));
+                }
                 QVERIFY2(panel->horizontalScrollBar()->maximum() == 0,
                          qPrintable(QStringLiteral("tab %1/%2 overflows horizontally by %3 px")
                                     .arg(index).arg(inner).arg(panel->horizontalScrollBar()->maximum())));
@@ -93,6 +103,106 @@ private slots:
         QCOMPARE(view->frame(), frame);
         workspace.setVideoFrame({}, 0, 0);
         QCOMPARE(view->text(), QStringLiteral("等待设备画面"));
+    }
+
+    void videoShowsProjectedBeamOutlines_data()
+    {
+        QTest::addColumn<bool>("pinhole");
+        QTest::newRow("calibrated") << true;
+        QTest::newRow("angular") << false;
+    }
+
+    void videoShowsProjectedBeamOutlines()
+    {
+        QFETCH(bool, pinhole);
+        NoiseReductionVideoWidget view;
+        view.resize(720, 540);
+        QImage frame(640, 360, QImage::Format_RGB32);
+        frame.fill(Qt::black);
+        view.setFrame(frame);
+        view.setProjectionMode(pinhole ? NoiseDirectionProjectionMode::CalibratedPinhole
+                                      : NoiseDirectionProjectionMode::AngularWideAngle);
+        CameraViewSettings camera;
+        view.setCameraView(camera);
+        view.setDirectionTargets({0, 0}, {-36, 0}, {36, 0});
+        const auto render = [&view] {
+            QImage image(view.size(), QImage::Format_RGB32);
+            view.render(&image);
+            return image;
+        };
+        const auto pixel = [&](double azimuth, double elevation) {
+            const SoundSourceDirection direction{azimuth, elevation};
+            const auto p = pinhole ? projectDirection(direction, camera) : projectDirectionAngular(direction, camera);
+            const QRectF rect = view.videoRect();
+            return QPointF(rect.left() + p.normalizedPoint.x() * rect.width(),
+                           rect.top() + p.normalizedPoint.y() * rect.height()).toPoint();
+        };
+        const auto traceNear = [](const QImage &image, QPoint p, QColor expected) {
+            const QRect area = QRect(p - QPoint(5, 5), QSize(11, 11)).intersected(image.rect());
+            for (int y = area.top(); y <= area.bottom(); ++y) {
+                for (int x = area.left(); x <= area.right(); ++x) {
+                    const QColor color = image.pixelColor(x, y);
+                    if (qAbs(color.red() - expected.red()) < 38 && qAbs(color.green() - expected.green()) < 38
+                        && qAbs(color.blue() - expected.blue()) < 38) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const QColor green(70, 225, 125), orange(255, 165, 55), magenta(225, 75, 205);
+        const auto initial = render();
+        // At ±36° steering the inner horizontal half-power crossing is at ±23.36°.
+        QVERIFY(traceNear(initial, pixel(11.02, 0), green));
+        QVERIFY(traceNear(initial, pixel(0, -14.85), green));
+        QVERIFY(traceNear(initial, pixel(-23.36, 0), orange));
+        QVERIFY(traceNear(initial, pixel(23.36, 0), magenta));
+        QVERIFY(!traceNear(initial, pixel(6, 0), green));
+
+        QSignalSpy picked(&view, &NoiseReductionVideoWidget::videoPointClicked);
+        QSignalSpy grabbed(&view, &NoiseReductionVideoWidget::directionDragStarted);
+        QTest::mouseClick(&view, Qt::LeftButton, {}, pixel(11.02, 0));
+        QCOMPARE(picked.size(), 1);
+        QCOMPARE(grabbed.size(), 0);
+
+        camera.rollDegrees = 28;
+        camera.horizontalFovDegrees = 75;
+        view.setCameraView(camera);
+        view.resize(840, 600);
+        view.setDirectionTargets({0, 0}, {-36, 0}, {15, 0});
+        const auto rotated = render();
+        QVERIFY(traceNear(rotated, pixel(11.02, 0), green));
+        QVERIFY(traceNear(rotated, pixel(0, -14.85), green));
+        QVERIFY(traceNear(rotated, pixel(26.76, 0), magenta));
+        view.setCalibrationMode(true);
+        QVERIFY(!traceNear(render(), pixel(11.02, 0), green));
+        view.setCalibrationMode(false);
+        view.setMarkersVisible(false);
+        QVERIFY(!traceNear(render(), pixel(0, -14.85), green));
+
+        camera.rollDegrees = 0;
+        view.setCameraView(camera);
+        view.setDirectionTargets({0, 29}, {-36, 0}, {36, 0});
+        const auto plain = render();
+        view.setMarkersVisible(true);
+        const auto edge = render();
+        const QRect letterbox(0, 0, view.width(), qFloor(view.videoRect().top()));
+        QVERIFY(!letterbox.isEmpty());
+        QCOMPARE(edge.copy(letterbox), plain.copy(letterbox));
+        QVERIFY(traceNear(edge, pixel(0, 13.19), green));
+        view.setDirectionTargets({0, 0}, {0, 0}, {0, 0});
+        QVERIFY(traceNear(render(), pixel(11.02, 0), green));
+        view.setCurrentSelection(NoiseDirectionSelection::SuppressionB1);
+        QVERIFY(traceNear(render(), pixel(11.02, 0), orange));
+
+        QImage narrowFrame(2, 360, QImage::Format_RGB32);
+        narrowFrame.fill(Qt::black);
+        view.setFrame(narrowFrame);
+        view.setMarkersVisible(false);
+        const auto narrowPlain = render();
+        view.setMarkersVisible(true);
+        const QRect sideBar(0, 0, qFloor(view.videoRect().left()), view.height());
+        QCOMPARE(render().copy(sideBar), narrowPlain.copy(sideBar));
     }
 
     void markerSelectionKeepsDirectionAndDragPreservesGrabOffset()
@@ -580,6 +690,144 @@ private slots:
             QCOMPARE(loc->grab(QRect(corner, QSize(1, 1))).toImage().pixelColor(0, 0), reference);
             QCOMPARE(speed->palette().color(speed->foregroundRole()), palette.color(QPalette::WindowText));
         }
+    }
+
+    void localizationSwitchDoesNotInterruptDenoisedAudio()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString path = temp.filePath(QStringLiteral("processing.ini"));
+        AppSettings settings(path);
+        NoiseReductionSettings legacy;
+        legacy.enabled = false;
+        legacy.monitorEnabled = false;
+        legacy.monitorSource = NoiseSignalSource::Denoised;
+        settings.saveNoiseReduction(legacy);
+        LiveLocalizationSettings saved;
+        saved.enabled = false;
+        settings.saveLiveLocalization(saved);
+        {
+            NoiseReductionPage workspace(&settings);
+            workspace.show();
+            auto *loc = workspace.findChild<LiveLocalizationPage *>();
+            auto *toggle = workspace.findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
+            auto *spectrum = workspace.findChild<PowerSpectrumWidget *>();
+            auto *tabs = workspace.functionTabs();
+            QVERIFY(loc && toggle && spectrum);
+            tabs->setCurrentWidget(loc);
+            QVERIFY(toggle->isVisible() && !toggle->isChecked());
+            QVERIFY(workspace.currentSettings().enabled);
+            QSignalSpy noiseState(&workspace, &NoiseReductionPage::workerActiveRequested);
+            QSignalSpy noiseFrames(&workspace, &NoiseReductionPage::rawAudioFrameRequested);
+            QSignalSpy locationFrames(loc, &LiveLocalizationPage::audioFrameRequested);
+            workspace.setActive(true);
+            const QByteArray raw(AudioFrameDecoder::FramePayloadBytes, '\0');
+            for (int i = 0; i < 16; ++i) {
+                workspace.submitRawAudioFrame(raw, 1, i * 4167);
+            }
+            QCOMPARE(noiseFrames.size(), 16);
+            QVERIFY(locationFrames.isEmpty());
+            QTRY_VERIFY_WITH_TIMEOUT(!spectrum->spectrum().isEmpty(), 5000);
+            QCOMPARE(spectrum->sourceName(), noiseSignalSourceName(NoiseSignalSource::Denoised));
+            QTRY_COMPARE_WITH_TIMEOUT(workspace.pendingAudioFrames(), 0, 5000);
+
+            toggle->setFocus();
+            QTest::keyClick(toggle, Qt::Key_Space);
+            QVERIFY(settings.liveLocalization().enabled);
+            for (int tab = 0; tab < tabs->count(); ++tab) {
+                tabs->setCurrentIndex(tab);
+                workspace.submitRawAudioFrame(raw, 2, tab * 4167);
+            }
+            QCOMPARE(locationFrames.size(), tabs->count());
+            QCOMPARE(noiseFrames.size(), 16 + tabs->count());
+            QTRY_COMPARE_WITH_TIMEOUT(workspace.pendingAudioFrames(), 0, 5000);
+
+            // Fill only the localization input queue before its queued acknowledgements arrive.
+            for (int i = 0; i < 32; ++i) {
+                loc->submitAdjustedAudioFrame(raw, 3, i * 4167);
+            }
+            const int localized = locationFrames.size();
+            QVERIFY(workspace.canAcceptAudioFrame());
+            workspace.submitRawAudioFrame(raw, 3, 150000);
+            QCOMPARE(locationFrames.size(), localized);
+            QCOMPARE(noiseFrames.size(), 17 + tabs->count());
+            tabs->setCurrentWidget(loc);
+            toggle->click();
+            QVERIFY(!settings.liveLocalization().enabled);
+            QVERIFY(workspace.canAcceptAudioFrame());
+            workspace.submitRawAudioFrame(raw, 4, 0);
+            QCOMPARE(locationFrames.size(), localized);
+            QCOMPARE(noiseFrames.size(), 18 + tabs->count());
+            QVERIFY(!spectrum->spectrum().isEmpty());
+            QCOMPARE(noiseState.size(), 1);
+            QCOMPARE(noiseState.first().first().toBool(), true);
+            workspace.setActive(false);
+            QVERIFY(!workspace.canAcceptAudioFrame());
+        }
+        AppSettings reopened(path);
+        NoiseReductionPage workspace(&reopened);
+        auto *toggle = workspace.findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
+        QVERIFY(toggle && !toggle->isChecked());
+        QVERIFY(workspace.currentSettings().enabled);
+        auto *loc = workspace.findChild<LiveLocalizationPage *>();
+        QVERIFY(loc);
+        QSignalSpy frames(loc, &LiveLocalizationPage::audioFrameRequested);
+        toggle->click();
+        QVERIFY(reopened.liveLocalization().enabled);
+        const QByteArray raw(AudioFrameDecoder::FramePayloadBytes, '\0');
+        workspace.submitRawAudioFrame(raw, 10, 0);
+        QVERIFY(frames.isEmpty());
+        workspace.setActive(true);
+        workspace.submitRawAudioFrame(raw, 11, 0);
+        QCOMPARE(frames.size(), 1);
+    }
+
+    void disablingLocalizationClearsHeatmapAndCancelsCalibration()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        AppSettings settings(temp.filePath(QStringLiteral("localization.ini")));
+        LiveLocalizationView view;
+        view.resize(320, 180);
+        LiveLocalizationPage page(&settings, &view);
+        auto *toggle = page.findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
+        auto *start = page.findChild<QPushButton *>(QStringLiteral("startFourPointCalibrationButton"));
+        auto *cancel = page.findChild<QPushButton *>(QStringLiteral("cancelFourPointCalibrationButton"));
+        QVERIFY(toggle && start && cancel);
+        QVERIFY(toggle->isChecked());
+        QSignalSpy grids(&page, &LiveLocalizationPage::spatialGridRequested);
+        QImage video(view.size(), QImage::Format_RGB32);
+        video.fill(Qt::darkGray);
+        page.setDeveloperMode(true);
+        page.setVideoFrame(video, 1, 0);
+        page.setActive(true);
+        view.show();
+        QVERIFY(!grids.isEmpty());
+        LiveSpatialResponse response;
+        response.generation = grids.last().at(1).toULongLong();
+        response.columns = response.rows = 1;
+        response.normalizedValues = {1.0f};
+        response.trustedDirection = true;
+        const QRect sample(80, 60, 6, 6);
+        const QImage plain = view.grab(sample).toImage();
+        view.setSpatialResponse(response);
+        QVERIFY(view.grab(sample).toImage() != plain);
+        start->click();
+        QVERIFY(cancel->isEnabled());
+
+        toggle->click();
+        QVERIFY(!cancel->isEnabled() && !start->isEnabled());
+        view.setSpatialResponse(response);
+        QCOMPARE(view.grab(sample).toImage(), plain);
+        QCOMPARE(view.frame(), video);
+        toggle->click();
+        QVERIFY(start->isEnabled());
+        QVERIFY(grids.last().at(1).toULongLong() > response.generation);
+        view.setSpatialResponse(response);
+        QCOMPARE(view.grab(sample).toImage(), plain);
+        response.generation = grids.last().at(1).toULongLong();
+        view.setSpatialResponse(response);
+        QVERIFY(view.grab(sample).toImage() != plain);
     }
 
     void sourceSwitchClearsSpectrumAndRejectsPreviousFrames()

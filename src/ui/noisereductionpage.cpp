@@ -170,8 +170,9 @@ void NoiseReductionPage::setVideoFrame(const QImage &image, quint32 seconds, qui
 
 bool NoiseReductionPage::canAcceptAudioFrame() const
 {
-    return m_active && m_pendingAudioFrames < MaximumPendingFrames
-        && m_localization->canAcceptAudioFrame();
+    // Playback preserves every audio frame for monitoring and noise reduction.
+    // The optional localization worker manages its own bounded input queue.
+    return m_active && m_pendingAudioFrames < MaximumPendingFrames;
 }
 
 void NoiseReductionPage::submitRawAudioFrame(const QByteArray &payload, quint32 seconds, quint32 micros)

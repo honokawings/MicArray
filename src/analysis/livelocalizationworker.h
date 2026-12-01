@@ -20,6 +20,7 @@ public:
 public slots:
     void configure(const LiveLocalizationSettings &settings);
     void setActive(bool active);
+    void discardIncompleteWindow();
     void setSpatialGrid(const SpatialResponseGrid &grid, quint64 generation);
     void pushAdjustedFrame(const QByteArray &payload,
                            quint32 timestampSeconds,

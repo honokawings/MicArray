@@ -11,7 +11,6 @@
 namespace MicArray {
 namespace {
 
-constexpr double SoundSpeedMetresPerSecond = 343.0;
 constexpr int InterpolationGuardSamples = 2;
 
 double sanitizedAngle(double degrees, double maximum)
@@ -116,7 +115,7 @@ void FractionalDelayBeamformer::initializeForSampleRate(int sampleRate)
                       + microphone.zMeters * microphone.zMeters));
     }
     const double maximumPropagationSamples =
-        maximumDistanceMetres * m_sampleRate / SoundSpeedMetresPerSecond;
+        maximumDistanceMetres * m_sampleRate / BeamSoundSpeedMetresPerSecond;
     m_referenceDelaySamples = std::ceil(maximumPropagationSamples)
         + InterpolationGuardSamples;
     m_startupSamples = static_cast<int>(
@@ -141,7 +140,7 @@ FractionalDelayBeamformer::tapsForDirection(
             (microphone.xMeters * static_cast<double>(direction.x())
              + microphone.yMeters * static_cast<double>(direction.y())
              + microphone.zMeters * static_cast<double>(direction.z()))
-            * m_sampleRate / SoundSpeedMetresPerSecond;
+            * m_sampleRate / BeamSoundSpeedMetresPerSecond;
         const double delay = m_referenceDelaySamples - propagationSamples;
         DelayTap &tap = taps[static_cast<size_t>(channel)];
         tap.integerDelay = static_cast<int>(std::floor(delay));

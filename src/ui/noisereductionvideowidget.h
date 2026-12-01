@@ -3,12 +3,17 @@
 #include "media/noisereductiontypes.h"
 #include "ui/livelocalizationview.h"
 
+#include <QPainterPath>
+
+#include <array>
 #include <optional>
 
 class QColor;
 class QPainter;
 
 namespace MicArray {
+
+struct ProjectionResult;
 
 enum class NoiseDirectionProjectionMode {
     AngularWideAngle,
@@ -55,6 +60,8 @@ protected:
     void paintEvent(QPaintEvent *event) override;
 
 private:
+    ProjectionResult project(const SoundSourceDirection &direction) const;
+    QPainterPath beamOutline(const ContinuousDirectionTarget &target) const;
     std::optional<QPointF> targetPoint(
         const ContinuousDirectionTarget &target) const;
     std::optional<QPointF> selectedTargetPoint() const;
@@ -74,6 +81,8 @@ private:
     ContinuousDirectionTarget m_enhancedA;
     ContinuousDirectionTarget m_suppressionB1;
     ContinuousDirectionTarget m_suppressionB2;
+    std::array<QPainterPath, 3> m_beamOutlines;
+    bool m_beamOutlinesDirty = true;
     NoiseDirectionSelection m_selection =
         NoiseDirectionSelection::EnhancedA;
     std::optional<NoiseDirectionSelection> m_dragSelection;

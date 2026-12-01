@@ -407,9 +407,14 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     const QByteArray frames = wireFrame(FrameType::Audio, raw, 0)
         + wireFrame(FrameType::Video, jpeg, 20000);
     QSignalSpy audio(workspace, &NoiseReductionPage::rawAudioFrameRequested);
+    auto *loc = workspace->findChild<LiveLocalizationPage *>();
+    auto *locEnabled = workspace->findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
+    QVERIFY(loc && locEnabled && locEnabled->isChecked());
+    QSignalSpy locationAudio(loc, &LiveLocalizationPage::audioFrameRequested);
     QCOMPARE(peer->write(frames), frames.size());
     peer->flush();
     QTRY_COMPARE(audio.size(), 1);
+    QCOMPARE(locationAudio.size(), 1);
     QTRY_COMPARE(video->frame().size(), image.size());
     workspace->functionTabs()->setCurrentIndex(1);
     auto *stop = window.findChild<QPushButton *>(QStringLiteral("stopRecordingButton"));
@@ -419,11 +424,14 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     workspace->functionTabs()->setCurrentIndex(0);
     QVERIFY(review->isVisible());
     audio.clear();
+    locEnabled->click();
+    locationAudio.clear();
     review->click();
     QTRY_COMPARE(source->currentIndex(), 1);
     QTRY_COMPARE(audio.size(), 1);
     QCOMPARE(audio.first().at(0).toByteArray(), raw);
     QCOMPARE(audio.first().at(1).toUInt(), 42u);
+    QVERIFY(locationAudio.isEmpty());
     QTRY_COMPARE(video->frame().size(), image.size());
     peer->write(frames);
     peer->flush();
@@ -431,9 +439,11 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     QCOMPARE(audio.size(), 1);
     source->setCurrentIndex(0);
     QVERIFY(video->frame().isNull());
+    locEnabled->click();
     peer->write(frames);
     peer->flush();
     QTRY_COMPARE(audio.size(), 2);
+    QCOMPARE(locationAudio.size(), 1);
 
     const QString finalPath = directory.filePath(QStringLiteral("disconnect.mav"));
     record->click();

@@ -31,7 +31,7 @@ public:
     ~LiveLocalizationPage() override;
 
     void setActive(bool active);
-    bool canAcceptAudioFrame() const { return m_active && m_pendingAudioFrames < MaxPendingAudioFrames; }
+    bool canAcceptAudioFrame() const { return processingActive() && m_pendingAudioFrames < MaxPendingAudioFrames; }
     void setVideoFrame(const QImage &image,
                        quint32 timestampSeconds,
                        quint32 timestampMicros);
@@ -62,6 +62,8 @@ private:
     void buildUi();
     void connectUi();
     void restoreSettings();
+    bool processingActive() const { return m_active && m_settings.enabled; }
+    void updateProcessingState();
     void applySpeed(int position);
     void refreshSpeed();
     void updateSpeedTiming();
@@ -95,12 +97,14 @@ private:
     quint64 m_calibrationRequestId = 0;
     quint64 m_gridGeneration = 0;
     int m_pendingAudioFrames = 0;
+    bool m_audioGap = false;
     bool m_active = false;
     bool m_calibrating = false;
 
     bool m_developerMode = false;
     QTabWidget *m_developerTabs = nullptr;
     QWidget *m_calibrationPanel = nullptr;
+    QCheckBox *m_enabledCheck = nullptr;
     QSlider *m_speedSlider = nullptr;
     QLabel *m_speedName = nullptr;
     QLabel *m_speedDetails = nullptr;
