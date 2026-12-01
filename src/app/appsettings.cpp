@@ -749,6 +749,35 @@ AppearanceSettings AppSettings::appearance() const
     return value;
 }
 
+QList<int> AppSettings::workspacePaneSizes(const QString &splitter) const
+{
+    QList<int> sizes;
+    const auto stored = m_settings->value(QStringLiteral("appearance/panes/") + splitter).toList();
+    for (const auto &value : stored) {
+        bool ok = false;
+        const int size = value.toInt(&ok);
+        if (!ok || size <= 0 || size > 65535) {
+            return {};
+        }
+        sizes.append(size);
+    }
+    return sizes;
+}
+
+void AppSettings::saveWorkspacePaneSizes(const QString &splitter, const QList<int> &sizes)
+{
+    const QString key = QStringLiteral("appearance/panes/") + splitter;
+    if (sizes.isEmpty()) {
+        m_settings->remove(key);
+        return;
+    }
+    QVariantList values;
+    for (int size : sizes) {
+        values.append(size);
+    }
+    m_settings->setValue(key, values);
+}
+
 AudioAnalysisSettings AppSettings::audioAnalysis() const
 {
     const AudioAnalysisSettings defaults;

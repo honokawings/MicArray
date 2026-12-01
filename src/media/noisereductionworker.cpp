@@ -153,8 +153,6 @@ void NoiseReductionWorker::configure(
         m_settings.monitorEnabled != settings.monitorEnabled;
     const bool monitorChanged =
         m_settings.monitorSource != settings.monitorSource;
-    const bool monitorGainChanged =
-        m_settings.monitorGainDb != settings.monitorGainDb;
     const bool monitorBufferChanged =
         m_settings.monitorBufferMilliseconds
             != sanitizedMonitorBufferMilliseconds;
@@ -238,13 +236,14 @@ void NoiseReductionWorker::configure(
     if (processingChanged) {
         resetProcessing();
     }
-    if (processingChanged || monitorChanged || monitorEnabledChanged
-        || monitorGainChanged || monitorBufferChanged) {
+    if (processingChanged || monitorChanged || monitorEnabledChanged || monitorBufferChanged) {
         closeAudioOutput();
         m_monitorBuffer.configure(
             m_sampleRate, m_settings.monitorBufferMilliseconds);
     }
-    if (monitorChanged && m_active && m_lastPlotTimestamp >= 0) {
+    if (monitorChanged && m_active && m_lastPlotTimestamp >= 0
+        && !m_history.at(sourceIndex(m_settings.firstPlotSource)).isEmpty()
+        && !m_history.at(sourceIndex(m_settings.secondPlotSource)).isEmpty()) {
         publishPlot(m_lastPlotTimestamp);
     }
     emit statusChanged(m_settings.enabled
@@ -398,7 +397,10 @@ void NoiseReductionWorker::processRawFrame(
     const qint64 timestamp =
         static_cast<qint64>(timestampSeconds) * 1000000
         + static_cast<qint64>(timestampMicros);
-    if (!denoised.isEmpty()
+    // A single input spectrum is ready before the first denoising FFT hop.
+    const bool singleInput = m_settings.firstPlotSource == m_settings.secondPlotSource
+        && m_settings.firstPlotSource != NoiseSignalSource::Denoised;
+    if ((singleInput || !denoised.isEmpty())
         && (m_lastPlotTimestamp < 0
             || timestamp - m_lastPlotTimestamp >= PlotIntervalMicroseconds)) {
         publishPlot(timestamp);

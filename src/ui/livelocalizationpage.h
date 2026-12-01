@@ -62,6 +62,9 @@ private:
     void buildUi();
     void connectUi();
     void restoreSettings();
+    void applySpeed(int position);
+    void refreshSpeed();
+    void updateSpeedTiming();
     void persistSettings();
     void applyCameraToUi(const CameraViewSettings &camera);
     void updateCameraView(const CameraViewSettings &camera);
@@ -99,7 +102,10 @@ private:
     QTabWidget *m_developerTabs = nullptr;
     QWidget *m_calibrationPanel = nullptr;
     QSlider *m_speedSlider = nullptr;
-    QComboBox *m_locatorCombo = nullptr;
+    QLabel *m_speedName = nullptr;
+    QLabel *m_speedDetails = nullptr;
+    qint64 m_lastComputeMs = -1;
+    qint64 m_scheduledIntervalMs = 0;
     QComboBox *m_windowSizeCombo = nullptr;
     QDoubleSpinBox *m_soundSpeedSpin = nullptr;
     QDoubleSpinBox *m_smoothingSpin = nullptr;

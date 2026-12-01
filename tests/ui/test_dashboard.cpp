@@ -8,6 +8,7 @@
 #include "ui/uitheme.h"
 #include "ui/videopreviewwidget.h"
 #include "ui/mainwindow.h"
+#include "ui/monitoroutputpanel.h"
 #include "ui/noisereductionpage.h"
 #include "ui/noisereductionvideowidget.h"
 #include "ui/powerspectrumwidget.h"
@@ -26,6 +27,7 @@
 #include <QSignalSpy>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -33,6 +35,7 @@
 #include <QTcpSocket>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QToolButton>
 #include <QWheelEvent>
 #include <QtTest>
 #include <QtEndian>
@@ -49,6 +52,8 @@ class DashboardTest : public QObject
 private slots:
     void initTestCase();
     void operatorWorkspaceStartsLockedAndRetainsTheme();
+    void adjustablePanelsSupportDragKeyboardRestoreAndRestart();
+    void monitorControlsShareOnePanelInBothModes();
     void recordsFromDeviceAndReprocessesTheSavedFile();
     void validatesAddressesAndRecoversFromRefusedConnection();
     void offlineTransportSurvivesTabSwitchesAndFileErrors();
@@ -133,6 +138,111 @@ void DashboardTest::operatorWorkspaceStartsLockedAndRetainsTheme()
     auto *toggle = reopened.findChild<QAction *>(QStringLiteral("darkModeAction"));
     QVERIFY(toggle && toggle->isChecked());
     toggle->trigger();
+}
+
+void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
+{
+    QList<int> draggedWidths;
+    QList<int> changedHeights;
+    {
+        MainWindow window;
+        window.resize(1080, 700);
+        window.show();
+        QCoreApplication::processEvents();
+        auto *columns = window.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
+        auto *left = window.findChild<QSplitter *>(QStringLiteral("controlPanes"));
+        auto *right = window.findChild<QSplitter *>(QStringLiteral("displayPanes"));
+        QVERIFY(columns && left && right);
+        QCOMPARE(columns->count(), 2);
+        QCOMPARE(left->count(), 3);
+        QCOMPARE(right->count(), 2);
+        auto *grip = columns->handle(1);
+        QVERIFY(grip->focusPolicy() & Qt::TabFocus);
+        QVERIFY(!grip->accessibleName().isEmpty());
+        const int oldWidth = columns->sizes().first();
+        const QPoint center = grip->rect().center();
+        QTest::mousePress(grip, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseMove(grip, center + QPoint(70, 0));
+        QTest::mouseRelease(grip, Qt::LeftButton, Qt::NoModifier, center);
+        QTRY_VERIFY(columns->sizes().first() >= oldWidth + 60);
+        draggedWidths = columns->sizes();
+
+        const QList<int> initial = left->sizes();
+        QTest::keyClick(left->handle(1), Qt::Key_Down, Qt::ShiftModifier);
+        QVERIFY(left->sizes()[0] > initial[0]);
+        QTest::keyClick(left->handle(2), Qt::Key_Down);
+        QVERIFY(left->sizes()[2] < initial[2]);
+        QTest::mouseDClick(left->handle(2), Qt::LeftButton);
+        QCOMPARE(left->sizes(), initial);
+        QCOMPARE(columns->sizes(), draggedWidths);
+        const int videoHeight = right->sizes().first();
+        QTest::keyClick(right->handle(1), Qt::Key_Up, Qt::ShiftModifier);
+        QVERIFY(right->sizes().first() < videoHeight);
+        changedHeights = right->sizes();
+    }
+    MainWindow reopened;
+    reopened.resize(1080, 700);
+    reopened.show();
+    QCoreApplication::processEvents();
+    auto *columns = reopened.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
+    auto *right = reopened.findChild<QSplitter *>(QStringLiteral("displayPanes"));
+    QCOMPARE(columns->sizes(), draggedWidths);
+    QCOMPARE(right->sizes(), changedHeights);
+    reopened.resize(820, 520);
+    QCoreApplication::processEvents();
+    for (auto *split : reopened.findChildren<QSplitter *>()) {
+        for (int size : split->sizes()) {
+            QVERIFY(size > 0);
+        }
+    }
+    auto *restore = reopened.findChild<QAction *>(QStringLiteral("resetWorkspaceLayout"));
+    QVERIFY(restore);
+    restore->trigger();
+    reopened.resize(1080, 700);
+    QCoreApplication::processEvents();
+    QVERIFY(columns->sizes().first() < draggedWidths.first());
+    QVERIFY(right->sizes().first() > changedHeights.first());
+}
+
+void DashboardTest::monitorControlsShareOnePanelInBothModes()
+{
+    MainWindow window;
+    window.resize(1024, 650);
+    window.show();
+    QCoreApplication::processEvents();
+    auto *workspace = window.findChild<NoiseReductionPage *>();
+    auto *panel = window.findChild<MonitorOutputPanel *>();
+    auto *spectrum = window.findChild<PowerSpectrumWidget *>();
+    QVERIFY(workspace && panel && spectrum);
+    auto *source = panel->findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+    auto *enabled = panel->findChild<QCheckBox *>(QStringLiteral("monitorEnabledCheck"));
+    auto *gain = panel->findChild<QDoubleSpinBox *>(QStringLiteral("monitorGainSpin"));
+    auto *buffer = panel->findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
+    auto *parameters = panel->findChild<QToolButton *>(QStringLiteral("monitorParametersButton"));
+    QVERIFY(source && enabled && gain && buffer && parameters);
+    QCOMPARE(source->currentText(), QStringLiteral("原始音频"));
+    const auto origin = [&](QWidget *widget) { return widget->mapTo(&window, QPoint()); };
+    QVERIFY(origin(panel).y() >= origin(workspace->connectionSlot()).y() + workspace->connectionSlot()->height());
+    QVERIFY(origin(panel).x() < origin(spectrum).x());
+    QVERIFY(!gain->isVisible() && !buffer->isVisible());
+    workspace->setDeveloperMode(true);
+    QVERIFY(parameters->isVisible() && !parameters->isChecked());
+    QVERIFY(!gain->isVisible() && !buffer->isVisible());
+    QTest::keyClick(parameters, Qt::Key_Space);
+    QVERIFY(gain->isVisible() && buffer->isVisible());
+    source->setCurrentIndex(source->findData(int(NoiseSignalSource::EnhancedA)));
+    gain->setValue(6.0);
+    buffer->setValue(150);
+    auto settings = workspace->currentSettings();
+    QCOMPARE(settings.monitorSource, NoiseSignalSource::EnhancedA);
+    QCOMPARE(settings.firstPlotSource, settings.monitorSource);
+    QCOMPARE(settings.monitorGainDb, 6.0);
+    QCOMPARE(settings.monitorBufferMilliseconds, 150);
+    workspace->setDeveloperMode(false);
+    QVERIFY(!gain->isVisible() && !buffer->isVisible());
+    QVERIFY(!parameters->isVisible() && !parameters->isChecked());
+    QCOMPARE(workspace->currentSettings().monitorGainDb, 6.0);
+    QVERIFY(source->isVisible() && enabled->isVisible());
 }
 
 void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()

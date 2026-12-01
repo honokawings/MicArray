@@ -241,6 +241,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_darkMode = menu->addAction(QStringLiteral("深色外观"));
     m_darkMode->setObjectName(QStringLiteral("darkModeAction"));
     m_darkMode->setCheckable(true);
+    auto *resetLayout = menu->addAction(QStringLiteral("恢复默认布局"));
+    resetLayout->setObjectName(QStringLiteral("resetWorkspaceLayout"));
     menu->addSeparator();
     menu->addAction(m_access->action());
     menu->addAction(m_access->changePasswordAction());
@@ -249,6 +251,7 @@ MainWindow::MainWindow(QWidget *parent)
     layout->addLayout(toolbar);
 
     m_workspace = new NoiseReductionPage(&m_settings, central);
+    connect(resetLayout, &QAction::triggered, m_workspace, &NoiseReductionPage::resetPanelLayout);
     layout->addWidget(m_workspace, 1);
     buildConnectionPanel();
     buildSourcePanel();
@@ -260,7 +263,10 @@ MainWindow::MainWindow(QWidget *parent)
     QWidget::setTabOrder(m_host, m_port);
     QWidget::setTabOrder(m_port, m_autoReconnect);
     QWidget::setTabOrder(m_autoReconnect, m_connect);
-    QWidget::setTabOrder(m_connect, m_workspace->functionTabs()->tabBar());
+    auto *monitorEnabled = m_workspace->findChild<QCheckBox *>(QStringLiteral("monitorEnabledCheck"));
+    auto *monitorSource = m_workspace->findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+    QWidget::setTabOrder(m_connect, monitorEnabled);
+    QWidget::setTabOrder(monitorEnabled, monitorSource);
     m_connect->setFocus(Qt::OtherFocusReason);
     m_logger.info(QStringLiteral("app"), QStringLiteral("声学工作台已启动"));
 }
@@ -287,8 +293,9 @@ void MainWindow::buildConnectionPanel()
     panel->setProperty("panel", true);
     slot->layout()->addWidget(panel);
     auto *layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(14, 12, 14, 12);
-    layout->setSpacing(8);
+    layout->setContentsMargins(14, 9, 14, 9);
+    layout->setAlignment(Qt::AlignTop);
+    layout->setSpacing(6);
     auto *header = new QHBoxLayout;
     header->addWidget(sectionTitle(QStringLiteral("设备连接"), panel));
     header->addStretch();
@@ -310,6 +317,7 @@ void MainWindow::buildConnectionPanel()
     m_port->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_port->setValue(saved.port);
     auto *address = new QGridLayout;
+    address->setVerticalSpacing(3);
     auto *hostLabel = new QLabel(QStringLiteral("设备地址"), panel);
     auto *portLabel = new QLabel(QStringLiteral("端口"), panel);
     hostLabel->setBuddy(m_host);

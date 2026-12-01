@@ -130,7 +130,7 @@ struct NoiseReductionSettings {
     double dualB2SuppressionCoefficient = 5.0;
     bool monitorEnabled = true;
     int monitorBufferMilliseconds = 250;
-    NoiseSignalSource monitorSource = NoiseSignalSource::Denoised;
+    NoiseSignalSource monitorSource = NoiseSignalSource::FirstElement;
     double monitorGainDb = 0.0;
     NoiseSignalSource firstPlotSource = NoiseSignalSource::EnhancedA;
     NoiseSignalSource secondPlotSource = NoiseSignalSource::Denoised;

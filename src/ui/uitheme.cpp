@@ -2,6 +2,13 @@
 
 #include <QColor>
 
+// Referencing the resource explicitly also links the icons from MicArrayCore in static builds.
+static void ensureWorkspaceIcons()
+{
+    static const bool registered = [] { Q_INIT_RESOURCE(workspaceicons); return true; }();
+    Q_UNUSED(registered);
+}
+
 namespace MicArray {
 
 UiTheme uiThemeFromName(const QString &name)
@@ -55,6 +62,7 @@ QPalette paletteForUiTheme(UiTheme theme)
 
 QString styleSheetForUiTheme(UiTheme theme)
 {
+    ensureWorkspaceIcons();
     const auto palette = paletteForUiTheme(theme);
     return QStringLiteral(R"(
 QMainWindow, QDialog {
@@ -88,6 +96,10 @@ QTabBar::tab {
 }
 QTabBar::tab:hover {
     background: palette(alternate-base);
+}
+QTabBar#workspaceFunctionBar::tab {
+    padding-left: 7px;
+    padding-right: 7px;
 }
 QTabBar::tab:selected {
     color: palette(highlight);
@@ -143,6 +155,64 @@ QComboBox QLineEdit, QAbstractSpinBox QLineEdit {
     min-height: 0;
     padding: 0;
 }
+QComboBox {
+    padding-right: 22px;
+}
+QComboBox:focus {
+    padding-right: 21px;
+}
+QComboBox::drop-down, QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {
+    subcontrol-origin: border;
+    border: none;
+    width: 20px;
+    background: transparent;
+}
+QComboBox::drop-down {
+    subcontrol-position: center right;
+}
+QAbstractSpinBox::up-button {
+    subcontrol-position: top right;
+}
+QAbstractSpinBox::down-button {
+    subcontrol-position: bottom right;
+}
+QComboBox::down-arrow, QAbstractSpinBox::down-arrow {
+    image: url(:/workspace/icons/chevron-down.png);
+    width: 12px;
+    height: 12px;
+}
+QAbstractSpinBox::up-arrow {
+    image: url(:/workspace/icons/chevron-up.png);
+    width: 12px;
+    height: 12px;
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid palette(dark);
+    border-radius: 3px;
+    background: palette(base);
+}
+QCheckBox::indicator:checked {
+    border-color: palette(highlight);
+    background: palette(highlight);
+    image: url(:/workspace/icons/check-%4.png);
+}
+QCheckBox::indicator:disabled {
+    border-color: palette(mid);
+    background: %3;
+}
+QCheckBox::indicator:unchecked:disabled {
+    background: palette(alternate-base);
+}
+QCheckBox:focus {
+    color: palette(highlight);
+}
+QCheckBox::indicator:focus {
+    border: 2px solid palette(highlight);
+    width: 13px;
+    height: 13px;
+}
 QToolButton#workspaceMenu::menu-indicator {
     subcontrol-origin: padding;
     subcontrol-position: center right;
@@ -190,7 +260,7 @@ QToolTip {
 )")
         .arg(theme == UiTheme::Dark ? QStringLiteral("#aed4ff") : QStringLiteral("#104e95"),
              theme == UiTheme::Dark ? QStringLiteral("#79b3f1") : QStringLiteral("#113e72"),
-             palette.color(QPalette::Disabled, QPalette::ButtonText).name());
+             palette.color(QPalette::Disabled, QPalette::ButtonText).name(), uiThemeName(theme));
 }
 
 } // namespace MicArray

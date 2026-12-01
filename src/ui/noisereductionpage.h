@@ -10,6 +10,7 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
+class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QTabWidget;
@@ -18,9 +19,11 @@ namespace MicArray {
 
 class CoefficientPad;
 class LiveLocalizationPage;
+class MonitorOutputPanel;
 class NoiseReductionVideoWidget;
 class PowerSpectrumWidget;
 class ProcessingNodeListWidget;
+class WorkspaceSplitter;
 
 class NoiseReductionPage : public QWidget
 {
@@ -33,6 +36,7 @@ public:
     QWidget *connectionSlot() const { return m_connectionSlot; }
     QWidget *sourcePage() const { return m_sourcePage; }
     QTabWidget *functionTabs() const { return m_controlTabs; }
+    void resetPanelLayout();
     void setDeveloperMode(bool enabled);
     void setActive(bool active);
     void setMonitorPaused(bool paused);
@@ -59,7 +63,7 @@ private:
     static constexpr int MaximumPendingFrames = 32;
 
     void buildUi();
-    QWidget *buildDeveloperPanel();
+    QWidget *buildNoisePanel();
     void connectUi();
     void restoreSettings();
     void setBandPassCutoffs(double low, double high);
@@ -81,8 +85,13 @@ private:
     quint64 m_droppedAudioFrames = 0;
     quint64 m_streamGeneration = 0;
     QWidget *m_connectionSlot = nullptr;
+    WorkspaceSplitter *m_columns = nullptr;
+    WorkspaceSplitter *m_leftPanes = nullptr;
+    WorkspaceSplitter *m_rightPanes = nullptr;
+    MonitorOutputPanel *m_monitorPanel = nullptr;
     QWidget *m_sourcePage = nullptr;
-    QWidget *m_developerPanel = nullptr;
+    QWidget *m_nodeControls = nullptr;
+    QPushButton *m_nodeOrderToggle = nullptr;
     QTabWidget *m_controlTabs = nullptr;
     LiveLocalizationPage *m_localization = nullptr;
     NoiseReductionVideoWidget *m_videoView = nullptr;
@@ -90,10 +99,6 @@ private:
     CoefficientPad *m_pad = nullptr;
     QLabel *m_coefficientValues = nullptr;
     QComboBox *m_directionSelectionCombo = nullptr;
-    QComboBox *m_monitorSourceCombo = nullptr;
-    QCheckBox *m_monitorEnabledCheck = nullptr;
-    QDoubleSpinBox *m_monitorGainSpin = nullptr;
-    QSpinBox *m_monitorBufferSpin = nullptr;
     QCheckBox *m_bandPassEnabledCheck = nullptr;
     QComboBox *m_bandPassPresetCombo = nullptr;
     QDoubleSpinBox *m_bandPassLowSpin = nullptr;

@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSlider>
 #include <QTabWidget>
@@ -55,11 +56,13 @@ private slots:
         auto *advanced = workspace.findChild<QTabWidget *>(QStringLiteral("localizationDeveloperTabs"));
         auto *list = workspace.findChild<ProcessingNodeListWidget *>();
         QVERIFY(tabs && loc && advanced && list);
-        for (int index : {1, 2, 3}) {
+        for (int index : {1, 2}) {
             tabs->setCurrentIndex(index);
-            for (int inner = 0; inner < (index == 2 ? advanced->count() : 1); ++inner) {
+            for (int inner = 0; inner < (index == 2 ? advanced->count() : list->count()); ++inner) {
                 if (index == 2) {
                     advanced->setCurrentIndex(inner);
+                } else {
+                    list->setCurrentRow(inner);
                 }
                 auto *panel = qobject_cast<QScrollArea *>(index == 2 ? advanced->currentWidget() : tabs->currentWidget());
                 QVERIFY(panel);
@@ -67,9 +70,7 @@ private slots:
                 QVERIFY2(panel->horizontalScrollBar()->maximum() == 0,
                          qPrintable(QStringLiteral("tab %1/%2 overflows horizontally by %3 px")
                                     .arg(index).arg(inner).arg(panel->horizontalScrollBar()->maximum())));
-                if (index == 3) {
-                    list->setCurrentRow(3);
-                    QCoreApplication::processEvents();
+                if (index == 1 && inner == 3) {
                     QVERIFY(panel->verticalScrollBar()->maximum() > 0);
                 }
             }
@@ -243,7 +244,7 @@ private slots:
         QVERIFY(sliderTop >= labelBottom && sliderTop - labelBottom <= 12);
         const auto count = configured.count();
         workspace.setDeveloperMode(true);
-        for (int tab : {0, 2, 3}) {
+        for (int tab : {0, 2}) {
             tabs->setCurrentIndex(tab);
             QVERIFY(!view->markersVisible());
             QTest::mouseClick(view, Qt::LeftButton, {}, center + QPoint(50, 38));
@@ -294,15 +295,30 @@ private slots:
         QCOMPARE(high->value(), 16000.0);
         QCOMPARE(high->minimum(), 41.0);
         const auto originalOrder = list->postProcessingOrder();
+        workspace.setDeveloperMode(true);
+        workspace.show();
+        auto *selector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
+        auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
+        QVERIFY(selector && order);
+        QCOMPARE(selector->model(), list->model());
+        QVERIFY(!list->isVisible());
+        QTest::mouseClick(order, Qt::LeftButton);
+        QVERIFY(list->isVisible() && up->isVisible() && down->isVisible());
+        QCOMPARE(list->dragDropMode(), QAbstractItemView::InternalMove);
         list->setCurrentRow(0);
         QVERIFY(!up->isEnabled() && !down->isEnabled());
         list->setCurrentRow(1);
         QVERIFY(!up->isEnabled() && down->isEnabled());
         down->click();
         QCOMPARE(list->currentRow(), 2);
+        QCOMPARE(selector->currentIndex(), 2);
+        QCOMPARE(selector->currentData().toInt(), static_cast<int>(originalOrder.first()));
         QCOMPARE(settings.noiseReduction().postProcessingOrder.at(1), originalOrder.first());
         up->click();
         QCOMPARE(settings.noiseReduction().postProcessingOrder, originalOrder);
+        QTest::mouseClick(order, Qt::LeftButton);
+        QVERIFY(!list->isVisible() && selector->isVisible());
+        QCOMPARE(selector->currentIndex(), 1);
     }
 
     void developerStagesUseTheEditedValuesAndRespectBypass()
@@ -313,7 +329,6 @@ private slots:
         workspace.resize(960, 640);
         workspace.setDeveloperMode(true);
         workspace.show();
-        workspace.functionTabs()->setCurrentIndex(3);
         auto *list = workspace.findChild<ProcessingNodeListWidget *>();
         auto *log = workspace.findChild<QCheckBox *>(QStringLiteral("noiseReductionLogMmseEnabledCheck"));
         auto *fft = workspace.findChild<QComboBox *>(QStringLiteral("noiseReductionLogMmseFftSizeCombo"));
@@ -373,6 +388,66 @@ private slots:
         QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 100.0);
     }
 
+    void suppressionNodeSharesTheOperatorEditorAcrossPermissionChanges()
+    {
+        QTemporaryDir temp;
+        const QString ini = temp.filePath(QStringLiteral("settings.ini"));
+        AppSettings settings(ini);
+        NoiseReductionPage workspace(&settings);
+        workspace.resize(960, 640);
+        workspace.show();
+        const auto pads = workspace.findChildren<CoefficientPad *>();
+        QCOMPARE(pads.size(), 1);
+        auto *pad = pads.first();
+        auto *tabs = workspace.functionTabs();
+        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
+        auto *readout = workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues"));
+        auto *selector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
+        auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
+        auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
+        auto *video = workspace.findChild<NoiseReductionVideoWidget *>();
+        QVERIFY(list && readout && marker && video && selector && order);
+        QCOMPARE(tabs->count(), 3);
+        QWidget *noise = tabs->currentWidget();
+        QVERIFY(noise->isAncestorOf(list) && noise->isAncestorOf(pad));
+        QVERIFY(pad->isVisible() && readout->isVisible() && marker->isVisible());
+        QVERIFY(!list->isVisible() && !selector->isVisible() && !order->isVisible());
+        marker->setCurrentIndex(marker->findData(static_cast<int>(NoiseDirectionSelection::SuppressionB2)));
+        QTest::keyClick(pad, Qt::Key_Right);
+        workspace.setDeveloperMode(true);
+        QCOMPARE(tabs->count(), 3);
+        QCOMPARE(tabs->currentWidget(), noise);
+        QVERIFY(selector->isVisible() && !list->isVisible() && pad->isVisible() && readout->isVisible());
+        QCOMPARE(list->nodeIdAtRow(list->currentRow()), ProcessingNodeListWidget::SuppressionNodeId);
+        selector->setFocus();
+        QTest::keyClick(selector, Qt::Key_Down);
+        QVERIFY(!pad->isVisible() && !readout->isVisible());
+        QVERIFY(marker->isVisible() && video->markersVisible());
+        QTest::keyClick(selector, Qt::Key_Up);
+        QVERIFY(pad->isVisible() && readout->isVisible());
+        QTest::keyClick(pad, Qt::Key_Up);
+        QCOMPARE(readout->text(), QStringLiteral("B1  5.25     B2  5.25"));
+        QTest::mouseClick(order, Qt::LeftButton);
+        QVERIFY(list->isVisible());
+        list->setCurrentRow(2);
+        workspace.setDeveloperMode(false);
+        QCOMPARE(tabs->currentWidget(), noise);
+        QVERIFY(!list->isVisible() && pad->isVisible() && readout->isVisible());
+        QVERIFY(marker->isVisible() && video->markersVisible());
+        QCOMPARE(marker->currentData().toInt(), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
+        QCOMPARE(pad->coefficients(), QPointF(5.25, 5.25));
+        QTest::keyClick(pad, Qt::Key_Down);
+        workspace.setDeveloperMode(true);
+        QCOMPARE(list->currentRow(), 2);
+        QCOMPARE(selector->currentIndex(), 2);
+        QVERIFY(!order->isChecked() && !list->isVisible() && !pad->isVisible());
+        list->setCurrentRow(0);
+        QCOMPARE(readout->text(), QStringLiteral("B1  5.25     B2  5.00"));
+        const auto saved = AppSettings(ini).noiseReduction();
+        QCOMPARE(saved.dualB1SuppressionCoefficient, 5.25);
+        QCOMPARE(saved.dualB2SuppressionCoefficient, 5.0);
+    }
+
     void developerControlsAndCameraShareOneView()
     {
         QTemporaryDir temp;
@@ -393,8 +468,10 @@ private slots:
         QVERIFY(advanced && slider);
         QVERIFY(!advanced->isVisible());
         QVERIFY(slider->isVisible());
-        slider->setValue(970);
-        QCOMPARE(settings.liveLocalization().updateIntervalMs, 50);
+        slider->setValue(slider->maximum());
+        QCOMPARE(settings.liveLocalization().updateIntervalMs, 40);
+        QCOMPARE(settings.liveLocalization().heatmapGridColumns, 32);
+        QCOMPARE(settings.liveLocalization().windowSamples, 512);
         QCOMPARE(settings.liveLocalization().displayMode, QStringLiteral("heatmap"));
         workspace.setDeveloperMode(true);
         QVERIFY(advanced->isVisible());
@@ -406,6 +483,103 @@ private slots:
         QVERIFY(qAbs(center.azimuthDegrees - 15) < 0.001);
         workspace.setDeveloperMode(false);
         QVERIFY(!advanced->isVisible());
+    }
+
+    void localizationSpeedAppliesOneCoherentProfileAndRestoresCustomSettings()
+    {
+        QTemporaryDir directory;
+        AppSettings settings(directory.filePath(QStringLiteral("speed.ini")));
+        LiveLocalizationSettings custom;
+        custom.updateIntervalMs = 115;
+        custom.heatmapGridColumns = 84;
+        custom.heatmapGridRows = 51;
+        custom.locatorId = QStringLiteral("obsolete-locator");
+        settings.saveLiveLocalization(custom);
+        LiveLocalizationView view;
+        LiveLocalizationPage page(&settings, &view);
+        auto *speed = page.findChild<QSlider *>(QStringLiteral("localizationSpeedSlider"));
+        auto *name = page.findChild<QLabel *>(QStringLiteral("localizationSpeedName"));
+        auto *gridWidth = page.findChild<QSpinBox *>(QStringLiteral("liveHeatmapGridColumnsSpin"));
+        QVERIFY(speed && name && gridWidth);
+        QVERIFY(!page.findChild<QComboBox *>(QStringLiteral("liveLocalizationLocatorCombo")));
+        QCOMPARE(name->text(), QStringLiteral("自定义"));
+        QCOMPARE(gridWidth->value(), 84);
+        page.setVideoFrame(QImage(160, 90, QImage::Format_RGB32), 0, 0);
+        QSignalSpy configure(&page, &LiveLocalizationPage::configureWorkerRequested);
+        QSignalSpy grids(&page, &LiveLocalizationPage::spatialGridRequested);
+        int previousInterval = 1001;
+        int previousArea = 640 * 360;
+        int previousWindow = 8192;
+        for (int level = speed->minimum(); level <= speed->maximum(); ++level) {
+            speed->setValue(level);
+            QCOMPARE(configure.count(), 1);
+            QCOMPARE(grids.count(), 1);
+            const auto actual = configure.takeFirst().at(0).value<LiveLocalizationSettings>();
+            const auto grid = grids.takeFirst().at(0).value<SpatialResponseGrid>();
+            QCOMPARE(actual.locatorId, LiveLocalizationSettings{}.locatorId);
+            QCOMPARE(grid.columns, actual.heatmapGridColumns);
+            QCOMPARE(grid.rows, actual.heatmapGridRows);
+            QCOMPARE(grid.columns * grid.rows, grid.directions.size());
+            QVERIFY(actual.updateIntervalMs < previousInterval);
+            QVERIFY(grid.directions.size() < previousArea);
+            QVERIFY(actual.windowSamples <= previousWindow);
+            QCOMPARE(settings.liveLocalization().updateIntervalMs, actual.updateIntervalMs);
+            QVERIFY(name->text() != QStringLiteral("自定义"));
+            previousInterval = actual.updateIntervalMs;
+            previousArea = grid.columns * grid.rows;
+            previousWindow = actual.windowSamples;
+        }
+        auto *details = page.findChild<QLabel *>(QStringLiteral("localizationSpeedDetails"));
+        QVERIFY(details);
+        page.setActive(true);
+        const QByteArray audio(AudioFrameDecoder::FramePayloadBytes, 0);
+        for (int frame = 0; frame < 3; ++frame) {
+            page.submitAdjustedAudioFrame(audio, 0, frame * 4167);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(details->text().contains(QStringLiteral("计算")), 3000);
+        QVERIFY(details->text().contains(QStringLiteral("32 × 18")));
+        page.setActive(false);
+        QVERIFY(details->text().contains(QStringLiteral("目标 40 ms")));
+        gridWidth->setValue(85);
+        QCOMPARE(name->text(), QStringLiteral("自定义"));
+        QCOMPARE(settings.liveLocalization().heatmapGridColumns, 85);
+        LiveLocalizationView secondView;
+        LiveLocalizationPage reopened(&settings, &secondView);
+        QCOMPARE(reopened.findChild<QLabel *>(QStringLiteral("localizationSpeedName"))->text(), QStringLiteral("自定义"));
+        QCOMPARE(reopened.findChild<QSpinBox *>(QStringLiteral("liveHeatmapGridColumnsSpin"))->value(), 85);
+    }
+
+    void localizationSpeedSurfaceTracksTheNoisePageTheme()
+    {
+        const auto previousPalette = QApplication::palette();
+        const auto previousStyle = qApp->styleSheet();
+        const auto restoreTheme = qScopeGuard([&] {
+            QApplication::setPalette(previousPalette);
+            qApp->setStyleSheet(previousStyle);
+        });
+        NoiseReductionPage workspace(nullptr);
+        workspace.resize(820, 520);
+        workspace.show();
+        auto *tabs = workspace.functionTabs();
+        auto *loc = workspace.findChild<LiveLocalizationPage *>();
+        auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationSpeedName"));
+        QVERIFY(loc && speed);
+        for (auto theme : {UiTheme::Dark, UiTheme::Light}) {
+            const auto palette = paletteForUiTheme(theme);
+            QApplication::setPalette(palette);
+            qApp->setStyleSheet(styleSheetForUiTheme(theme));
+            tabs->setCurrentIndex(1);
+            auto *noise = qobject_cast<QScrollArea *>(tabs->currentWidget());
+            QVERIFY(noise);
+            QApplication::processEvents();
+            const QColor reference = noise->widget()->grab(QRect(2, 2, 1, 1)).toImage().pixelColor(0, 0);
+            tabs->setCurrentWidget(loc);
+            QApplication::processEvents();
+            auto *panel = speed->parentWidget();
+            const QPoint corner = panel->mapTo(loc, QPoint(0, panel->height() - 1));
+            QCOMPARE(loc->grab(QRect(corner, QSize(1, 1))).toImage().pixelColor(0, 0), reference);
+            QCOMPARE(speed->palette().color(speed->foregroundRole()), palette.color(QPalette::WindowText));
+        }
     }
 
     void sourceSwitchClearsSpectrumAndRejectsPreviousFrames()

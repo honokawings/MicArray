@@ -62,6 +62,8 @@ set(MICARRAY_SOURCES
     src/ui/noisereductionvideowidget.cpp
     src/ui/noisereductionpage.cpp
     src/ui/powerspectrumwidget.cpp
+    src/ui/monitoroutputpanel.cpp
+    src/ui/workspacesplitter.cpp
     src/ui/processingnodelistwidget.cpp
     src/ui/displayformat.cpp
     src/ui/mainwindow.cpp
@@ -122,6 +124,8 @@ set(MICARRAY_HEADERS
     src/ui/noisereductionvideowidget.h
     src/ui/noisereductionpage.h
     src/ui/powerspectrumwidget.h
+    src/ui/monitoroutputpanel.h
+    src/ui/workspacesplitter.h
     src/ui/processingnodelistwidget.h
     src/ui/displayformat.h
     src/ui/mainwindow.h
@@ -139,7 +143,9 @@ qt_add_executable(MicArray
 
 enable_testing()
 
+qt_add_resources(workspace_icons src/ui/workspaceicons.qrc)
 add_library(MicArrayCore STATIC
+    ${workspace_icons}
     ${MICARRAY_SOURCES}
     ${MICARRAY_HEADERS}
 )

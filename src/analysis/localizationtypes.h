@@ -102,6 +102,7 @@ struct LiveLocalizationResult {
     qint64 timestampMicroseconds = 0;
     qint64 elapsedMilliseconds = 0;
     quint64 generation = 0;
+    qint64 scheduledIntervalMs = 0;
 };
 
 struct LiveSpatialResponse {

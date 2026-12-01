@@ -343,6 +343,8 @@ private slots:
     void noiseReductionWorkerRejectsInvalidDirectFrameAndContinues();
     void noiseReductionWorkerResetsRaw48WarningLatchAtEpochBoundaries();
     void noiseReductionWorkerConsumesRawFramesAndPublishesSelectedSources();
+    void rawMonitorShowsFirstMicrophoneBeforeDenoisingIsReady();
+    void changingMonitorGainPreservesAudioAlreadyQueuedForOutput();
     void filtersDenoisedWorkerOutputWhileMonitoringIsDisabled();
     void noiseReductionWorkerHonorsPostProcessingOrder();
     void computesNoiseReductionSpectrumAndSaturatingMonitorGain();
@@ -3822,6 +3824,61 @@ void MediaTest::noiseReductionWorkerConsumesRawFramesAndPublishesSelectedSources
     worker.processRawFrame(payload, 2, 0);
     QCOMPARE(consumed.count(), 21);
     QCOMPARE(plots.count(), previousPlots);
+}
+
+void MediaTest::rawMonitorShowsFirstMicrophoneBeforeDenoisingIsReady()
+{
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.monitorEnabled = false;
+    settings.firstPlotSource = settings.secondPlotSource = settings.monitorSource;
+    worker.configure(settings, 48000);
+    worker.setActive(true);
+    QSignalSpy plots(&worker, &NoiseReductionWorker::plotFrameReady);
+
+    auto payload = constantArrayPayload(0.5f);
+    fillChannelSamples(payload, 0, -4096 * 256);
+    worker.processRawFrame(payload, 1, 0);
+    QCOMPARE(plots.count(), 1);
+    const auto raw = qvariant_cast<NoiseReductionPlotFrame>(plots.takeFirst().at(0));
+    QCOMPARE(raw.first.source, NoiseSignalSource::FirstElement);
+    QCOMPARE(raw.first.waveform, QVector<float>(AudioFrameDecoder::SamplesPerFrame, -0.125f));
+
+    settings.monitorSource = NoiseSignalSource::Denoised;
+    settings.firstPlotSource = settings.secondPlotSource = settings.monitorSource;
+    worker.configure(settings, 48000);
+    QCOMPARE(plots.count(), 0);
+    settings.monitorSource = NoiseSignalSource::FirstElement;
+    settings.firstPlotSource = settings.secondPlotSource = settings.monitorSource;
+    worker.configure(settings, 48000);
+    QCOMPARE(plots.count(), 1);
+    QCOMPARE(qvariant_cast<NoiseReductionPlotFrame>(plots.first().at(0)).first.waveform, raw.first.waveform);
+}
+
+void MediaTest::changingMonitorGainPreservesAudioAlreadyQueuedForOutput()
+{
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorBufferMilliseconds = 50;
+    constexpr int sampleRate = 8000;
+    worker.configure(settings, sampleRate);
+    worker.setActive(true);
+    worker.setMonitorPaused(true);
+    QSignalSpy warnings(&worker, &NoiseReductionWorker::warningRaised);
+    const QByteArray silence(AudioFrameDecoder::FramePayloadBytes, '\0');
+    // Fill both 50 ms of pre-roll and its 50 ms reserve while the sink is paused.
+    for (int frame = 0; frame < 4; ++frame) {
+        worker.processRawFrame(silence, 0, frame * 25000);
+    }
+    QCOMPARE(warnings.size(), 0);
+    settings.monitorGainDb = 6;
+    worker.configure(settings, sampleRate);
+    worker.processRawFrame(silence, 0, 100000);
+    QCOMPARE(warnings.size(), 1);
+    QVERIFY(warnings.first().first().toString().contains(QStringLiteral("缓冲区已满")));
 }
 
 void MediaTest::filtersDenoisedWorkerOutputWhileMonitoringIsDisabled()

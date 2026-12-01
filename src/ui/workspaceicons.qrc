@@ -1,0 +1,8 @@
+<RCC>
+    <qresource prefix="/workspace">
+        <file>icons/chevron-up.png</file>
+        <file>icons/chevron-down.png</file>
+        <file>icons/check-light.png</file>
+        <file>icons/check-dark.png</file>
+    </qresource>
+</RCC>

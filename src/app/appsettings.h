@@ -105,6 +105,8 @@ public:
     AudioSettings audio() const;
     VideoSettings video() const;
     AppearanceSettings appearance() const;
+    QList<int> workspacePaneSizes(const QString &splitter) const;
+    void saveWorkspacePaneSizes(const QString &splitter, const QList<int> &sizes);
     AudioAnalysisSettings audioAnalysis() const;
     LiveLocalizationSettings liveLocalization() const;
     NoiseReductionSettings noiseReduction() const;

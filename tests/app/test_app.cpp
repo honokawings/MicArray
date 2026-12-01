@@ -50,6 +50,7 @@ private slots:
     void invalidLiveLocalizationFieldsFallBackIndependently();
     void invalidHeatmapFocusFallsBackIndependently();
     void usesNoiseReductionProcessingDefaults();
+    void retainsExplicitMonitorSourceFromExistingSettings();
     void persistsNoiseReductionInputSettings();
     void persistsNoiseReductionSettings();
     void migratesLegacyNoiseDirectionCodesToContinuousAngles();
@@ -855,6 +856,7 @@ void AppTest::usesNoiseReductionProcessingDefaults()
     QCOMPARE(actual.dualB1SuppressionCoefficient, 5.0);
     QCOMPARE(actual.dualB2SuppressionCoefficient, 5.0);
     QVERIFY(actual.monitorEnabled);
+    QCOMPARE(actual.monitorSource, NoiseSignalSource::FirstElement);
     QCOMPARE(actual.monitorBufferMilliseconds, 250);
     QVERIFY(!actual.bandPass.enabled);
     QCOMPARE(actual.bandPass.preset, BandPassPreset::Voice);
@@ -887,6 +889,25 @@ void AppTest::usesNoiseReductionProcessingDefaults()
     QCOMPARE(actual.mapping.elevationMaximumDegrees, 90.0);
     QCOMPARE(actual.camera.horizontalFovDegrees, 180.0);
     QCOMPARE(actual.camera.verticalFovDegrees, 180.0);
+}
+
+void AppTest::retainsExplicitMonitorSourceFromExistingSettings()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("existing.ini"));
+    {
+        QSettings legacy(path, QSettings::IniFormat);
+        legacy.setValue(QStringLiteral("noiseReduction/monitorSource"), QStringLiteral("denoised"));
+        legacy.setValue(QStringLiteral("noiseReduction/monitorEnabled"), false);
+        legacy.setValue(QStringLiteral("noiseReduction/monitorGainDb"), -6.0);
+        legacy.setValue(QStringLiteral("noiseReduction/monitorBufferMilliseconds"), 150);
+    }
+    const auto restored = AppSettings(path).noiseReduction();
+    QCOMPARE(restored.monitorSource, NoiseSignalSource::Denoised);
+    QVERIFY(!restored.monitorEnabled);
+    QCOMPARE(restored.monitorGainDb, -6.0);
+    QCOMPARE(restored.monitorBufferMilliseconds, 150);
 }
 
 void AppTest::persistsNoiseReductionInputSettings()

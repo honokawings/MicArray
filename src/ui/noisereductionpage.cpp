@@ -4,9 +4,11 @@
 #include "media/bandpassfilter.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
+#include "ui/monitoroutputpanel.h"
 #include "ui/noisereductionvideowidget.h"
 #include "ui/powerspectrumwidget.h"
 #include "ui/processingnodelistwidget.h"
+#include "ui/workspacesplitter.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -22,6 +24,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
@@ -31,13 +34,20 @@
 namespace MicArray {
 namespace {
 
-void addNoiseSources(QComboBox *combo)
+QScrollArea *scrollablePanel(QWidget *panel, int minimumHeight)
 {
-    combo->addItem(QStringLiteral("第一阵元"), static_cast<int>(NoiseSignalSource::FirstElement));
-    combo->addItem(QStringLiteral("目标声源 A"), static_cast<int>(NoiseSignalSource::EnhancedA));
-    combo->addItem(QStringLiteral("抑制方向 B1"), static_cast<int>(NoiseSignalSource::SuppressionB1));
-    combo->addItem(QStringLiteral("抑制方向 B2"), static_cast<int>(NoiseSignalSource::SuppressionB2));
-    combo->addItem(QStringLiteral("降噪输出"), static_cast<int>(NoiseSignalSource::Denoised));
+    auto *scroll = new QScrollArea;
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setMinimumHeight(minimumHeight);
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(panel);
+    return scroll;
+}
+
+int contentHeight(QWidget *panel, int width)
+{
+    const int height = panel->hasHeightForWidth() ? panel->heightForWidth(width) : panel->sizeHint().height();
+    return std::max(height, panel->minimumSizeHint().height());
 }
 
 void selectData(QComboBox *combo, int value)
@@ -109,11 +119,22 @@ void NoiseReductionPage::setActive(bool active)
 
 void NoiseReductionPage::setDeveloperMode(bool enabled)
 {
-    if (!enabled && m_controlTabs->currentWidget() == m_developerPanel) {
-        m_controlTabs->setCurrentIndex(1);
+    m_monitorPanel->setDeveloperMode(enabled);
+    if (!enabled) {
+        m_nodeOrderToggle->setChecked(false);
     }
-    m_controlTabs->setTabVisible(m_controlTabs->indexOf(m_developerPanel), enabled);
+    m_nodeControls->setVisible(enabled);
+    const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
+    m_nodeParameterStack->setCurrentIndex(enabled ? node + 1 : 0);
     m_localization->setDeveloperMode(enabled);
+    m_leftPanes->refreshDefaultSizes();
+}
+
+void NoiseReductionPage::resetPanelLayout()
+{
+    m_columns->resetSizes();
+    m_leftPanes->resetSizes();
+    m_rightPanes->resetSizes();
 }
 
 void NoiseReductionPage::advanceStreamGeneration()
@@ -171,54 +192,61 @@ void NoiseReductionPage::buildUi()
 {
     auto *root = new QHBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(14);
-    auto *sidebar = new QWidget(this);
-    sidebar->setMinimumWidth(260);
-    sidebar->setMaximumWidth(390);
-    auto *left = new QVBoxLayout(sidebar);
-    left->setContentsMargins(0, 0, 0, 0);
-    left->setSpacing(12);
-    m_connectionSlot = new QWidget(sidebar);
+    m_columns = new WorkspaceSplitter(Qt::Horizontal, QStringLiteral("workspaceColumns"), m_settingsStore, this);
+    root->addWidget(m_columns);
+    m_leftPanes = new WorkspaceSplitter(Qt::Vertical, QStringLiteral("controlPanes"), m_settingsStore, m_columns);
+    m_leftPanes->setMinimumWidth(248);
+    m_connectionSlot = new QWidget;
     auto *connectionLayout = new QVBoxLayout(m_connectionSlot);
     connectionLayout->setContentsMargins(0, 0, 0, 0);
-    left->addWidget(m_connectionSlot);
-    m_controlTabs = new QTabWidget(sidebar);
+    m_leftPanes->addWidget(scrollablePanel(m_connectionSlot, 66));
+    m_monitorPanel = new MonitorOutputPanel;
+    connect(m_monitorPanel, &MonitorOutputPanel::parametersExpandedChanged, m_leftPanes,
+            &WorkspaceSplitter::refreshDefaultSizes);
+    m_leftPanes->addWidget(scrollablePanel(m_monitorPanel, 58));
+    m_controlTabs = new QTabWidget;
     m_controlTabs->setObjectName(QStringLiteral("functionTabs"));
+    m_controlTabs->tabBar()->setObjectName(QStringLiteral("workspaceFunctionBar"));
     m_controlTabs->setUsesScrollButtons(true);
-    left->addWidget(m_controlTabs, 1);
-    root->addWidget(sidebar, 1);
+    m_controlTabs->setMinimumHeight(148);
+    m_leftPanes->addWidget(m_controlTabs);
+    m_columns->addWidget(m_leftPanes);
 
-    auto *right = new QVBoxLayout;
-    right->setSpacing(12);
-    m_videoView = new NoiseReductionVideoWidget(this);
+    m_rightPanes = new WorkspaceSplitter(Qt::Vertical, QStringLiteral("displayPanes"), m_settingsStore, m_columns);
+    m_videoView = new NoiseReductionVideoWidget(m_rightPanes);
     m_videoView->setProjectionMode(NoiseDirectionProjectionMode::CalibratedPinhole);
-    right->addWidget(m_videoView, 1);
-    auto *monitor = new QFrame(this);
-    monitor->setProperty("panel", true);
-    auto *monitorLayout = new QVBoxLayout(monitor);
-    monitorLayout->setContentsMargins(12, 8, 12, 8);
-    monitorLayout->setSpacing(6);
-    auto *monitorRow = new QHBoxLayout;
-    auto *monitorLabel = new QLabel(QStringLiteral("监听频谱"), monitor);
-    m_monitorSourceCombo = new QComboBox(monitor);
-    m_monitorSourceCombo->setObjectName(QStringLiteral("monitorSourceCombo"));
-    m_monitorSourceCombo->setAccessibleName(QStringLiteral("监听源"));
-    addNoiseSources(m_monitorSourceCombo);
-    monitorLabel->setBuddy(m_monitorSourceCombo);
-    monitorRow->addWidget(monitorLabel);
-    monitorRow->addStretch();
-    m_monitorEnabledCheck = new QCheckBox(QStringLiteral("监听"), monitor);
-    m_monitorEnabledCheck->setAccessibleName(QStringLiteral("播放监听音频"));
-    monitorRow->addWidget(m_monitorEnabledCheck);
-    monitorRow->addWidget(m_monitorSourceCombo);
-    monitorLayout->addLayout(monitorRow);
-    m_spectrum = new PowerSpectrumWidget(monitor);
+    m_rightPanes->addWidget(m_videoView);
+    auto *spectrumPanel = new QFrame(m_rightPanes);
+    spectrumPanel->setProperty("panel", true);
+    auto *spectrumLayout = new QVBoxLayout(spectrumPanel);
+    spectrumLayout->setContentsMargins(12, 8, 12, 8);
+    spectrumLayout->setSpacing(6);
+    spectrumLayout->addWidget(new QLabel(QStringLiteral("监听频谱"), spectrumPanel));
+    m_spectrum = new PowerSpectrumWidget(spectrumPanel);
     m_spectrum->setObjectName(QStringLiteral("monitorSpectrum"));
     m_spectrum->setAccessibleName(QStringLiteral("所选监听源的频谱"));
-    m_spectrum->setFixedHeight(108);
-    monitorLayout->addWidget(m_spectrum);
-    right->addWidget(monitor);
-    root->addLayout(right, 3);
+    m_spectrum->setMinimumHeight(68);
+    spectrumLayout->addWidget(m_spectrum, 1);
+    m_rightPanes->addWidget(spectrumPanel);
+    m_columns->addWidget(m_rightPanes);
+
+    m_columns->initialize({tr("控制区与显示区的宽度")}, [this] {
+        const int available = m_columns->width() - m_columns->handleWidth();
+        const int sidebar = std::clamp(qRound(available * 0.30), 264, 388);
+        return QList<int>{sidebar, std::max(1, available - sidebar)};
+    });
+    m_leftPanes->initialize({tr("设备连接与监听输出的高度"), tr("监听输出与功能页的高度")}, [this] {
+        const int available = m_leftPanes->height() - 2 * m_leftPanes->handleWidth();
+        const int connection = std::max(1, contentHeight(m_connectionSlot, m_leftPanes->width()));
+        const int monitor = std::max(1, contentHeight(m_monitorPanel, m_leftPanes->width()));
+        return QList<int>{connection, monitor, std::max(1, available - connection - monitor)};
+    });
+    m_rightPanes->initialize({tr("视频与监听频谱的高度")}, [this] {
+        const int available = m_rightPanes->height() - m_rightPanes->handleWidth();
+        const int spectrum = std::clamp(available / 4, 112, 200);
+        return QList<int>{std::max(1, available - spectrum), spectrum};
+    });
+    m_connectionSlot->installEventFilter(this);
 
     m_sourcePage = new QWidget(m_controlTabs);
     new QVBoxLayout(m_sourcePage);
@@ -228,37 +256,7 @@ void NoiseReductionPage::buildUi()
     sourceScroll->setWidget(m_sourcePage);
     m_controlTabs->addTab(sourceScroll, QStringLiteral("源选择"));
 
-    auto *noise = new QWidget(m_controlTabs);
-    auto *noiseLayout = new QVBoxLayout(noise);
-    noiseLayout->setContentsMargins(14, 16, 14, 12);
-    noiseLayout->setSpacing(10);
-    auto *coeffHeader = new QHBoxLayout;
-    coeffHeader->addWidget(new QLabel(QStringLiteral("双点抑制"), noise));
-    coeffHeader->addStretch();
-    m_coefficientValues = new QLabel(noise);
-    coeffHeader->addWidget(m_coefficientValues);
-    noiseLayout->addLayout(coeffHeader);
-    m_pad = new CoefficientPad(noise);
-    m_pad->setMaximumHeight(205);
-    noiseLayout->addWidget(m_pad);
-    auto *direction = new QLabel(QStringLiteral("视频标记"), noise);
-    m_directionSelectionCombo = new QComboBox(noise);
-    m_directionSelectionCombo->setObjectName(QStringLiteral("directionTargetCombo"));
-    m_directionSelectionCombo->addItem(QStringLiteral("A　目标声源"), static_cast<int>(NoiseDirectionSelection::EnhancedA));
-    m_directionSelectionCombo->addItem(QStringLiteral("B1　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB1));
-    m_directionSelectionCombo->addItem(QStringLiteral("B2　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
-    direction->setBuddy(m_directionSelectionCombo);
-    auto *directions = new QFormLayout;
-    directions->addRow(direction, m_directionSelectionCombo);
-    noiseLayout->addLayout(directions);
-    auto *hint = new QLabel(QStringLiteral("点击视频放置标记，拖动或用方向键微调。"), noise);
-    hint->setWordWrap(true);
-    noiseLayout->addWidget(hint);
-    noiseLayout->addStretch();
-    auto *noiseScroll = new QScrollArea(m_controlTabs);
-    noiseScroll->setFrameShape(QFrame::NoFrame);
-    noiseScroll->setWidgetResizable(true);
-    noiseScroll->setWidget(noise);
+    auto *noiseScroll = buildNoisePanel();
     m_controlTabs->addTab(noiseScroll, QStringLiteral("降噪处理"));
     connect(m_controlTabs, &QTabWidget::currentChanged, this, [this, noiseScroll] {
         m_videoView->setMarkersVisible(m_controlTabs->currentWidget() == noiseScroll);
@@ -266,29 +264,63 @@ void NoiseReductionPage::buildUi()
 
     m_localization = new LiveLocalizationPage(m_settingsStore, m_videoView, m_controlTabs);
     m_controlTabs->addTab(m_localization, QStringLiteral("声源定位"));
-    m_developerPanel = buildDeveloperPanel();
-    m_controlTabs->addTab(m_developerPanel, QStringLiteral("处理参数"));
     m_controlTabs->setCurrentIndex(1);
     setDeveloperMode(false);
 }
 
-QWidget *NoiseReductionPage::buildDeveloperPanel()
+QWidget *NoiseReductionPage::buildNoisePanel()
 {
     auto *scroll = new QScrollArea(m_controlTabs);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     auto *panel = new QWidget(scroll);
     auto *layout = new QVBoxLayout(panel);
-    m_processingNodeList = new ProcessingNodeListWidget(panel);
-    layout->addWidget(m_processingNodeList);
+    layout->setContentsMargins(14, 16, 14, 12);
+    layout->setSpacing(10);
+    m_nodeControls = new QWidget(panel);
+    auto *controlsLayout = new QVBoxLayout(m_nodeControls);
+    controlsLayout->setContentsMargins(0, 0, 0, 0);
+    auto *selection = new QHBoxLayout;
+    auto *nodeLabel = new QLabel(QStringLiteral("处理节点"), m_nodeControls);
+    auto *nodeSelector = new QComboBox(m_nodeControls);
+    nodeSelector->setObjectName(QStringLiteral("processingNodeSelector"));
+    nodeSelector->setAccessibleName(nodeLabel->text());
+    nodeSelector->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    nodeLabel->setBuddy(nodeSelector);
+    m_nodeOrderToggle = new QPushButton(QStringLiteral("排序"), m_nodeControls);
+    m_nodeOrderToggle->setObjectName(QStringLiteral("editProcessingOrderButton"));
+    m_nodeOrderToggle->setAccessibleName(QStringLiteral("调整处理节点顺序"));
+    m_nodeOrderToggle->setCheckable(true);
+    selection->addWidget(nodeLabel);
+    selection->addWidget(nodeSelector, 1);
+    selection->addWidget(m_nodeOrderToggle);
+    controlsLayout->addLayout(selection);
+    auto *orderPanel = new QWidget(m_nodeControls);
+    auto *orderLayout = new QVBoxLayout(orderPanel);
+    orderLayout->setContentsMargins(0, 0, 0, 0);
+    m_processingNodeList = new ProcessingNodeListWidget(orderPanel);
+    m_processingNodeList->setAccessibleName(QStringLiteral("降噪节点顺序"));
+    orderLayout->addWidget(m_processingNodeList);
+    nodeSelector->setModel(m_processingNodeList->model());
+    nodeSelector->setCurrentIndex(m_processingNodeList->currentRow());
+    connect(nodeSelector, &QComboBox::activated, m_processingNodeList,
+            qOverload<int>(&QListWidget::setCurrentRow));
+    connect(m_processingNodeList, &QListWidget::currentRowChanged, nodeSelector, &QComboBox::setCurrentIndex);
     auto *moveRow = new QHBoxLayout;
-    auto *moveUp = new QPushButton(QStringLiteral("上移"), panel);
-    auto *moveDown = new QPushButton(QStringLiteral("下移"), panel);
+    auto *moveUp = new QPushButton(QStringLiteral("上移"), orderPanel);
+    auto *moveDown = new QPushButton(QStringLiteral("下移"), orderPanel);
     moveUp->setObjectName(QStringLiteral("moveProcessingNodeUpButton"));
     moveDown->setObjectName(QStringLiteral("moveProcessingNodeDownButton"));
     moveRow->addWidget(moveUp);
     moveRow->addWidget(moveDown);
-    layout->addLayout(moveRow);
+    orderLayout->addLayout(moveRow);
+    controlsLayout->addWidget(orderPanel);
+    orderPanel->hide();
+    connect(m_nodeOrderToggle, &QPushButton::toggled, this, [this, orderPanel](bool expanded) {
+        m_nodeOrderToggle->setText(expanded ? QStringLiteral("收起") : QStringLiteral("排序"));
+        orderPanel->setVisible(expanded);
+    });
+    layout->addWidget(m_nodeControls);
     auto setMoveAvailability = [this, moveUp, moveDown] {
         const int row = m_processingNodeList->currentRow();
         moveUp->setEnabled(row > 1);
@@ -309,7 +341,22 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
     connect(moveUp, &QPushButton::clicked, this, [moveNode] { moveNode(-1); });
     connect(moveDown, &QPushButton::clicked, this, [moveNode] { moveNode(1); });
     m_nodeParameterStack = new QStackedWidget(panel);
-    m_nodeParameterStack->addWidget(new QLabel(QStringLiteral("请在降噪处理页调整双点系数。"), panel));
+    auto *suppression = new QWidget(m_nodeParameterStack);
+    auto *coefficients = new QVBoxLayout(suppression);
+    coefficients->setContentsMargins(0, 0, 0, 0);
+    auto *coeffHeader = new QHBoxLayout;
+    auto *coeffLabel = new QLabel(QStringLiteral("双点抑制"), suppression);
+    coeffHeader->addWidget(coeffLabel);
+    coeffHeader->addStretch();
+    m_coefficientValues = new QLabel(suppression);
+    m_coefficientValues->setObjectName(QStringLiteral("noiseReductionCoefficientValues"));
+    coeffHeader->addWidget(m_coefficientValues);
+    coefficients->addLayout(coeffHeader);
+    m_pad = new CoefficientPad(suppression);
+    m_pad->setMaximumHeight(205);
+    coeffLabel->setBuddy(m_pad);
+    coefficients->addWidget(m_pad);
+    m_nodeParameterStack->addWidget(suppression);
     layout->addWidget(m_nodeParameterStack);
     auto *bandPassGroup =
         new QGroupBox(QStringLiteral("输出带通滤波"), panel);
@@ -459,18 +506,31 @@ QWidget *NoiseReductionPage::buildDeveloperPanel()
     agcLayout->addRow(QStringLiteral("限幅电平"), m_agcLimiterSpin);
     m_nodeParameterStack->addWidget(agcGroup);
 
-    auto *monitorGroup = new QGroupBox(QStringLiteral("监听输出"), panel);
-    auto *monitorLayout = new QFormLayout(monitorGroup);
-    m_monitorGainSpin = new QDoubleSpinBox(monitorGroup);
-    m_monitorGainSpin->setRange(-60.0, 48.0);
-    m_monitorGainSpin->setSuffix(QStringLiteral(" dB"));
-    m_monitorBufferSpin = new QSpinBox(monitorGroup);
-    m_monitorBufferSpin->setRange(50, 1000);
-    m_monitorBufferSpin->setSingleStep(50);
-    m_monitorBufferSpin->setSuffix(QStringLiteral(" ms"));
-    monitorLayout->addRow(QStringLiteral("增益"), m_monitorGainSpin);
-    monitorLayout->addRow(QStringLiteral("缓冲"), m_monitorBufferSpin);
-    layout->addWidget(monitorGroup);
+    // Size the stack to the selected node so the direction controls stay within reach.
+    const auto fitCurrentNode = [this](int current) {
+        for (int i = 0; i < m_nodeParameterStack->count(); ++i) {
+            const auto policy = i == current ? QSizePolicy::Preferred : QSizePolicy::Ignored;
+            m_nodeParameterStack->widget(i)->setSizePolicy(policy, policy);
+        }
+        m_nodeParameterStack->updateGeometry();
+    };
+    connect(m_nodeParameterStack, &QStackedWidget::currentChanged, this, fitCurrentNode);
+    fitCurrentNode(m_nodeParameterStack->currentIndex());
+
+    auto *direction = new QLabel(QStringLiteral("视频标记"), panel);
+    m_directionSelectionCombo = new QComboBox(panel);
+    m_directionSelectionCombo->setObjectName(QStringLiteral("directionTargetCombo"));
+    m_directionSelectionCombo->addItem(QStringLiteral("A　目标声源"), static_cast<int>(NoiseDirectionSelection::EnhancedA));
+    m_directionSelectionCombo->addItem(QStringLiteral("B1　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB1));
+    m_directionSelectionCombo->addItem(QStringLiteral("B2　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
+    direction->setBuddy(m_directionSelectionCombo);
+    auto *directions = new QFormLayout;
+    directions->addRow(direction, m_directionSelectionCombo);
+    layout->addLayout(directions);
+    auto *hint = new QLabel(QStringLiteral("点击视频放置标记，拖动或用方向键微调。"), panel);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
     for (auto *form : panel->findChildren<QFormLayout *>()) {
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     }
@@ -509,12 +569,7 @@ void NoiseReductionPage::restoreSettings()
     m_pad->setCoefficients(m_settings.dualB1SuppressionCoefficient, m_settings.dualB2SuppressionCoefficient);
     refreshCoefficients();
     refreshDirectionMarkers();
-    m_monitorEnabledCheck->setChecked(m_settings.monitorEnabled);
-    selectData(m_monitorSourceCombo,
-               static_cast<int>(m_settings.monitorSource));
-    m_monitorGainSpin->setValue(m_settings.monitorGainDb);
-    m_monitorBufferSpin->setValue(
-        m_settings.monitorBufferMilliseconds);
+    m_monitorPanel->restore(m_settings);
     m_bandPassEnabledCheck->setChecked(m_settings.bandPass.enabled);
     setBandPassCutoffs(m_settings.bandPass.lowCutoffHz, m_settings.bandPass.highCutoffHz);
     auto &filter = m_settings.bandPass;
@@ -560,20 +615,15 @@ void NoiseReductionPage::restoreSettings()
 void NoiseReductionPage::connectUi()
 {
     auto settingsChanged = [this] { applyDeveloperSettings(); };
-    connect(m_monitorEnabledCheck, &QCheckBox::toggled, this, [this](bool enabled) {
-        m_settings.monitorEnabled = enabled;
+    connect(m_monitorPanel, &MonitorOutputPanel::settingsChanged, this, [this] {
+        const auto previous = m_settings.monitorSource;
+        m_monitorPanel->applyTo(m_settings);
+        if (m_settings.monitorSource != previous) {
+            advanceStreamGeneration();
+            m_spectrum->clear();
+        }
         configure();
     });
-    connect(m_monitorSourceCombo, &QComboBox::currentIndexChanged, this, [this] {
-        advanceStreamGeneration();
-        m_settings.monitorSource = static_cast<NoiseSignalSource>(m_monitorSourceCombo->currentData().toInt());
-        m_settings.firstPlotSource = m_settings.monitorSource;
-        m_settings.secondPlotSource = m_settings.monitorSource;
-        m_spectrum->clear();
-        configure();
-    });
-    connect(m_monitorGainSpin, &QDoubleSpinBox::valueChanged, this, settingsChanged);
-    connect(m_monitorBufferSpin, &QSpinBox::valueChanged, this, settingsChanged);
     connect(m_bandPassEnabledCheck, &QCheckBox::toggled,
             this, settingsChanged);
     connect(m_bandPassPresetCombo, &QComboBox::currentIndexChanged,
@@ -605,7 +655,9 @@ void NoiseReductionPage::connectUi()
             this, customBandPassChanged);
     connect(m_processingNodeList, &ProcessingNodeListWidget::postProcessingOrderChanged, this, settingsChanged);
     connect(m_processingNodeList, &ProcessingNodeListWidget::currentNodeChanged, this, [this](int nodeId) {
-        m_nodeParameterStack->setCurrentIndex(nodeId + 1);
+        if (!m_nodeControls->isHidden()) {
+            m_nodeParameterStack->setCurrentIndex(nodeId + 1);
+        }
     });
     connect(m_logMmseEnabledCheck, &QCheckBox::toggled,
             this, settingsChanged);
@@ -699,8 +751,6 @@ void NoiseReductionPage::moveDirection(NoiseDirectionSelection selection, const 
 void NoiseReductionPage::applyDeveloperSettings()
 {
     auto &value = m_settings;
-    value.monitorGainDb = m_monitorGainSpin->value();
-    value.monitorBufferMilliseconds = m_monitorBufferSpin->value();
     value.bandPass.enabled = m_bandPassEnabledCheck->isChecked();
     value.bandPass.preset = static_cast<BandPassPreset>(
         m_bandPassPresetCombo->currentData().toInt());
@@ -761,7 +811,9 @@ void NoiseReductionPage::setBandPassCutoffs(double low, double high)
 
 bool NoiseReductionPage::eventFilter(QObject *watched, QEvent *event)
 {
-    if (event->type() == QEvent::Wheel) {
+    if (watched == m_connectionSlot && event->type() == QEvent::LayoutRequest) {
+        m_leftPanes->refreshDefaultSizes();
+    } else if (watched != m_connectionSlot && event->type() == QEvent::Wheel) {
         event->ignore();
         return true;
     }

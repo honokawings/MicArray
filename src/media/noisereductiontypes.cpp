@@ -6,13 +6,13 @@ QString noiseSignalSourceName(NoiseSignalSource source)
 {
     switch (source) {
     case NoiseSignalSource::FirstElement:
-        return QStringLiteral("CH0 第一阵元");
+        return QStringLiteral("原始音频");
     case NoiseSignalSource::EnhancedA:
-        return QStringLiteral("CH1 增强 A");
+        return QStringLiteral("目标声源 A");
     case NoiseSignalSource::SuppressionB1:
-        return QStringLiteral("CH2 抑制 B1");
+        return QStringLiteral("抑制方向 B1");
     case NoiseSignalSource::SuppressionB2:
-        return QStringLiteral("CH3 抑制 B2");
+        return QStringLiteral("抑制方向 B2");
     case NoiseSignalSource::Denoised:
         return QStringLiteral("降噪输出");
     }

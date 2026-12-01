@@ -604,6 +604,8 @@ private slots:
     void workerDisablesLocalizationForPartialRecording();
     void workerShutsDownCleanlyInDedicatedThread();
     void liveWorkerAccumulatesRealtimeFrames();
+    void liveWorkerSchedulesCompleteGridPasses_data();
+    void liveWorkerSchedulesCompleteGridPasses();
     void liveWorkerSpatialGridMatchesRefinedPeakAfterDirectionChange();
     void liveWorkerMarksMarginalSpatialPeakUntrusted();
     void liveWorkerClearsSpatialResponseWhenSourceDisappears();
@@ -2595,6 +2597,78 @@ void AudioAnalysisTest::liveWorkerAccumulatesRealtimeFrames()
         }));
 }
 
+void AudioAnalysisTest::liveWorkerSchedulesCompleteGridPasses_data()
+{
+    QTest::addColumn<int>("windowSamples");
+    QTest::addColumn<int>("columns");
+    QTest::addColumn<int>("rows");
+    QTest::addColumn<int>("intervalMs");
+    QTest::newRow("fast") << 512 << 32 << 18 << 40;
+    QTest::newRow("balanced") << 2048 << 64 << 36 << 100;
+    QTest::newRow("detailed") << 4096 << 192 << 108 << 250;
+    QTest::newRow("tight-compute-budget") << 4096 << 192 << 108 << 20;
+}
+
+void AudioAnalysisTest::liveWorkerSchedulesCompleteGridPasses()
+{
+    QFETCH(int, windowSamples);
+    QFETCH(int, columns);
+    QFETCH(int, rows);
+    QFETCH(int, intervalMs);
+    LiveLocalizationSettings settings;
+    settings.windowSamples = windowSamples;
+    settings.updateIntervalMs = intervalMs;
+    LiveLocalizationWorker worker;
+    worker.configure(settings);
+    worker.setSpatialGrid(fieldOfViewGrid(columns, rows), 23);
+    worker.setActive(true);
+    QSignalSpy results(&worker, &LiveLocalizationWorker::localizationReady);
+    QSignalSpy response(&worker, &LiveLocalizationWorker::spatialResponseReady);
+    const auto signal = syntheticPlaneWave(22.0, -8.0);
+    int frame = 0;
+    auto feedThrough = [&](qint64 endUs) {
+        while (frame * 4167LL <= endUs) {
+            const qint64 timestamp = frame * 4167LL;
+            worker.pushAdjustedFrame(syntheticPayload(signal, frame), timestamp / 1'000'000, timestamp % 1'000'000);
+            ++frame;
+        }
+    };
+    feedThrough(329 * 4167LL);
+    QVERIFY(!results.isEmpty());
+    // Slower Debug kits may need more source time to reach the next budgeted pass.
+    const int needed = intervalMs == 250 ? 5 : 2;
+    for (int pass = results.size(); pass < needed; ++pass) {
+        const auto last = results.last().at(0).value<LiveLocalizationResult>();
+        feedThrough(last.timestampMicroseconds + last.scheduledIntervalMs * 1000 + 4167);
+        QVERIFY(results.size() > pass);
+    }
+    QCOMPARE(response.size(), results.size());
+    const int firstFrame = (windowSamples - 1) / AudioFrameDecoder::SamplesPerFrame;
+    QCOMPARE(results.first().at(0).value<LiveLocalizationResult>().timestampMicroseconds, firstFrame * 4167LL);
+    qint64 nextDue = 0;
+    QList<qint64> costs;
+    for (int i = 0; i < results.size(); ++i) {
+        const auto result = results.at(i).at(0).value<LiveLocalizationResult>();
+        const auto grid = response.at(i).at(0).value<LiveSpatialResponse>();
+        QCOMPARE(result.generation, 23u);
+        QCOMPARE(result.timestampMicroseconds, grid.timestampMicroseconds);
+        QCOMPARE(grid.normalizedValues.size(), columns * rows);
+        QVERIFY(result.timestampMicroseconds >= nextDue);
+        QVERIFY(result.scheduledIntervalMs >= intervalMs);
+        QVERIFY(result.scheduledIntervalMs >= (result.elapsedMilliseconds * 5 + 3) / 4);
+        nextDue = result.timestampMicroseconds + 1000 * result.scheduledIntervalMs;
+        costs.append(result.elapsedMilliseconds);
+    }
+    if (intervalMs == 250) {
+        QSignalSpy sample(&worker, &LiveLocalizationWorker::calibrationSampleReady);
+        worker.captureStableDirection(7);
+        QVERIFY2(sample.first().at(1).toBool(), qPrintable(sample.first().at(3).toString()));
+    }
+    std::sort(costs.begin(), costs.end());
+    qInfo() << "grid" << columns << "x" << rows << "passes" << costs.size()
+            << "median full pass:" << costs.at(costs.size() / 2) << "ms";
+}
+
 void AudioAnalysisTest::
 liveWorkerSpatialGridMatchesRefinedPeakAfterDirectionChange()
 {
@@ -2609,6 +2683,7 @@ liveWorkerSpatialGridMatchesRefinedPeakAfterDirectionChange()
     worker.setActive(true);
     QSignalSpy spatial(
         &worker, &LiveLocalizationWorker::spatialResponseReady);
+    QSignalSpy located(&worker, &LiveLocalizationWorker::localizationReady);
     const MultiChannelAudioWindow first =
         syntheticPlaneWave(-45.0, 0.0);
     const MultiChannelAudioWindow second =
@@ -2621,7 +2696,10 @@ liveWorkerSpatialGridMatchesRefinedPeakAfterDirectionChange()
             static_cast<quint32>(frame * 4167));
     }
     spatial.clear();
-    for (int frame = 0; frame <= 10; ++frame) {
+    QVERIFY(!located.isEmpty());
+    const auto firstPass = located.last().at(0).value<LiveLocalizationResult>();
+    const int framesToNextPass = static_cast<int>(firstPass.scheduledIntervalMs * 1000 / 4167) + 1;
+    for (int frame = 0; frame < std::max(11, framesToNextPass); ++frame) {
         const int timelineFrame = frame + 11;
         worker.pushAdjustedFrame(
             syntheticPayload(second, frame),
@@ -2671,6 +2749,7 @@ liveWorkerClearsSpatialResponseWhenSourceDisappears()
     worker.setActive(true);
     QSignalSpy spatial(
         &worker, &LiveLocalizationWorker::spatialResponseReady);
+    QSignalSpy located(&worker, &LiveLocalizationWorker::localizationReady);
     const MultiChannelAudioWindow window =
         syntheticPlaneWave(22.0, -8.0);
     for (int frame = 0; frame <= 10; ++frame) {
@@ -2685,7 +2764,10 @@ liveWorkerClearsSpatialResponseWhenSourceDisappears()
 
     const QByteArray silence(
         AudioFrameDecoder::FramePayloadBytes, char(0));
-    for (int frame = 11; frame <= 30; ++frame) {
+    QVERIFY(!located.isEmpty());
+    const auto firstPass = located.last().at(0).value<LiveLocalizationResult>();
+    const int framesToNextPass = static_cast<int>(firstPass.scheduledIntervalMs * 1000 / 4167) + 1;
+    for (int frame = 11; frame <= 30 + framesToNextPass; ++frame) {
         worker.pushAdjustedFrame(
             silence,
             0,

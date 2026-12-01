@@ -50,6 +50,7 @@ private:
     MultiChannelAudioWindow latestWindow() const;
     void analyzeLatest(qint64 timestampMicroseconds);
     void publishEmptySpatialResponse(qint64 timestampMicroseconds);
+    qint64 scheduledIntervalMs() const;
 
     SoundSourceLocatorRegistry m_registry;
     std::unique_ptr<ISoundSourceLocator> m_locator;
@@ -62,6 +63,7 @@ private:
     qint64 m_totalSamples = 0;
     qint64 m_lastAnalysisTimestamp = -1;
     qint64 m_latestFrameTimestamp = -1;
+    qint64 m_processingCostMs = 0;
     bool m_active = false;
 };
 
