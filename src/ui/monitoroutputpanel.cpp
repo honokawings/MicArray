@@ -113,6 +113,12 @@ void MonitorOutputPanel::setDefaultGainDb(double gainDb)
     updateGainText();
 }
 
+void MonitorOutputPanel::setExternalReferenceEnabled(bool enabled)
+{
+    const auto b2 = NoiseSignalSource::SuppressionB2;
+    m_source->setItemText(m_source->findData(static_cast<int>(b2)), noiseSignalSourceName(b2, enabled));
+}
+
 void MonitorOutputPanel::updateGainText()
 {
     const int value = m_gain->value();

@@ -24,6 +24,7 @@ public:
     void selectRawChannel(int channel);
     void setDeveloperMode(bool enabled);
     void setDefaultGainDb(double gainDb);
+    void setExternalReferenceEnabled(bool enabled);
 
 signals:
     void settingsChanged();

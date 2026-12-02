@@ -40,6 +40,15 @@ struct AppearanceSettings {
     bool operator==(const AppearanceSettings &) const = default;
 };
 
+struct ArrayLevelRange {
+    static constexpr int FloorDbfs = -120;
+    static constexpr int CeilingDbfs = 0;
+    int minimumDbfs = -72;
+    int maximumDbfs = CeilingDbfs;
+
+    bool operator==(const ArrayLevelRange &) const = default;
+};
+
 struct AudioAnalysisSettings {
     QString lastWavePath;
     QString lastPhotoPath;
@@ -93,6 +102,7 @@ struct SliderDefaults {
     double monitorGainDb = 0.0;
     QSize localizationGrid = LiveLocalizationSettings::DefaultGridSize;
     int beamOutlineScalePercent = BeamOutlineDefaultPercent;
+    double externalReferenceGainDb = 0.0;
 
     bool operator==(const SliderDefaults &) const = default;
 };
@@ -117,6 +127,7 @@ public:
     AudioSettings audio() const;
     VideoSettings video() const;
     AppearanceSettings appearance() const;
+    ArrayLevelRange arrayLevelRange() const;
     SliderDefaults sliderDefaults() const;
     QList<int> workspacePaneSizes(const QString &splitter) const;
     void saveWorkspacePaneSizes(const QString &splitter, const QList<int> &sizes);
@@ -130,12 +141,14 @@ public:
     void saveAudio(const AudioSettings &settings);
     void saveVideo(const VideoSettings &settings);
     void saveAppearance(const AppearanceSettings &settings);
+    void saveArrayLevelRange(ArrayLevelRange range);
     void saveSliderDefaults(const SliderDefaults &defaults);
     void saveAudioAnalysis(const AudioAnalysisSettings &settings);
     void saveLiveLocalization(const LiveLocalizationSettings &settings);
     void saveLiveLocalizationGrid(QSize grid);
     void saveNoiseReduction(const NoiseReductionSettings &settings);
     void saveMonitorGainDb(double gainDb);
+    void saveExternalReferenceGainDb(double gainDb);
     void saveRawMonitorChannel(int channel);
     void saveBeamOutlineScalePercent(int percent);
     bool saveGainConfiguration(const GainConfiguration &configuration, QString *error = nullptr);

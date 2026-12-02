@@ -157,6 +157,25 @@ void NoiseReductionVideoWidget::setProjectionMode(
     update();
 }
 
+void NoiseReductionVideoWidget::setB2MarkerVisible(bool visible)
+{
+    if (m_b2MarkerVisible == visible) {
+        return;
+    }
+    m_b2MarkerVisible = visible;
+    if (!visible && m_dragSelection == NoiseDirectionSelection::SuppressionB2) {
+        m_dragSelection.reset();
+        if (m_dragMoved) {
+            emit directionDragCanceled();
+        }
+    }
+    if (!visible && m_selection == NoiseDirectionSelection::SuppressionB2) {
+        m_selection = NoiseDirectionSelection::EnhancedA;
+    }
+    m_beamOutlinesDirty = true;
+    update();
+}
+
 ScanDirection NoiseReductionVideoWidget::
     unprojectVideoPointForCurrentMode(
         const QPointF &normalizedPoint) const
@@ -299,24 +318,26 @@ void NoiseReductionVideoWidget::paintEvent(QPaintEvent *event)
         {QStringLiteral("B2"), QColor(225, 75, 205), m_suppressionB2, NoiseDirectionSelection::SuppressionB2}
     }};
     std::array<size_t, 3> order{0, 1, 2};
-    const auto selected = std::find_if(order.begin(), order.end(), [&](size_t i) {
+    const auto end = m_b2MarkerVisible ? order.end() : order.end() - 1;
+    const auto selected = std::find_if(order.begin(), end, [&](size_t i) {
         return markers[i].selection == m_selection;
     });
-    if (selected != order.end()) {
-        std::rotate(selected, selected + 1, order.end());
+    if (selected != end) {
+        std::rotate(selected, selected + 1, end);
     }
     QTransform toVideo;
     toVideo.translate(target.left(), target.top());
     toVideo.scale(target.width(), target.height());
-    for (size_t i : order) {
+    for (auto it = order.begin(); it != end; ++it) {
+        const size_t i = *it;
         if (m_beamOutlinesDirty) {
             m_beamOutlines[i] = beamOutline(markers[i].direction);
         }
         drawBeamOutline(painter, toVideo.map(m_beamOutlines[i]), markers[i].color);
     }
     m_beamOutlinesDirty = false;
-    for (size_t i : order) {
-        const auto &marker = markers[i];
+    for (auto it = order.begin(); it != end; ++it) {
+        const auto &marker = markers[*it];
         drawTarget(painter, marker.name, marker.color, marker.direction, marker.selection);
     }
 }
@@ -394,6 +415,9 @@ NoiseReductionVideoWidget::hitTarget(const QPointF &point) const
     double closestDistance = std::numeric_limits<double>::max();
     std::optional<NoiseDirectionSelection> closest;
     for (const auto &[selection, target] : targets) {
+        if (selection == NoiseDirectionSelection::SuppressionB2 && !m_b2MarkerVisible) {
+            continue;
+        }
         const auto marker = targetPoint(*target);
         if (!marker.has_value()) {
             continue;

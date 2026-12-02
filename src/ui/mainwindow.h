@@ -45,6 +45,7 @@ private:
     void buildSourcePanel();
     void buildDiagnostics();
     void editSliderDefaults();
+    void editArrayLevelRange();
     void connectSignals();
     void applyTheme(UiTheme theme);
     void updateConnection(DeviceState state);

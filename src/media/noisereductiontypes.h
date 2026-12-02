@@ -120,6 +120,9 @@ struct DirectionControlMapping {
 inline constexpr int BeamOutlineMinimumPercent = 50;
 inline constexpr int BeamOutlineMaximumPercent = 200;
 inline constexpr int BeamOutlineDefaultPercent = 100;
+inline constexpr double ExternalReferenceMinimumGainDb = -60.0;
+inline constexpr double ExternalReferenceMaximumGainDb = 48.0;
+inline constexpr double DualSuppressionMaximum = 10.0;
 
 struct NoiseReductionSettings {
     bool enabled = false;
@@ -137,6 +140,9 @@ struct NoiseReductionSettings {
     NoiseSignalSource monitorSource = NoiseSignalSource::FirstElement;
     int rawMonitorChannel = 0;
     double monitorGainDb = 0.0;
+    bool externalReferenceEnabled = false;
+    QString externalReferenceDeviceName;
+    double externalReferenceGainDb = 0.0;
     NoiseSignalSource firstPlotSource = NoiseSignalSource::EnhancedA;
     NoiseSignalSource secondPlotSource = NoiseSignalSource::Denoised;
     BandPassFilterSettings bandPass;
@@ -175,7 +181,7 @@ struct NoiseReductionPlotFrame {
     qint64 timestampMicroseconds = 0;
 };
 
-QString noiseSignalSourceName(NoiseSignalSource source);
+QString noiseSignalSourceName(NoiseSignalSource source, bool externalReferenceEnabled = false);
 QString noiseReductionDataFlowStageName(NoiseReductionDataFlowStage stage);
 QString noiseReductionDataFlowStageKey(NoiseReductionDataFlowStage stage);
 QVector<NoisePostProcessingNode> normalizedPostProcessingOrder(

@@ -25,6 +25,7 @@
 #include "media/audiorecorder.h"
 #include "media/bandpassfilter.h"
 #include "media/channelgainprocessor.h"
+#include "media/externalreferenceinput.h"
 #include "media/fractionaldelaybeamformer.h"
 #include "media/gainprofilestore.h"
 #include "media/logmmseprocessor.h"
@@ -336,6 +337,9 @@ private slots:
     void noiseReductionWorkerCapturesConfiguredPostProcessingOrder();
     void noiseReductionWorkerStopsCapturingWhenStagesAreCleared();
     void noiseReductionWorkerKeepsFpgaLogicalChannelMapping();
+    void externalReferenceSelectsTheFirstMatchingInput();
+    void externalReferenceConvertsPartialStereoPacketsAndClearsStaleAudio();
+    void externalReferenceReplacesOnlyB2InTheProcessingChain();
     void noiseReductionWorkerUsesSoftwareBeamformingDirections();
     void noiseReductionWorkerKeepsHistoryAcrossAngleChanges();
     void noiseReductionWorkerResetsBeamformerAfterDeactivate();
@@ -2837,7 +2841,7 @@ void MediaTest::appliesFixedWienerCoefficientsIndependently()
     WienerNoiseReducer suppressB1;
     suppressB1.setAlgorithm(NoiseReductionAlgorithm::FixedParameterWiener);
     suppressB1.setMode(NoiseReductionMode::TwoPoint);
-    suppressB1.setSuppressionCoefficients(3.0, 9.0, 0.0);
+    suppressB1.setSuppressionCoefficients(3.0, 10.0, 0.0);
     const QVector<float> b1Output =
         suppressB1.process(enhancedDual, b1, b2);
     QVERIFY(toneAmplitude(b1Output, 750.0, SampleRate, SettlingSamples)
@@ -2847,12 +2851,19 @@ void MediaTest::appliesFixedWienerCoefficientsIndependently()
     WienerNoiseReducer suppressB2;
     suppressB2.setAlgorithm(NoiseReductionAlgorithm::FixedParameterWiener);
     suppressB2.setMode(NoiseReductionMode::TwoPoint);
-    suppressB2.setSuppressionCoefficients(3.0, 0.0, 9.0);
+    suppressB2.setSuppressionCoefficients(3.0, 0.0, 10.0);
     const QVector<float> b2Output =
         suppressB2.process(enhancedDual, b1, b2);
     QVERIFY(toneAmplitude(b2Output, 3000.0, SampleRate, SettlingSamples)
             < toneAmplitude(b2Output, 750.0, SampleRate, SettlingSamples)
                 * 0.2);
+
+    suppressB1.reset();
+    suppressB1.setSuppressionCoefficients(3.0, 15.25, -1.0);
+    QCOMPARE(suppressB1.process(enhancedDual, b1, b2), b1Output);
+    suppressB2.reset();
+    suppressB2.setSuppressionCoefficients(3.0, -1.0, 100.0);
+    QCOMPARE(suppressB2.process(enhancedDual, b1, b2), b2Output);
 }
 
 void MediaTest::changingCoefficientsKeepsTheCurrentAudioWindow()
@@ -3386,6 +3397,147 @@ void MediaTest::noiseReductionWorkerKeepsFpgaLogicalChannelMapping()
     for (float sample : secondPlot.second.waveform) {
         QCOMPARE(sample, 1000.0f / 32768.0f);
     }
+}
+
+void MediaTest::externalReferenceSelectsTheFirstMatchingInput()
+{
+    const QStringList devices{"USB", "Mic", "Mic"};
+    QCOMPARE(externalReferenceDeviceIndex({}, "Mic"), -1);
+    QCOMPARE(externalReferenceDeviceIndex(devices, {}), 0);
+    QCOMPARE(externalReferenceDeviceIndex(devices, "disconnected"), 0);
+    QCOMPARE(externalReferenceDeviceIndex(devices, "Mic"), 1);
+    QCOMPARE(externalReferenceDeviceIndex({"Mic", "USB"}, "USB"), 1);
+}
+
+void MediaTest::externalReferenceConvertsPartialStereoPacketsAndClearsStaleAudio()
+{
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false;
+    settings.externalReferenceEnabled = true;
+    settings.externalReferenceDeviceName = "USB";
+    settings.firstPlotSource = settings.secondPlotSource = NoiseSignalSource::SuppressionB2;
+    QSignalSpy capture(&worker, &NoiseReductionWorker::externalReferenceCaptureRequested);
+    QSignalSpy plots(&worker, &NoiseReductionWorker::plotFrameReady);
+    worker.configure(settings, 48000);
+    QVERIFY(!capture.last().at(0).toBool());
+    // A loaded, stopped recording can present a frame before the user starts playback.
+    worker.setMonitorPaused(true);
+    worker.setActive(true);
+    QVERIFY(!capture.last().at(0).toBool());
+    worker.setMonitorPaused(false);
+    QVERIFY(capture.last().at(0).toBool());
+    QCOMPARE(capture.last().at(1).toString(), settings.externalReferenceDeviceName);
+    capture.clear();
+
+    QAudioFormat stereo;
+    stereo.setSampleRate(44100);
+    stereo.setChannelCount(2);
+    stereo.setSampleFormat(QAudioFormat::Float);
+    QVector<float> source;
+    for (int frame = 0; frame < 184; ++frame) {
+        const float value = frame * 50.0f / 44100.0f;
+        source.append(value + 0.1f);
+        source.append(value - 0.1f);
+    }
+    const QByteArray pcm(reinterpret_cast<const char *>(source.constData()), source.size() * sizeof(float));
+    for (qsizetype i = 0; i < pcm.size(); i += 37) {
+        worker.appendExternalReferencePcm(pcm.mid(i, 37), stereo);
+    }
+    worker.setExternalReferenceGainDb(20.0 * std::log10(2.0));
+    QVERIFY(capture.isEmpty());
+    const auto array = constantArrayPayload(0.25f);
+    worker.processRawFrame(array, 1, 0);
+    QCOMPARE(plots.size(), 1);
+    const auto signal = plots.last().at(0).value<NoiseReductionPlotFrame>().first.waveform;
+    QCOMPARE(signal.size(), AudioFrameDecoder::SamplesPerFrame);
+    for (int sample = 0; sample < signal.size(); ++sample) {
+        QVERIFY(std::abs(signal[sample] - sample * 100.0f / 48000) < 1.0e-6f);
+    }
+
+    // Only the latest 50 ms of the microphone survive a backlog of array frames.
+    QAudioFormat mono = stereo;
+    mono.setSampleRate(48000);
+    mono.setChannelCount(1);
+    QVector<float> overflow(2600, 1.0f);
+    std::fill_n(overflow.begin(), 200, -1.0f);
+    worker.appendExternalReferencePcm(
+        QByteArray(reinterpret_cast<const char *>(overflow.constData()), overflow.size() * sizeof(float)), mono);
+    worker.processRawFrame(array, 1, 50000);
+    QCOMPARE(plots.last().at(0).value<NoiseReductionPlotFrame>().first.waveform.last(200),
+             QVector<float>(200, 1.0f));
+    worker.setMonitorPaused(true);
+    QVERIFY(!capture.last().at(0).toBool());
+    worker.setMonitorPaused(false);
+    QVERIFY(capture.last().at(0).toBool());
+    worker.processRawFrame(array, 1, 100000);
+    QCOMPARE(plots.last().at(0).value<NoiseReductionPlotFrame>().first.waveform.last(200),
+             QVector<float>(200, 0.0f));
+    worker.finishMonitorStream();
+    QVERIFY(!capture.last().at(0).toBool());
+    settings.externalReferenceDeviceName = "other";
+    worker.configure(settings, 48000);
+    QVERIFY(!capture.last().at(0).toBool());
+    settings.externalReferenceEnabled = false;
+    worker.configure(settings, 48000);
+    worker.processRawFrame(array, 2, 0);
+    QCOMPARE(plots.last().at(0).value<NoiseReductionPlotFrame>().first.waveform,
+             QVector<float>(200, 0.25f));
+}
+
+void MediaTest::externalReferenceReplacesOnlyB2InTheProcessingChain()
+{
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false;
+    settings.mode = NoiseReductionMode::TwoPoint;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.externalReferenceEnabled = true;
+    settings.firstPlotSource = NoiseSignalSource::SuppressionB2;
+    settings.secondPlotSource = NoiseSignalSource::Denoised;
+    worker.configure(settings, 48000);
+    worker.setActive(true);
+    QSignalSpy plots(&worker, &NoiseReductionWorker::plotFrameReady);
+    QAudioFormat mono;
+    mono.setSampleRate(48000);
+    mono.setChannelCount(1);
+    mono.setSampleFormat(QAudioFormat::Int16);
+    const qint16 value = 16000;
+    const float reference = mono.normalizedSampleValue(&value);
+    const QVector<qint16> microphone(200, value);
+    const QByteArray pcm(reinterpret_cast<const char *>(microphone.constData()), microphone.size() * sizeof(value));
+    FractionalDelayBeamformer beamformer;
+    beamformer.configure(48000, settings.enhancedA, settings.suppressionB1, settings.suppressionB2);
+    WienerNoiseReducer reducer;
+    reducer.setMode(settings.mode);
+    reducer.setSuppressionCoefficients(settings.singleSuppressionCoefficient,
+                                       settings.dualB1SuppressionCoefficient, settings.dualB2SuppressionCoefficient);
+    QVector<float> expectedA, expectedB1, expectedOutput;
+    for (int frame = 0; frame < 10; ++frame) {
+        const auto array = planeWavePayload(frame * 200, 3.0, -8.0, 1200.0);
+        const auto native = beamformer.process(array);
+        expectedA += native.enhancedA;
+        expectedB1 += native.suppressionB1;
+        expectedOutput += reducer.process(native.enhancedA, native.suppressionB1, QVector<float>(200, reference));
+        worker.appendExternalReferencePcm(pcm, mono);
+        worker.processRawFrame(array, 1, frame * 50000);
+    }
+    QVERIFY(!plots.isEmpty());
+    const auto actual = plots.last().at(0).value<NoiseReductionPlotFrame>();
+    QCOMPARE(actual.first.waveform, QVector<float>(actual.first.waveform.size(), reference));
+    QVERIFY(actual.second.waveform.size() >= WienerNoiseReducer::HopSize);
+    QCOMPARE(actual.second.waveform, expectedOutput.first(actual.second.waveform.size()));
+    settings.firstPlotSource = NoiseSignalSource::EnhancedA;
+    settings.secondPlotSource = NoiseSignalSource::SuppressionB1;
+    settings.monitorSource = NoiseSignalSource::EnhancedA;
+    worker.configure(settings, 48000);
+    const auto arraySources = plots.last().at(0).value<NoiseReductionPlotFrame>();
+    QCOMPARE(arraySources.first.source, NoiseSignalSource::EnhancedA);
+    QCOMPARE(arraySources.second.source, NoiseSignalSource::SuppressionB1);
+    QCOMPARE(arraySources.first.waveform, expectedA);
+    QCOMPARE(arraySources.second.waveform, expectedB1);
 }
 
 void MediaTest::noiseReductionWorkerUsesSoftwareBeamformingDirections()

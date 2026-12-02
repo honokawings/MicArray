@@ -35,6 +35,7 @@ public:
     void setCurrentSelection(NoiseDirectionSelection selection);
     void setBeamOutlineScalePercent(int percent);
     void setMarkersVisible(bool visible);
+    void setB2MarkerVisible(bool visible);
     bool markersVisible() const { return m_markersVisible; }
     void setProjectionMode(NoiseDirectionProjectionMode mode);
     NoiseDirectionProjectionMode projectionMode() const
@@ -95,6 +96,7 @@ private:
     NoiseDirectionProjectionMode m_projectionMode =
         NoiseDirectionProjectionMode::AngularWideAngle;
     bool m_markersVisible = true;
+    bool m_b2MarkerVisible = true;
 };
 
 } // namespace MicArray

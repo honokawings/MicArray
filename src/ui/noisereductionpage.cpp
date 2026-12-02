@@ -2,6 +2,7 @@
 
 #include "media/audioframedecoder.h"
 #include "media/bandpassfilter.h"
+#include "media/externalreferenceinput.h"
 #include "ui/arraylevelwidget.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
@@ -12,6 +13,7 @@
 #include "ui/processingnodelistwidget.h"
 #include "ui/workspacesplitter.h"
 
+#include <QAudioDevice>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -21,6 +23,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMediaDevices>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -56,6 +59,7 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
     restoreSettings();
     connectUi();
     m_workerThread.setObjectName(QStringLiteral("NoiseReductionThread"));
+    new ExternalReferenceInput(m_worker);
     m_worker->moveToThread(&m_workerThread);
     connect(&m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(this, &NoiseReductionPage::configureWorkerRequested,
@@ -75,7 +79,7 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
             && frame.first.source == m_settings.monitorSource
             && (frame.first.source != NoiseSignalSource::FirstElement
                 || frame.rawMonitorChannel == m_settings.rawMonitorChannel)) {
-            m_spectrum->setSpectrum(noiseSignalSourceName(frame.first.source),
+            m_spectrum->setSpectrum(noiseSignalSourceName(frame.first.source, m_settings.externalReferenceEnabled),
                                     frame.first.spectrumDbfs, frame.sampleRate);
         }
     });
@@ -91,6 +95,7 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
 
 NoiseReductionPage::~NoiseReductionPage()
 {
+    m_externalGain->setSliderDown(false);
     savePendingMonitorGain();
     saveBeamOutlineScale();
     QMetaObject::invokeMethod(m_worker, &NoiseReductionWorker::shutdown, Qt::BlockingQueuedConnection);
@@ -117,6 +122,7 @@ void NoiseReductionPage::setActive(bool active)
 void NoiseReductionPage::setDeveloperMode(bool enabled)
 {
     m_monitorPanel->setDeveloperMode(enabled);
+    m_externalControls->setVisible(enabled);
     if (!enabled) {
         m_nodeOrderToggle->setChecked(false);
         if (m_beamOutlineScale->hasFocus()) {
@@ -142,9 +148,16 @@ void NoiseReductionPage::setSliderDefaults(const SliderDefaults &defaults)
     m_monitorPanel->setDefaultGainDb(defaults.monitorGainDb);
     m_localization->setDefaultGrid(defaults.localizationGrid);
     m_defaultOutlinePercent = defaults.beamOutlineScalePercent;
+    m_defaultExternalGainDb = defaults.externalReferenceGainDb;
+    m_externalGain->setToolTip(tr("双击恢复为 %1 dB。").arg(m_defaultExternalGainDb));
     const QString hint = tr("双击恢复为 %1%。100% 对应 2 kHz 半功率范围。").arg(m_defaultOutlinePercent);
     m_beamOutlineScale->setToolTip(hint);
     m_beamOutlineScale->setAccessibleDescription(hint);
+}
+
+void NoiseReductionPage::setArrayLevelRange(ArrayLevelRange range)
+{
+    m_arrayLevels->setColorRange(range);
 }
 
 void NoiseReductionPage::advanceStreamGeneration()
@@ -285,6 +298,39 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(14, 16, 14, 12);
     layout->setSpacing(10);
+    m_externalReference = new QCheckBox(tr("外置参考接入 B2"), panel);
+    m_externalReference->setObjectName(QStringLiteral("externalReferenceEnabled"));
+    layout->addWidget(m_externalReference);
+    m_externalControls = new QWidget(panel);
+    auto *externalForm = new QFormLayout(m_externalControls);
+    externalForm->setContentsMargins(0, 0, 0, 0);
+    m_externalDevice = new QComboBox(m_externalControls);
+    m_externalDevice->setObjectName(QStringLiteral("externalReferenceDevice"));
+    m_externalDevice->setPlaceholderText(tr("无可用麦克风"));
+    m_externalDevice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    externalForm->addRow(tr("参考麦克风"), m_externalDevice);
+    auto *gainRow = new QHBoxLayout;
+    m_externalGain = new ParameterSlider(Qt::Horizontal, m_externalControls);
+    m_externalGain->setObjectName(QStringLiteral("externalReferenceGain"));
+    m_externalGain->setAccessibleName(tr("外置参考增益"));
+    m_externalGain->setRange(qRound(ExternalReferenceMinimumGainDb * 100), qRound(ExternalReferenceMaximumGainDb * 100));
+    m_externalGain->setSingleStep(50);
+    m_externalGain->setPageStep(300);
+    m_externalGain->installEventFilter(this);
+    m_externalGainValue = new QLabel(m_externalControls);
+    m_externalGainValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_externalGainValue->setMinimumWidth(m_externalGainValue->fontMetrics().horizontalAdvance(QStringLiteral("-60.00 dB")));
+    gainRow->addWidget(m_externalGain, 1);
+    gainRow->addWidget(m_externalGainValue);
+    auto *gainLabel = new QLabel(tr("参考增益"), m_externalControls);
+    gainLabel->setBuddy(m_externalGain);
+    externalForm->addRow(gainLabel, gainRow);
+    layout->addWidget(m_externalControls);
+    m_externalStatus = new QLabel(panel);
+    m_externalStatus->setObjectName(QStringLiteral("externalReferenceStatus"));
+    m_externalStatus->setTextFormat(Qt::PlainText);
+    m_externalStatus->setWordWrap(true);
+    layout->addWidget(m_externalStatus);
     m_nodeControls = new QWidget(panel);
     auto *controlsLayout = new QVBoxLayout(m_nodeControls);
     controlsLayout->setContentsMargins(0, 0, 0, 0);
@@ -353,6 +399,7 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     suppression->setMaximumWidth(300);
     auto *coefficients = new QVBoxLayout(suppression);
     coefficients->setContentsMargins(0, 0, 0, 0);
+    coefficients->setAlignment(Qt::AlignTop);
     auto *coeffHeader = new QHBoxLayout;
     auto *coeffLabel = new QLabel(QStringLiteral("双点抑制"), suppression);
     coeffHeader->addWidget(coeffLabel);
@@ -362,9 +409,8 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     coeffHeader->addWidget(m_coefficientValues);
     coefficients->addLayout(coeffHeader);
     m_pad = new CoefficientPad(suppression);
-    m_pad->setMaximumHeight(205);
     coeffLabel->setBuddy(m_pad);
-    coefficients->addWidget(m_pad);
+    coefficients->addWidget(m_pad, 0, Qt::AlignHCenter | Qt::AlignTop);
     m_beamOutlineRow = new QWidget(suppression);
     auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
     outlineLayout->setContentsMargins(0, 0, 0, 0);
@@ -583,8 +629,16 @@ QWidget *NoiseReductionPage::buildNoisePanel()
 
 void NoiseReductionPage::restoreSettings()
 {
+    if (m_settingsStore) {
+        setArrayLevelRange(m_settingsStore->arrayLevelRange());
+    }
     setSliderDefaults(m_settingsStore ? m_settingsStore->sliderDefaults() : SliderDefaults{});
     m_settings = m_settingsStore ? m_settingsStore->noiseReduction() : NoiseReductionSettings {};
+    m_externalReference->setChecked(m_settings.externalReferenceEnabled);
+    m_externalGain->setValue(qRound(m_settings.externalReferenceGainDb * 100.0));
+    m_externalGainValue->setText(tr("%1 dB").arg(m_settings.externalReferenceGainDb));
+    refreshExternalReferenceDevices();
+    updateExternalReferenceRoute();
     m_settings.enabled = true;
     m_settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
     m_settings.reuseLocalizationVideoCalibration = true;
@@ -652,6 +706,54 @@ void NoiseReductionPage::restoreSettings()
 
 void NoiseReductionPage::connectUi()
 {
+    auto *devices = new QMediaDevices(this);
+    connect(devices, &QMediaDevices::audioInputsChanged, this, &NoiseReductionPage::refreshExternalReferenceDevices);
+    connect(m_worker, &NoiseReductionWorker::externalReferenceStatusChanged, this, [this](const QString &message) {
+        m_externalCaptureError = message;
+        refreshExternalReferenceStatus();
+    });
+    const auto referenceSourceChanged = [this](bool routeChanged) {
+        if (routeChanged && (m_settings.monitorSource == NoiseSignalSource::SuppressionB2
+                             || m_settings.monitorSource == NoiseSignalSource::Denoised)) {
+            advanceStreamGeneration();
+            m_spectrum->clear();
+        }
+        configure();
+    };
+    connect(m_externalReference, &QCheckBox::toggled, this, [this, referenceSourceChanged](bool enabled) {
+        m_settings.externalReferenceEnabled = enabled;
+        updateExternalReferenceRoute();
+        refreshExternalReferenceStatus();
+        referenceSourceChanged(true);
+    });
+    connect(m_externalDevice, &QComboBox::textActivated, this, [this, referenceSourceChanged](const QString &name) {
+        if (name == m_settings.externalReferenceDeviceName) {
+            return;
+        }
+        m_settings.externalReferenceDeviceName = name;
+        m_externalDevice->setToolTip(name);
+        referenceSourceChanged(m_settings.externalReferenceEnabled);
+    });
+    const auto saveReferenceGain = [this] {
+        if (m_settingsStore) {
+            m_settingsStore->saveExternalReferenceGainDb(m_settings.externalReferenceGainDb);
+        }
+    };
+    connect(m_externalGain, &ParameterSlider::resetRequested, this, [this] {
+        m_externalGain->setValue(qRound(m_defaultExternalGainDb * 100.0));
+    });
+    connect(m_externalGain, &QSlider::valueChanged, this, [this, saveReferenceGain](int value) {
+        m_settings.externalReferenceGainDb = value / 100.0;
+        const QString text = tr("%1 dB").arg(m_settings.externalReferenceGainDb);
+        m_externalGainValue->setText(text);
+        m_externalGain->setAccessibleDescription(text);
+        emit externalReferenceGainChanged(m_settings.externalReferenceGainDb);
+        if (!m_externalGain->isSliderDown()) {
+            saveReferenceGain();
+        }
+    });
+    connect(m_externalGain, &QSlider::sliderReleased, this, saveReferenceGain);
+    connect(this, &NoiseReductionPage::externalReferenceGainChanged, m_worker, &NoiseReductionWorker::setExternalReferenceGainDb);
     connect(m_beamOutlineScale, &ParameterSlider::resetRequested, this, [this] {
         m_beamOutlineScale->setValue(m_defaultOutlinePercent);
     });
@@ -789,6 +891,48 @@ void NoiseReductionPage::refreshDirectionMarkers()
     m_videoView->setDirectionTargets(m_settings.enhancedA, m_settings.suppressionB1, m_settings.suppressionB2);
 }
 
+void NoiseReductionPage::refreshExternalReferenceDevices()
+{
+    QStringList names;
+    const auto devices = QMediaDevices::audioInputs();
+    for (const auto &device : devices) {
+        names.append(device.description());
+    }
+    const auto &preferred = m_settings.externalReferenceDeviceName;
+    m_externalDevice->clear();
+    m_externalDevice->addItems(names);
+    m_externalDevice->setCurrentIndex(externalReferenceDeviceIndex(names, preferred));
+    m_externalDevice->setEnabled(!names.isEmpty());
+    m_externalDevice->setToolTip(!preferred.isEmpty() && !names.contains(preferred) && !names.isEmpty()
+        ? tr("首选麦克风“%1”未连接，当前使用“%2”。").arg(preferred, m_externalDevice->currentText())
+        : m_externalDevice->currentText());
+    refreshExternalReferenceStatus();
+}
+
+void NoiseReductionPage::refreshExternalReferenceStatus()
+{
+    const QString issue = m_externalDevice->count() == 0 ? tr("未检测到麦克风，B2 暂无输入。") : m_externalCaptureError;
+    m_externalStatus->setText(issue);
+    m_externalStatus->setVisible(m_externalReference->isChecked() && !issue.isEmpty());
+}
+
+void NoiseReductionPage::updateExternalReferenceRoute()
+{
+    const bool external = m_settings.externalReferenceEnabled;
+    m_videoView->setB2MarkerVisible(!external);
+    m_monitorPanel->setExternalReferenceEnabled(external);
+    const int b2 = static_cast<int>(NoiseDirectionSelection::SuppressionB2);
+    const int index = m_directionSelectionCombo->findData(b2);
+    if (external && index >= 0) {
+        if (m_directionSelectionCombo->currentIndex() == index) {
+            m_directionSelectionCombo->setCurrentIndex(0);
+        }
+        m_directionSelectionCombo->removeItem(index);
+    } else if (!external && index < 0) {
+        m_directionSelectionCombo->addItem(tr("B2　抑制方向"), b2);
+    }
+}
+
 void NoiseReductionPage::moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished)
 {
     const auto direction = m_videoView->unprojectVideoPointForCurrentMode(point);
@@ -892,8 +1036,8 @@ void NoiseReductionPage::setBandPassCutoffs(double low, double high)
 
 bool NoiseReductionPage::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == m_beamOutlineScale && event->type() == QEvent::Hide && m_beamOutlineScale->isSliderDown()) {
-        m_beamOutlineScale->setSliderDown(false);
+    if ((watched == m_beamOutlineScale || watched == m_externalGain) && event->type() == QEvent::Hide) {
+        static_cast<ParameterSlider *>(watched)->setSliderDown(false);
     } else if (event->type() == QEvent::Wheel) {
         event->ignore();
         return true;

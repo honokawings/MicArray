@@ -74,7 +74,7 @@ void AppTest::persistsSliderDefaultsSeparatelyFromActiveValues()
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(QStringLiteral("settings.ini"));
-    const SliderDefaults custom{-10.45, QSize(85, 51), 145};
+    const SliderDefaults custom{-10.45, QSize(85, 51), 145, -3.75};
     {
         AppSettings legacy(path);
         legacy.saveMonitorGainDb(-6.0);

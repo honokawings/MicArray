@@ -174,6 +174,23 @@ private slots:
         QCOMPARE(picked.size(), 1);
         QCOMPARE(grabbed.size(), 0);
 
+        view.setCurrentSelection(NoiseDirectionSelection::SuppressionB2);
+        view.setB2MarkerVisible(false);
+        const auto external = render();
+        QVERIFY(!traceNear(external, pixel(36, 0), magenta));
+        QVERIFY(!traceNear(external, pixel(23.36, 0), magenta));
+        QVERIFY(traceNear(external, pixel(11.02, 0), green));
+        QVERIFY(traceNear(external, pixel(-23.36, 0), orange));
+        QTest::mouseClick(&view, Qt::LeftButton, {}, pixel(36, 0));
+        QCOMPARE(picked.size(), 2);
+        QVERIFY(grabbed.isEmpty());
+        QSignalSpy finished(&view, &NoiseReductionVideoWidget::directionDragFinished);
+        QTest::keyClick(&view, Qt::Key_Home);
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.takeFirst().first().value<NoiseDirectionSelection>(), NoiseDirectionSelection::EnhancedA);
+        view.setB2MarkerVisible(true);
+        QVERIFY(traceNear(render(), pixel(23.36, 0), magenta));
+
         camera.rollDegrees = 28;
         camera.horizontalFovDegrees = 75;
         view.setCameraView(camera);
@@ -494,11 +511,17 @@ private slots:
     void migratesLegacyModesAndChangesCoefficients()
     {
         QTemporaryDir temp;
-        AppSettings settings(temp.filePath(QStringLiteral("settings.ini")));
+        const QString path = temp.filePath(QStringLiteral("settings.ini"));
+        AppSettings settings(path);
         NoiseReductionSettings legacy;
         legacy.algorithm = NoiseReductionAlgorithm::AdaptiveWiener;
         legacy.monitorEnabled = false;
         settings.saveNoiseReduction(legacy);
+        {
+            QSettings raw(path, QSettings::IniFormat);
+            raw.setValue(QStringLiteral("noiseReduction/dualB1SuppressionCoefficient"), 27.5);
+            raw.setValue(QStringLiteral("noiseReduction/dualB2SuppressionCoefficient"), 3.75);
+        }
         NoiseReductionPage workspace(&settings);
         QCOMPARE(workspace.currentSettings().mode, NoiseReductionMode::TwoPoint);
         QCOMPARE(workspace.currentSettings().algorithm, NoiseReductionAlgorithm::FixedParameterWiener);
@@ -507,13 +530,19 @@ private slots:
         QVERIFY(workspace.currentSettings().enabled);
         auto *pad = workspace.findChild<CoefficientPad *>();
         QVERIFY(pad);
+        QCOMPARE(pad->coefficients(), QPointF(10.0, 3.75));
+        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->rect().center());
+        QCOMPARE(pad->coefficients(), QPointF(5.0, 5.0));
         QTest::keyClick(pad, Qt::Key_Right);
         QTest::keyClick(pad, Qt::Key_Up, Qt::ShiftModifier);
         QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 5.25);
         QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 7.5);
         QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(pad->width() - 1, 1));
-        QCOMPARE(workspace.currentSettings().dualB1SuppressionCoefficient, 100.0);
-        QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 100.0);
+        QCOMPARE(workspace.currentSettings().dualB1SuppressionCoefficient, 10.0);
+        QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 10.0);
+        QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(1, pad->height() - 1));
+        QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 0.0);
+        QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 0.0);
     }
 
     void suppressionEditorStaysCompactAsTheSidebarResizes()
@@ -531,6 +560,7 @@ private slots:
             columns->setSizes({440, 820});
             QCoreApplication::processEvents();
             const QSize regular = pad->size();
+            QCOMPARE(regular.width(), regular.height());
 
             workspace.resize(1280, 1080);
             columns->setSizes({660, 600});
@@ -543,10 +573,69 @@ private slots:
             columns->setSizes({248, 1000});
             QCoreApplication::processEvents();
             QVERIFY(pad->width() <= regular.width());
-            QCOMPARE(pad->height(), regular.height());
+            QCOMPARE(pad->height(), pad->width());
             QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(pad->width() - 1, 1));
-            QCOMPARE(pad->coefficients(), QPointF(100, 100));
+            QCOMPARE(pad->coefficients(), QPointF(10, 10));
         }
+    }
+
+    void externalReferenceSwitchesOnlyB2AndRemembersInputSettings()
+    {
+        QTemporaryDir directory;
+        AppSettings settings(directory.filePath(QStringLiteral("reference.ini")));
+        auto saved = settings.noiseReduction();
+        saved.externalReferenceDeviceName = QStringLiteral("Saved USB microphone");
+        saved.externalReferenceGainDb = -6.5;
+        settings.saveNoiseReduction(saved);
+        const auto b2 = static_cast<int>(NoiseDirectionSelection::SuppressionB2);
+        const auto monitorB2 = static_cast<int>(NoiseSignalSource::SuppressionB2);
+        {
+            NoiseReductionPage page(&settings);
+            page.resize(980, 720);
+            page.show();
+            auto *enable = page.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
+            auto *gain = page.findChild<QSlider *>(QStringLiteral("externalReferenceGain"));
+            auto *device = page.findChild<QComboBox *>(QStringLiteral("externalReferenceDevice"));
+            auto *marker = page.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
+            auto *monitor = page.findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+            QVERIFY(enable && gain && device && marker && monitor);
+            QVERIFY(enable->isVisible() && !gain->isVisible() && !device->isVisible());
+            QVERIFY(!enable->isChecked());
+            marker->setCurrentIndex(marker->findData(b2));
+            monitor->setCurrentIndex(monitor->findData(monitorB2));
+            const auto savedDirection = page.currentSettings().suppressionB2;
+            enable->click();
+            QCOMPARE(marker->findData(b2), -1);
+            QCOMPARE(marker->currentData().toInt(), static_cast<int>(NoiseDirectionSelection::EnhancedA));
+            QCOMPARE(monitor->currentData().toInt(), monitorB2);
+            QCOMPARE(monitor->currentText(), QStringLiteral("外置参考 B2"));
+            page.setDeveloperMode(true);
+            QVERIFY(gain->isVisible() && device->isVisible());
+            QCOMPARE(settings.noiseReduction().externalReferenceDeviceName, saved.externalReferenceDeviceName);
+            QCOMPARE(gain->value(), -650);
+            QSignalSpy gainChanges(&page, &NoiseReductionPage::externalReferenceGainChanged);
+            QSignalSpy configurations(&page, &NoiseReductionPage::configureWorkerRequested);
+            gain->setValue(375);
+            QCOMPARE(gainChanges.count(), 1);
+            QVERIFY(configurations.isEmpty());
+            QCOMPARE(settings.noiseReduction().externalReferenceGainDb, 3.75);
+            SliderDefaults defaults;
+            defaults.externalReferenceGainDb = -2.5;
+            page.setSliderDefaults(defaults);
+            QTest::mouseDClick(gain, Qt::LeftButton);
+            QCOMPARE(settings.noiseReduction().externalReferenceGainDb, -2.5);
+            page.setDeveloperMode(false);
+            enable->click();
+            QVERIFY(marker->findData(b2) >= 0);
+            QCOMPARE(monitor->currentText(), QStringLiteral("抑制方向 B2"));
+            QCOMPARE(page.currentSettings().suppressionB2, savedDirection);
+            enable->click();
+        }
+        NoiseReductionPage reopened(&settings);
+        QVERIFY(reopened.currentSettings().externalReferenceEnabled);
+        QCOMPARE(reopened.currentSettings().externalReferenceDeviceName, saved.externalReferenceDeviceName);
+        QCOMPARE(reopened.currentSettings().externalReferenceGainDb, -2.5);
+        QCOMPARE(reopened.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"))->findData(b2), -1);
     }
 
     void suppressionNodeSharesTheOperatorEditorAcrossPermissionChanges()

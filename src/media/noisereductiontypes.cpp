@@ -2,7 +2,7 @@
 
 namespace MicArray {
 
-QString noiseSignalSourceName(NoiseSignalSource source)
+QString noiseSignalSourceName(NoiseSignalSource source, bool externalReferenceEnabled)
 {
     switch (source) {
     case NoiseSignalSource::FirstElement:
@@ -12,7 +12,7 @@ QString noiseSignalSourceName(NoiseSignalSource source)
     case NoiseSignalSource::SuppressionB1:
         return QStringLiteral("抑制方向 B1");
     case NoiseSignalSource::SuppressionB2:
-        return QStringLiteral("抑制方向 B2");
+        return externalReferenceEnabled ? QStringLiteral("外置参考 B2") : QStringLiteral("抑制方向 B2");
     case NoiseSignalSource::Denoised:
         return QStringLiteral("降噪输出");
     }

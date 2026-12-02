@@ -246,6 +246,11 @@ MainWindow::MainWindow(QWidget *parent)
     sliderDefaults->setVisible(m_access->isUnlocked());
     connect(m_access, &DeveloperAccess::unlockedChanged, sliderDefaults, &QAction::setVisible);
     connect(sliderDefaults, &QAction::triggered, this, &MainWindow::editSliderDefaults);
+    auto *arrayRange = menu->addAction(tr("阵元色标范围…"));
+    arrayRange->setObjectName(QStringLiteral("arrayLevelRangeAction"));
+    arrayRange->setVisible(m_access->isUnlocked());
+    connect(m_access, &DeveloperAccess::unlockedChanged, arrayRange, &QAction::setVisible);
+    connect(arrayRange, &QAction::triggered, this, &MainWindow::editArrayLevelRange);
     menu->addAction(m_access->changePasswordAction());
     options->setMenu(menu);
     toolbar->addWidget(options);
@@ -430,6 +435,14 @@ void MainWindow::editSliderDefaults()
     gain->setSuffix(tr(" dB"));
     gain->setValue(saved.monitorGainDb);
     layout->addRow(tr("监听增益"), gain);
+    auto *referenceGain = new QDoubleSpinBox(dialog);
+    referenceGain->setObjectName(QStringLiteral("defaultExternalReferenceGain"));
+    referenceGain->setDecimals(2);
+    referenceGain->setRange(ExternalReferenceMinimumGainDb, ExternalReferenceMaximumGainDb);
+    referenceGain->setSingleStep(0.5);
+    referenceGain->setSuffix(tr(" dB"));
+    referenceGain->setValue(saved.externalReferenceGainDb);
+    layout->addRow(tr("外置参考增益"), referenceGain);
 
     auto *grid = new QHBoxLayout;
     auto *columns = new QSpinBox(dialog);
@@ -462,11 +475,55 @@ void MainWindow::editSliderDefaults()
     layout->addRow(buttons);
     connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(dialog, &QDialog::accepted, this, [this, gain, columns, rows, outline] {
-        const SliderDefaults defaults{gain->value(), {columns->value(), rows->value()}, outline->value()};
+    connect(dialog, &QDialog::accepted, this, [this, gain, referenceGain, columns, rows, outline] {
+        const SliderDefaults defaults{gain->value(), {columns->value(), rows->value()}, outline->value(), referenceGain->value()};
         m_settings.saveSliderDefaults(defaults);
         m_workspace->setSliderDefaults(defaults);
     });
+    dialog->open();
+}
+
+void MainWindow::editArrayLevelRange()
+{
+    const ArrayLevelRange saved = m_settings.arrayLevelRange();
+    auto *dialog = new QDialog(this);
+    dialog->setObjectName(QStringLiteral("arrayLevelRangeDialog"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("阵元色标范围"));
+    auto *layout = new QFormLayout(dialog);
+    auto *low = new QSpinBox(dialog);
+    auto *high = new QSpinBox(dialog);
+    low->setObjectName(QStringLiteral("arrayMinimumDbfs"));
+    high->setObjectName(QStringLiteral("arrayMaximumDbfs"));
+    low->setSuffix(QStringLiteral(" dBFS"));
+    high->setSuffix(QStringLiteral(" dBFS"));
+    low->setRange(ArrayLevelRange::FloorDbfs, saved.maximumDbfs - 1);
+    high->setRange(saved.minimumDbfs + 1, ArrayLevelRange::CeilingDbfs);
+    low->setValue(saved.minimumDbfs);
+    high->setValue(saved.maximumDbfs);
+    low->setKeyboardTracking(false);
+    high->setKeyboardTracking(false);
+    layout->addRow(tr("下限"), low);
+    layout->addRow(tr("上限"), high);
+    const auto preview = [this, low, high] {
+        high->setMinimum(low->value() + 1);
+        low->setMaximum(high->value() - 1);
+        m_workspace->setArrayLevelRange({low->value(), high->value()});
+    };
+    connect(low, &QSpinBox::valueChanged, dialog, preview);
+    connect(high, &QSpinBox::valueChanged, dialog, preview);
+    auto *buttons = new QDialogButtonBox(dialog);
+    auto *save = buttons->addButton(tr("保存"), QDialogButtonBox::AcceptRole);
+    save->setProperty("primaryAction", true);
+    save->setDefault(true);
+    buttons->addButton(tr("取消"), QDialogButtonBox::RejectRole);
+    layout->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::accepted, this, [this, low, high] {
+        m_settings.saveArrayLevelRange({low->value(), high->value()});
+    });
+    connect(dialog, &QDialog::rejected, this, [this, saved] { m_workspace->setArrayLevelRange(saved); });
     dialog->open();
 }
 
@@ -573,13 +630,12 @@ void MainWindow::connectSignals()
             m_playPath = path;
             if (!offline()) {
                 m_source->setCurrentIndex(1);
-            } else {
-                resetProcessing();
             }
             m_offlineFile->setText(QFileInfo(path).fileName());
             m_offlineFile->setToolTip(path);
             m_playError->clear();
             m_player.play();
+            resetProcessing();
         }
         m_resumeOnOpenFailure = false;
         updateTransport();
@@ -729,7 +785,12 @@ void MainWindow::resetProcessing()
     ++m_generation;
     m_nextVideo.reset();
     m_workspace->setActive(false);
-    m_workspace->setActive(offline() ? !m_playPath.isEmpty() : m_client.state() == DeviceState::Connected);
+    const bool hasFile = offline() && !m_playPath.isEmpty();
+    if (hasFile) {
+        // A stopped or paused file can show a seek preview without opening the microphone.
+        m_workspace->setMonitorPaused(!m_player.isPlaying());
+    }
+    m_workspace->setActive(hasFile || (!offline() && m_client.state() == DeviceState::Connected));
 }
 
 void MainWindow::updateSource()
@@ -885,9 +946,9 @@ void MainWindow::togglePlayback()
         m_workspace->setMonitorPaused(false);
         m_player.resume();
     } else if (offline() && !m_playPath.isEmpty()) {
-        resetProcessing();
         m_playError->clear();
         m_player.play();
+        resetProcessing();
     }
     updateTransport();
 }
@@ -906,10 +967,9 @@ void MainWindow::seekPlayback()
         return;
     }
     const qint64 target = timelinePositionMs();
-    resetProcessing();
     m_playError->clear();
     m_player.seek(target);
-    m_workspace->setMonitorPaused(m_player.isPaused());
+    resetProcessing();
     updateTransport();
 }
 

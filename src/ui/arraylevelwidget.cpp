@@ -19,35 +19,26 @@ constexpr int Columns = 8;
 constexpr int Rows = 6;
 constexpr int Channels = Rows * Columns;
 static_assert(Channels == AudioFrameDecoder::ChannelCount);
-constexpr float FloorDb = -120.0f;
+constexpr float FloorDb = ArrayLevelRange::FloorDbfs;
+const std::array<QColor, 6> LevelColors{{
+    QColor(68, 60, 155), QColor(56, 116, 242), QColor(37, 201, 239),
+    QColor(53, 214, 122), QColor(255, 198, 62), QColor(255, 88, 57)
+}};
 
-QColor levelColor(float db)
+QColor levelColor(qreal strength)
 {
-    // The dim blue end is inactive. Higher RMS levels pass through teal, amber and coral.
-    struct Stop { float db; QColor color; };
-    static const std::array<Stop, 6> stops {{
-        {-72.0f, QColor(42, 61, 75)}, {-48.0f, QColor(48, 119, 144)},
-        {-30.0f, QColor(44, 187, 184)}, {-16.0f, QColor(118, 224, 173)},
-        {-6.0f, QColor(247, 202, 101)}, {0.0f, QColor(255, 128, 110)}
-    }};
-    db = std::clamp(db, stops.front().db, stops.back().db);
-    for (size_t index = 1; index < stops.size(); ++index) {
-        const auto &high = stops[index];
-        if (db <= high.db) {
-            const auto &low = stops[index - 1];
-            const float t = (db - low.db) / (high.db - low.db);
-            return QColor::fromRgbF(std::lerp(low.color.redF(), high.color.redF(), t),
-                                    std::lerp(low.color.greenF(), high.color.greenF(), t),
-                                    std::lerp(low.color.blueF(), high.color.blueF(), t));
-        }
-    }
-    return stops.back().color;
+    const qreal position = strength * (LevelColors.size() - 1);
+    const size_t index = std::min(static_cast<size_t>(position), LevelColors.size() - 2);
+    const auto &low = LevelColors[index];
+    const auto &high = LevelColors[index + 1];
+    const qreal mix = position - index;
+    return QColor::fromRgbF(std::lerp(low.redF(), high.redF(), mix),
+                            std::lerp(low.greenF(), high.greenF(), mix),
+                            std::lerp(low.blueF(), high.blueF(), mix));
 }
 
-void paintGlassDot(QPainter &painter, const QPointF &center, qreal radius, float db)
+void paintGlassDot(QPainter &painter, const QPointF &center, qreal radius, const QColor &tone, qreal strength)
 {
-    const QColor tone = levelColor(db);
-    const qreal strength = std::clamp((db + 72.0) / 72.0, 0.0, 1.0);
     if (strength > 0.0) {
         QColor haloColor = tone;
         haloColor.setAlphaF(0.42 * strength);
@@ -115,6 +106,12 @@ void ArrayLevelWidget::clearLevels()
         m_levels.clear();
         update();
     }
+}
+
+void ArrayLevelWidget::setColorRange(ArrayLevelRange range)
+{
+    m_colorRange = range;
+    update();
 }
 
 void ArrayLevelWidget::setSelectedChannel(int channel)
@@ -196,7 +193,10 @@ void ArrayLevelWidget::paintEvent(QPaintEvent *)
             painter.setPen(QPen(ink, selected && hasFocus() ? 2.0 : 1.1));
             painter.drawRoundedRect(frame, 3, 3);
         }
-        paintGlassDot(painter, center, radius, m_levels.isEmpty() ? FloorDb : m_levels.at(channel));
+        const float db = m_levels.isEmpty() ? FloorDb : m_levels.at(channel);
+        const qreal strength = std::clamp((db - m_colorRange.minimumDbfs)
+            / (m_colorRange.maximumDbfs - m_colorRange.minimumDbfs), 0.0f, 1.0f);
+        paintGlassDot(painter, center, radius, db > FloorDb ? levelColor(strength) : QColor(42, 61, 75), strength);
     }
     if (showsReadout()) {
         const int margin = 10;
@@ -205,6 +205,24 @@ void ArrayLevelWidget::paintEvent(QPaintEvent *)
         painter.drawText(footer, Qt::AlignLeft | Qt::AlignVCenter, tr("CH%1").arg(m_selectedChannel));
         painter.setPen(QColor(202, 222, 228));
         painter.drawText(footer, Qt::AlignRight | Qt::AlignVCenter, levelText(m_selectedChannel));
+        const QRect legend = footer.adjusted(fontMetrics().horizontalAdvance(QStringLiteral("CH47")) + 10, 0,
+            -fontMetrics().horizontalAdvance(QStringLiteral("≤ −120.0 dBFS")) - 10, 0);
+        const QString low = QString::number(m_colorRange.minimumDbfs);
+        const QString high = QString::number(m_colorRange.maximumDbfs);
+        const int left = legend.left() + fontMetrics().horizontalAdvance(low) + 4;
+        const int right = legend.right() - fontMetrics().horizontalAdvance(high) - 4;
+        if (right - left >= 24) {
+            painter.setPen(QColor(177, 201, 212));
+            painter.drawText(legend, Qt::AlignLeft | Qt::AlignVCenter, low);
+            painter.drawText(legend, Qt::AlignRight | Qt::AlignVCenter, high);
+            QLinearGradient gradient(left, 0, right, 0);
+            for (size_t i = 0; i < LevelColors.size(); ++i) {
+                gradient.setColorAt(qreal(i) / (LevelColors.size() - 1), LevelColors[i]);
+            }
+            painter.setBrush(gradient);
+            painter.setPen(Qt::NoPen);
+            painter.drawRoundedRect(QRectF(left, footer.center().y() - 2, right - left, 4), 2, 2);
+        }
     }
 }
 

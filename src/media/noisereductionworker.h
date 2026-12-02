@@ -39,6 +39,9 @@ public slots:
     void setActive(bool active);
     void setMonitorPaused(bool paused);
     void setMonitorGainDb(double gainDb);
+    void setExternalReferenceGainDb(double gainDb);
+    void appendExternalReferencePcm(const QByteArray &pcm, const QAudioFormat &format);
+    void externalReferenceInputChanged();
     void finishMonitorStream();
     void setStreamGeneration(quint64 generation) { m_streamGeneration = generation; }
     void setRecordingStages(
@@ -55,6 +58,8 @@ signals:
     void recordingFrameReady(const NoiseReductionRecordingFrame &frame);
     void warningRaised(const QString &message);
     void statusChanged(const QString &message);
+    void externalReferenceCaptureRequested(bool enabled, const QString &preferredName, int sampleRate);
+    void externalReferenceStatusChanged(const QString &message);
 
 private:
     struct SampleTimestampSegment {
@@ -82,6 +87,9 @@ private:
     void ensureAudioOutput();
     void closeAudioOutput();
     void resetProcessing();
+    void updateExternalReferenceCapture();
+    void clearExternalReferencePcm();
+    void resetReducedAudio();
     QVector<float> applyPostProcessing(
         QVector<float> samples,
         std::array<QVector<float>, 4> *capturedStages);
@@ -136,6 +144,13 @@ private:
     QTimer *m_monitorDrainTimer = nullptr;
     bool m_monitorOverflowWarningActive = false;
     bool m_raw48InvalidWarningActive = false;
+    bool m_streamFinished = false;
+    QAudioFormat m_referenceFormat;
+    QByteArray m_partialReferenceFrame;
+    std::deque<float> m_referenceSamples;
+    int m_nextReferencePhase = 0;
+    float m_previousReferenceSample = 0.0f;
+    double m_externalGain = 1.0;
 };
 
 } // namespace MicArray

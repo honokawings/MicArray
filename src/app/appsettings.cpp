@@ -463,7 +463,7 @@ NoiseSignalSource noiseSourceFromKey(
     return fallback;
 }
 
-double sanitizedMonitorGainDb(double gainDb)
+double sanitizedGainDb(double gainDb)
 {
     return gainDb >= -60.0 && gainDb <= 48.0 ? gainDb : 0.0;
 }
@@ -490,19 +490,20 @@ NoiseReductionSettings sanitizeNoiseReductionSettings(
         && value.mode != NoiseReductionMode::TwoPoint) {
         value.mode = defaults.mode;
     }
-    auto sanitizeCoefficient = [](double value, double fallback) {
+    auto sanitizeCoefficient = [](double value, double fallback, double maximum) {
+        // Earlier versions accepted both dual coefficients up to 100.
         return std::isfinite(value) && value >= 0.0 && value <= 100.0
-            ? value : fallback;
+            ? std::min(value, maximum) : fallback;
     };
     value.singleSuppressionCoefficient = sanitizeCoefficient(
         value.singleSuppressionCoefficient,
-        defaults.singleSuppressionCoefficient);
+        defaults.singleSuppressionCoefficient, 100.0);
     value.dualB1SuppressionCoefficient = sanitizeCoefficient(
         value.dualB1SuppressionCoefficient,
-        defaults.dualB1SuppressionCoefficient);
+        defaults.dualB1SuppressionCoefficient, DualSuppressionMaximum);
     value.dualB2SuppressionCoefficient = sanitizeCoefficient(
         value.dualB2SuppressionCoefficient,
-        defaults.dualB2SuppressionCoefficient);
+        defaults.dualB2SuppressionCoefficient, DualSuppressionMaximum);
     if (!validNoiseSource(value.monitorSource)) {
         value.monitorSource = defaults.monitorSource;
     }
@@ -515,7 +516,8 @@ NoiseReductionSettings sanitizeNoiseReductionSettings(
     if (!validNoiseSource(value.secondPlotSource)) {
         value.secondPlotSource = defaults.secondPlotSource;
     }
-    value.monitorGainDb = sanitizedMonitorGainDb(value.monitorGainDb);
+    value.monitorGainDb = sanitizedGainDb(value.monitorGainDb);
+    value.externalReferenceGainDb = sanitizedGainDb(value.externalReferenceGainDb);
     value.beamOutlineScalePercent = sanitizedBeamOutlineScalePercent(value.beamOutlineScalePercent);
     if (value.monitorBufferMilliseconds < 50
         || value.monitorBufferMilliseconds > 1000) {
@@ -765,16 +767,44 @@ AppearanceSettings AppSettings::appearance() const
     return value;
 }
 
+ArrayLevelRange AppSettings::arrayLevelRange() const
+{
+    ArrayLevelRange range;
+    if (readIntegerSetting(m_settings->value(QStringLiteral("arrayLevels/minimumDbfs"), range.minimumDbfs),
+                           &range.minimumDbfs)
+        && readIntegerSetting(m_settings->value(QStringLiteral("arrayLevels/maximumDbfs"), range.maximumDbfs),
+                              &range.maximumDbfs)
+        && range.minimumDbfs >= ArrayLevelRange::FloorDbfs && range.maximumDbfs <= ArrayLevelRange::CeilingDbfs
+        && range.minimumDbfs < range.maximumDbfs) {
+        return range;
+    }
+    qWarning("Invalid array level color range. Using the factory range.");
+    return {};
+}
+
+void AppSettings::saveArrayLevelRange(ArrayLevelRange range)
+{
+    m_settings->setValue(QStringLiteral("arrayLevels/minimumDbfs"), range.minimumDbfs);
+    m_settings->setValue(QStringLiteral("arrayLevels/maximumDbfs"), range.maximumDbfs);
+}
+
 SliderDefaults AppSettings::sliderDefaults() const
 {
     SliderDefaults defaults;
     double gainDb;
     if (readFiniteNumberSetting(m_settings->value(QStringLiteral("sliderDefaults/monitorGainDb"),
                                                   defaults.monitorGainDb), &gainDb)
-        && gainDb == sanitizedMonitorGainDb(gainDb)) {
+        && gainDb == sanitizedGainDb(gainDb)) {
         defaults.monitorGainDb = gainDb;
     } else {
         qWarning("Invalid sliderDefaults/monitorGainDb. Using the factory gain.");
+    }
+    if (readFiniteNumberSetting(m_settings->value(QStringLiteral("sliderDefaults/externalReferenceGainDb"),
+                                                  defaults.externalReferenceGainDb), &gainDb)
+        && gainDb == sanitizedGainDb(gainDb)) {
+        defaults.externalReferenceGainDb = gainDb;
+    } else {
+        qWarning("Invalid sliderDefaults/externalReferenceGainDb. Using the factory gain.");
     }
     const QSize grid = m_settings->value(QStringLiteral("sliderDefaults/localizationGrid"),
                                          defaults.localizationGrid).toSize();
@@ -798,6 +828,7 @@ SliderDefaults AppSettings::sliderDefaults() const
 void AppSettings::saveSliderDefaults(const SliderDefaults &defaults)
 {
     m_settings->setValue(QStringLiteral("sliderDefaults/monitorGainDb"), defaults.monitorGainDb);
+    m_settings->setValue(QStringLiteral("sliderDefaults/externalReferenceGainDb"), defaults.externalReferenceGainDb);
     m_settings->setValue(QStringLiteral("sliderDefaults/localizationGrid"), defaults.localizationGrid);
     m_settings->setValue(QStringLiteral("sliderDefaults/beamOutlineScalePercent"), defaults.beamOutlineScalePercent);
 }
@@ -1203,6 +1234,10 @@ NoiseReductionSettings AppSettings::noiseReduction() const
     readDouble(QStringLiteral("monitorGainDb"),
                defaults.monitorGainDb,
                &value.monitorGainDb);
+    readDouble(QStringLiteral("externalReferenceGainDb"), defaults.externalReferenceGainDb, &value.externalReferenceGainDb);
+    const QVariant external = m_settings->value(group + QStringLiteral("externalReferenceEnabled"), false);
+    value.externalReferenceEnabled = external.toString() == QStringLiteral("true") || external.toString() == QStringLiteral("1");
+    value.externalReferenceDeviceName = m_settings->value(group + QStringLiteral("externalReferenceDeviceName")).toString();
     readDouble(QStringLiteral("singleSuppressionCoefficient"),
                defaults.singleSuppressionCoefficient,
                &value.singleSuppressionCoefficient);
@@ -1565,7 +1600,12 @@ void AppSettings::saveLiveLocalizationGrid(QSize grid)
 
 void AppSettings::saveMonitorGainDb(double gainDb)
 {
-    m_settings->setValue(QStringLiteral("noiseReduction/monitorGainDb"), sanitizedMonitorGainDb(gainDb));
+    m_settings->setValue(QStringLiteral("noiseReduction/monitorGainDb"), sanitizedGainDb(gainDb));
+}
+
+void AppSettings::saveExternalReferenceGainDb(double gainDb)
+{
+    m_settings->setValue(QStringLiteral("noiseReduction/externalReferenceGainDb"), sanitizedGainDb(gainDb));
 }
 
 void AppSettings::saveRawMonitorChannel(int channel)
@@ -1609,6 +1649,9 @@ void AppSettings::saveNoiseReduction(
     m_settings->setValue(group + QStringLiteral("monitorSource"),
                          noiseSourceKey(value.monitorSource));
     saveMonitorGainDb(value.monitorGainDb);
+    m_settings->setValue(group + QStringLiteral("externalReferenceEnabled"), value.externalReferenceEnabled);
+    m_settings->setValue(group + QStringLiteral("externalReferenceDeviceName"), value.externalReferenceDeviceName);
+    saveExternalReferenceGainDb(value.externalReferenceGainDb);
     saveRawMonitorChannel(value.rawMonitorChannel);
     m_settings->setValue(group + QStringLiteral("firstPlotSource"),
                          noiseSourceKey(value.firstPlotSource));

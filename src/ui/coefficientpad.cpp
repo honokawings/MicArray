@@ -1,5 +1,7 @@
 #include "ui/coefficientpad.h"
 
+#include "media/noisereductiontypes.h"
+
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -10,14 +12,7 @@
 namespace MicArray {
 namespace {
 
-constexpr double Maximum = 100.0;
 constexpr double Step = 0.25;
-
-// A square-root scale gives the frequently used small coefficients more travel.
-double coordinate(double coefficient)
-{
-    return std::sqrt(coefficient / Maximum);
-}
 
 } // namespace
 
@@ -26,17 +21,16 @@ CoefficientPad::CoefficientPad(QWidget *parent)
 {
     setObjectName(QStringLiteral("coefficientPad"));
     setAccessibleName(QStringLiteral("双点抑制系数"));
-    setToolTip(QStringLiteral("左右调整 B1，上下调整 B2。方向键微调，按住 Shift 加速。"));
+    setToolTip(QStringLiteral("B1、B2 范围均为 0–10。左右调整 B1，上下调整 B2。方向键微调，按住 Shift 加速。"));
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::CrossCursor);
-    setMinimumSize(170, 135);
-    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    setFixedSize(200, 200);
     setCoefficients(5, 5);
 }
 
 void CoefficientPad::setCoefficients(double b1, double b2)
 {
-    m_values = {std::clamp(b1, 0.0, Maximum), std::clamp(b2, 0.0, Maximum)};
+    m_values = {std::clamp(b1, 0.0, DualSuppressionMaximum), std::clamp(b2, 0.0, DualSuppressionMaximum)};
     setAccessibleDescription(QStringLiteral("B1 %1，B2 %2。左右键调整 B1，上下键调整 B2。")
                                 .arg(m_values.x()).arg(m_values.y()));
     update();
@@ -44,7 +38,8 @@ void CoefficientPad::setCoefficients(double b1, double b2)
 
 QRectF CoefficientPad::plotRect() const
 {
-    return QRectF(rect()).adjusted(30, 18, -17, -26);
+    const int margin = fontMetrics().height() + 3;
+    return QRectF(rect()).adjusted(margin, margin, -margin, -margin);
 }
 
 void CoefficientPad::paintEvent(QPaintEvent *)
@@ -57,18 +52,21 @@ void CoefficientPad::paintEvent(QPaintEvent *)
     p.setPen(QPen(hasFocus() ? accent : colors.mid().color(), hasFocus() ? 2 : 1));
     p.setBrush(colors.base());
     p.drawRoundedRect(plot, 5, 5);
-    const QPointF handle(plot.left() + coordinate(m_values.x()) * plot.width(),
-                         plot.bottom() - coordinate(m_values.y()) * plot.height());
+    const QPointF handle(plot.left() + m_values.x() * plot.width() / DualSuppressionMaximum,
+                         plot.bottom() - m_values.y() * plot.height() / DualSuppressionMaximum);
     p.setPen(QPen(colors.mid().color(), 0.7, Qt::DotLine));
-    for (double coefficient : {5.0, 25.0, 50.0}) {
-        const double x = plot.left() + coordinate(coefficient) * plot.width();
-        const double y = plot.bottom() - coordinate(coefficient) * plot.height();
+    for (double fraction : {0.25, 0.5, 0.75}) {
+        const double x = plot.left() + fraction * plot.width();
+        const double y = plot.bottom() - fraction * plot.height();
         p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
         p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
     }
     p.setPen(colors.text().color());
-    p.drawText(QRectF(0, plot.top() - 8, 26, 16), Qt::AlignCenter, QStringLiteral("B2"));
-    p.drawText(QRectF(plot.right() - 16, plot.bottom() + 3, 30, 20), Qt::AlignCenter, QStringLiteral("B1"));
+    const int labelHeight = fontMetrics().height();
+    p.drawText(QRectF(plot.left(), plot.top() - labelHeight - 3, plot.width(), labelHeight),
+               Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("B2"));
+    p.drawText(QRectF(plot.left(), plot.bottom() + 3, plot.width(), labelHeight),
+               Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("B1"));
     p.setPen(QPen(accent, 1));
     p.drawLine(QPointF(plot.left(), handle.y()), handle);
     p.drawLine(QPointF(handle.x(), plot.bottom()), handle);
@@ -91,7 +89,7 @@ void CoefficientPad::moveTo(const QPointF &point)
     const QRectF plot = plotRect();
     const auto coefficient = [](double fraction) {
         const double position = std::clamp(fraction, 0.0, 1.0);
-        return std::round(position * position * Maximum / Step) * Step;
+        return std::round(position * DualSuppressionMaximum / Step) * Step;
     };
     changeValues(coefficient((point.x() - plot.left()) / plot.width()),
                  coefficient((plot.bottom() - point.y()) / plot.height()));

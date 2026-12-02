@@ -60,8 +60,8 @@ void WienerNoiseReducer::setSuppressionCoefficients(
     double single, double dualB1, double dualB2)
 {
     const double sanitizedSingle = std::clamp(single, 0.0, 100.0);
-    const double sanitizedDualB1 = std::clamp(dualB1, 0.0, 100.0);
-    const double sanitizedDualB2 = std::clamp(dualB2, 0.0, 100.0);
+    const double sanitizedDualB1 = std::clamp(dualB1, 0.0, DualSuppressionMaximum);
+    const double sanitizedDualB2 = std::clamp(dualB2, 0.0, DualSuppressionMaximum);
     m_singleSuppressionCoefficient = sanitizedSingle;
     m_dualB1SuppressionCoefficient = sanitizedDualB1;
     m_dualB2SuppressionCoefficient = sanitizedDualB2;

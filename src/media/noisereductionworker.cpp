@@ -132,6 +132,80 @@ void NoiseReductionWorker::setMonitorGainDb(double gainDb)
     m_settings.monitorGainDb = std::isfinite(gainDb) ? std::clamp(gainDb, -60.0, 48.0) : 0.0;
 }
 
+void NoiseReductionWorker::setExternalReferenceGainDb(double gainDb)
+{
+    m_settings.externalReferenceGainDb = gainDb;
+    m_externalGain = std::pow(10.0, gainDb / 20.0);
+}
+
+void NoiseReductionWorker::clearExternalReferencePcm()
+{
+    m_referenceFormat = {};
+    m_partialReferenceFrame.clear();
+    m_referenceSamples.clear();
+    m_nextReferencePhase = 0;
+}
+
+void NoiseReductionWorker::updateExternalReferenceCapture()
+{
+    clearExternalReferencePcm();
+    const bool capture = m_active && m_settings.enabled && m_settings.externalReferenceEnabled
+        && !m_monitorPaused && !m_streamFinished;
+    emit externalReferenceCaptureRequested(capture, m_settings.externalReferenceDeviceName, m_sampleRate);
+}
+
+void NoiseReductionWorker::externalReferenceInputChanged()
+{
+    clearExternalReferencePcm();
+    resetReducedAudio();
+    m_history[sourceIndex(NoiseSignalSource::SuppressionB2)].clear();
+    m_lastPlotTimestamp = -1;
+    if (m_settings.monitorSource == NoiseSignalSource::SuppressionB2 || m_settings.monitorSource == NoiseSignalSource::Denoised) {
+        closeAudioOutput();
+    }
+}
+
+void NoiseReductionWorker::appendExternalReferencePcm(const QByteArray &pcm, const QAudioFormat &format)
+{
+    if (m_referenceFormat != format) {
+        clearExternalReferencePcm();
+        m_referenceFormat = format;
+    }
+    m_partialReferenceFrame.append(pcm);
+    const int frameBytes = format.bytesPerFrame();
+    const qsizetype completeBytes = m_partialReferenceFrame.size() / frameBytes * frameBytes;
+    // Independent device clocks can drift. Retain the latest 50 ms of microphone audio.
+    const size_t capacity = static_cast<size_t>(m_sampleRate / 20);
+    const auto appendSample = [this, capacity](float value) {
+        if (m_referenceSamples.size() == capacity) {
+            m_referenceSamples.pop_front();
+        }
+        m_referenceSamples.push_back(value);
+    };
+    for (qsizetype offset = 0; offset < completeBytes; offset += frameBytes) {
+        const char *frame = m_partialReferenceFrame.constData() + offset;
+        double sum = 0.0;
+        for (int channel = 0; channel < format.channelCount(); ++channel) {
+            sum += format.normalizedSampleValue(frame + channel * format.bytesPerSample());
+        }
+        const float sample = std::isfinite(sum) ? static_cast<float>(sum / format.channelCount()) : 0.0f;
+        // Keep integer phase across device packets, including non-integer rate ratios.
+        if (!m_nextReferencePhase) {
+            appendSample(sample);
+            m_nextReferencePhase = format.sampleRate();
+        } else {
+            while (m_nextReferencePhase <= m_sampleRate) {
+                const double fraction = double(m_nextReferencePhase) / m_sampleRate;
+                appendSample(std::lerp(m_previousReferenceSample, sample, fraction));
+                m_nextReferencePhase += format.sampleRate();
+            }
+            m_nextReferencePhase -= m_sampleRate;
+        }
+        m_previousReferenceSample = sample;
+    }
+    m_partialReferenceFrame.remove(0, completeBytes);
+}
+
 void NoiseReductionWorker::configure(
     const NoiseReductionSettings &settings, int sampleRate)
 {
@@ -164,6 +238,8 @@ void NoiseReductionWorker::configure(
         m_settings.postProcessingOrder
             != settings.postProcessingOrder;
     const bool enabledChanged = m_settings.enabled != settings.enabled;
+    const bool referenceChanged = m_settings.externalReferenceEnabled != settings.externalReferenceEnabled
+        || (settings.externalReferenceEnabled && m_settings.externalReferenceDeviceName != settings.externalReferenceDeviceName);
     const bool monitorEnabledChanged =
         m_settings.monitorEnabled != settings.monitorEnabled;
     const bool monitorChanged =
@@ -185,6 +261,7 @@ void NoiseReductionWorker::configure(
         normalizedPostProcessingOrder(
             m_settings.postProcessingOrder);
     setMonitorGainDb(settings.monitorGainDb);
+    setExternalReferenceGainDb(settings.externalReferenceGainDb);
     m_settings.monitorBufferMilliseconds =
         sanitizedMonitorBufferMilliseconds;
     m_sampleRate = sanitizedSampleRate;
@@ -260,6 +337,12 @@ void NoiseReductionWorker::configure(
     } else if (rawChannelChanged) {
         restoreRawChannelHistory();
     }
+    if (referenceChanged) {
+        externalReferenceInputChanged();
+    }
+    if (referenceChanged || sampleRateChanged || enabledChanged) {
+        updateExternalReferenceCapture();
+    }
     if (processingChanged || monitorChanged || rawOutputChanged || monitorEnabledChanged || monitorBufferChanged) {
         closeAudioOutput();
         m_monitorBuffer.configure(
@@ -302,6 +385,7 @@ void NoiseReductionWorker::setActive(bool active)
         return;
     }
     m_active = active;
+    m_streamFinished = false;
     if (!m_active) {
         m_monitorPaused = false;
         closeAudioOutput();
@@ -309,6 +393,7 @@ void NoiseReductionWorker::setActive(bool active)
         m_raw48InvalidWarningActive = false;
         resetProcessing();
     }
+    updateExternalReferenceCapture();
 }
 
 void NoiseReductionWorker::setMonitorPaused(bool paused)
@@ -317,6 +402,7 @@ void NoiseReductionWorker::setMonitorPaused(bool paused)
         return;
     }
     m_monitorPaused = paused;
+    updateExternalReferenceCapture();
     if (paused) {
         publishElementLevels();
         m_monitorDrainTimer->stop();
@@ -333,6 +419,8 @@ void NoiseReductionWorker::setMonitorPaused(bool paused)
 
 void NoiseReductionWorker::finishMonitorStream()
 {
+    m_streamFinished = true;
+    updateExternalReferenceCapture();
     publishElementLevels();
     if (!m_active || m_inputTimeline.empty()) {
         return;
@@ -388,6 +476,7 @@ void NoiseReductionWorker::processRawFrame(
         if (raw48Input) {
             m_raw48InvalidWarningActive = true;
         }
+        clearExternalReferencePcm();
         emit frameConsumed();
         return;
     }
@@ -410,6 +499,15 @@ void NoiseReductionWorker::processRawFrame(
     if (m_settings.rawMonitorChannel != 0) {
         input.channels[0].clear();
         appendRawChannel(payload, m_settings.rawMonitorChannel, input.channels[0]);
+    }
+    if (m_settings.externalReferenceEnabled) {
+        for (auto &sample : input.channels[3]) {
+            sample = 0.0f;
+            if (!m_referenceSamples.empty()) {
+                sample = static_cast<float>(std::clamp(m_referenceSamples.front() * m_externalGain, -1.0, 1.0));
+                m_referenceSamples.pop_front();
+            }
+        }
     }
     appendInputTimeline(
         timestampSeconds,
@@ -497,6 +595,7 @@ void NoiseReductionWorker::shutdown()
 {
     m_shutdown = true;
     m_active = false;
+    updateExternalReferenceCapture();
     closeAudioOutput();
     m_beamformer.reset();
     m_raw48InvalidWarningActive = false;
@@ -660,16 +759,22 @@ void NoiseReductionWorker::resetProcessing()
     m_elementEnergy.fill(0.0);
     m_lastLevelTimestamp = -1;
     m_latestInputTimestamp = -1;
+    resetReducedAudio();
+    for (QVector<float> &history : m_history) {
+        history.clear();
+    }
+    m_lastPlotTimestamp = -1;
+}
+
+void NoiseReductionWorker::resetReducedAudio()
+{
     m_reducer.reset();
     m_bandPassFilter.reset();
     m_logMmseProcessor.reset();
     m_automaticGainControl.reset();
-    for (QVector<float> &history : m_history) {
-        history.clear();
-    }
+    m_history[sourceIndex(NoiseSignalSource::Denoised)].clear();
     m_inputTimeline.clear();
     clearRecordingBuffers();
-    m_lastPlotTimestamp = -1;
 }
 
 QVector<float> NoiseReductionWorker::applyPostProcessing(

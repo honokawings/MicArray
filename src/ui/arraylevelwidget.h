@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/appsettings.h"
+
 #include <QVector>
 #include <QWidget>
 
@@ -12,6 +14,7 @@ class ArrayLevelWidget : public QWidget
 public:
     explicit ArrayLevelWidget(QWidget *parent = nullptr);
     void setLevels(const QVector<float> &levelsDbfs);
+    void setColorRange(ArrayLevelRange range);
     void clearLevels();
     void setSelectedChannel(int channel);
     int selectedChannel() const { return m_selectedChannel; }
@@ -38,6 +41,7 @@ private:
     void chooseChannel(int channel);
 
     QVector<float> m_levels;
+    ArrayLevelRange m_colorRange;
     int m_selectedChannel = 0;
     int m_hoverChannel = -1;
     int m_pressedChannel = -1;

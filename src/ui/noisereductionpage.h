@@ -40,6 +40,7 @@ public:
     QTabWidget *functionTabs() const { return m_controlTabs; }
     void resetPanelLayout();
     void setSliderDefaults(const SliderDefaults &defaults);
+    void setArrayLevelRange(ArrayLevelRange range);
     void setDeveloperMode(bool enabled);
     void setActive(bool active);
     void setMonitorPaused(bool paused);
@@ -57,6 +58,7 @@ signals:
     void configureWorkerRequested(const NoiseReductionSettings &settings, int sampleRate);
     void workerActiveRequested(bool active);
     void rawAudioFrameRequested(const QByteArray &payload, quint32 seconds, quint32 micros);
+    void externalReferenceGainChanged(double gainDb);
     void warningRaised(const QString &message);
 
 protected:
@@ -78,6 +80,9 @@ private:
     void moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished);
     void refreshNodeSummaries();
     void refreshDirectionMarkers();
+    void refreshExternalReferenceDevices();
+    void refreshExternalReferenceStatus();
+    void updateExternalReferenceRoute();
     void refreshCoefficients();
 
     AppSettings *m_settingsStore = nullptr;
@@ -108,6 +113,14 @@ private:
     QWidget *m_beamOutlineRow = nullptr;
     ParameterSlider *m_beamOutlineScale = nullptr;
     int m_defaultOutlinePercent = BeamOutlineDefaultPercent;
+    QCheckBox *m_externalReference = nullptr;
+    QWidget *m_externalControls = nullptr;
+    QComboBox *m_externalDevice = nullptr;
+    ParameterSlider *m_externalGain = nullptr;
+    QLabel *m_externalGainValue = nullptr;
+    QLabel *m_externalStatus = nullptr;
+    QString m_externalCaptureError;
+    double m_defaultExternalGainDb = 0.0;
     QComboBox *m_directionSelectionCombo = nullptr;
     QCheckBox *m_bandPassEnabledCheck = nullptr;
     QComboBox *m_bandPassPresetCombo = nullptr;

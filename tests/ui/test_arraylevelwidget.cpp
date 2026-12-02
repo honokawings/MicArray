@@ -1,8 +1,16 @@
 #include "ui/arraylevelwidget.h"
+#include "ui/developeraccess.h"
+#include "ui/mainwindow.h"
 #include "ui/uitheme.h"
 
+#include <QAction>
+#include <QDialog>
 #include <QImage>
+#include <QSettings>
 #include <QSignalSpy>
+#include <QSpinBox>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QtTest>
 
 #include <limits>
@@ -145,6 +153,115 @@ private slots:
         widget.clearLevels();
         QCOMPARE(render(widget), empty);
         QCOMPARE(widget.selectedChannel(), 4);
+    }
+
+    void fullColorScaleUsesConfiguredBounds()
+    {
+        ArrayLevelWidget widget;
+        widget.resize(240, 180);
+        QVector<float> levels(48, -120.0f);
+        levels[29] = 0;
+        widget.setLevels(levels);
+        const QPoint center = peakDot(render(widget));
+        QVERIFY(widget.rect().contains(center));
+        const ArrayLevelRange range{-65, -15};
+        widget.setColorRange(range);
+        const auto colorAt = [&](float db) {
+            levels[29] = db;
+            widget.setLevels(levels);
+            return render(widget).pixelColor(center);
+        };
+        const auto violet = colorAt(-65);
+        const auto blue = colorAt(-55);
+        const auto cyan = colorAt(-45);
+        const auto green = colorAt(-35);
+        const auto amber = colorAt(-25);
+        const auto red = colorAt(-15);
+        QVERIFY(violet.blue() > violet.red() && violet.red() > violet.green());
+        QVERIFY(blue.blue() > blue.green() && blue.green() > blue.red());
+        QVERIFY(cyan.green() > cyan.red() * 2 && cyan.green() > cyan.blue() * 0.8);
+        QVERIFY(green.green() > green.red() * 2 && green.green() > green.blue());
+        QVERIFY(amber.red() > amber.green() && amber.green() > amber.blue() + 55);
+        QVERIFY(red.red() > red.green() + 65 && red.green() > red.blue());
+        QCOMPARE(colorAt(-100), violet);
+        QCOMPARE(colorAt(0), red);
+        QVERIFY(colorAt(-120) != violet);
+        widget.clearLevels();
+        QCOMPARE(render(widget).pixelColor(center), colorAt(-120));
+    }
+
+    void developerColorRangePreviewsCancelsAndPersists()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QCoreApplication::setOrganizationName(QStringLiteral("MicArrayTests"));
+        QCoreApplication::setApplicationName(QStringLiteral("ArrayLevelRangeTest"));
+        QStandardPaths::setTestModeEnabled(true);
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+        AppSettings store;
+        store.saveMonitorGainDb(-9.5);
+        const ArrayLevelRange custom{-60, -30};
+        {
+            MainWindow window;
+            window.show();
+            auto *widget = window.findChild<ArrayLevelWidget *>();
+            auto *access = window.findChild<DeveloperAccess *>();
+            auto *action = window.findChild<QAction *>(QStringLiteral("arrayLevelRangeAction"));
+            QVERIFY(widget && access && action);
+            QVERIFY(!action->isVisible());
+            emit access->unlockedChanged(true);
+            QVERIFY(action->isVisible());
+            QCoreApplication::processEvents();
+            QVector<float> levels(48, -120);
+            levels[22] = 0;
+            widget->setLevels(levels);
+            const QImage fullScale = render(*widget);
+            const QPoint center = peakDot(fullScale);
+            QVERIFY(widget->rect().contains(center));
+            levels[22] = -30;
+            widget->setLevels(levels);
+            const QColor original = render(*widget).pixelColor(center);
+            for (bool save : {false, true}) {
+                action->trigger();
+                auto *dialog = window.findChild<QDialog *>(QStringLiteral("arrayLevelRangeDialog"));
+                QVERIFY(dialog && dialog->isVisible());
+                auto *low = dialog->findChild<QSpinBox *>(QStringLiteral("arrayMinimumDbfs"));
+                auto *high = dialog->findChild<QSpinBox *>(QStringLiteral("arrayMaximumDbfs"));
+                QVERIFY(low && high);
+                QCOMPARE(low->value(), -72);
+                QCOMPARE(high->value(), 0);
+                low->setValue(custom.minimumDbfs);
+                high->setValue(custom.maximumDbfs);
+                QCOMPARE(low->maximum(), custom.maximumDbfs - 1);
+                QCOMPARE(high->minimum(), custom.minimumDbfs + 1);
+                const QColor peak = render(*widget).pixelColor(center);
+                QCOMPARE(peak, fullScale.pixelColor(center));
+                QVERIFY(peak != original);
+                QCOMPARE(store.arrayLevelRange(), ArrayLevelRange{});
+                QTest::keyClick(save ? static_cast<QWidget *>(high) : dialog, save ? Qt::Key_Return : Qt::Key_Escape);
+                QTRY_VERIFY(!window.findChild<QDialog *>(QStringLiteral("arrayLevelRangeDialog")));
+                QCOMPARE(render(*widget).pixelColor(center), save ? peak : original);
+            }
+            QCOMPARE(store.noiseReduction().monitorGainDb, -9.5);
+            emit access->unlockedChanged(false);
+            QVERIFY(!action->isVisible());
+        }
+        MainWindow reopened;
+        reopened.resize(1000, 670);
+        reopened.show();
+        QCoreApplication::processEvents();
+        auto *widget = reopened.findChild<ArrayLevelWidget *>();
+        QVector<float> levels(48, -120);
+        levels[22] = 0;
+        widget->setLevels(levels);
+        const QImage peak = render(*widget);
+        const QPoint restored = peakDot(peak);
+        QVERIFY(widget->rect().contains(restored));
+        levels[22] = custom.maximumDbfs;
+        widget->setLevels(levels);
+        QCOMPARE(render(*widget).pixelColor(restored), peak.pixelColor(restored));
+        QCOMPARE(AppSettings().arrayLevelRange(), custom);
     }
 };
 

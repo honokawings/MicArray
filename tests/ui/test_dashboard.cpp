@@ -1657,7 +1657,7 @@ void DashboardTest::formatsAdaptiveByteUnits()
 void DashboardTest::developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart()
 {
     AppSettings store;
-    const SliderDefaults defaults{-10.45, {83, 51}, 135};
+    const SliderDefaults defaults{-10.45, {83, 51}, 135, 3.75};
     {
         MainWindow window;
         window.show();
@@ -1679,13 +1679,16 @@ void DashboardTest::developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart()
             auto *dialog = window.findChild<QDialog *>(QStringLiteral("sliderDefaultsDialog"));
             QVERIFY(dialog && dialog->isVisible());
             auto *gainInput = dialog->findChild<QDoubleSpinBox *>(QStringLiteral("defaultMonitorGain"));
+            auto *referenceInput = dialog->findChild<QDoubleSpinBox *>(QStringLiteral("defaultExternalReferenceGain"));
             auto *columns = dialog->findChild<QSpinBox *>(QStringLiteral("defaultGridColumns"));
             auto *rows = dialog->findChild<QSpinBox *>(QStringLiteral("defaultGridRows"));
             auto *outlineInput = dialog->findChild<QSpinBox *>(QStringLiteral("defaultBeamOutline"));
             auto *buttons = dialog->findChild<QDialogButtonBox *>();
-            QVERIFY(gainInput && columns && rows && outlineInput && buttons);
+            QVERIFY(gainInput && referenceInput && columns && rows && outlineInput && buttons);
             QCOMPARE(gainInput->value(), SliderDefaults{}.monitorGainDb);
             gainInput->setValue(defaults.monitorGainDb);
+            QCOMPARE(referenceInput->value(), SliderDefaults{}.externalReferenceGainDb);
+            referenceInput->setValue(defaults.externalReferenceGainDb);
             columns->setValue(defaults.localizationGrid.width());
             rows->setValue(defaults.localizationGrid.height());
             outlineInput->setValue(defaults.beamOutlineScalePercent);
@@ -1702,6 +1705,12 @@ void DashboardTest::developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart()
         QCOMPARE(store.liveLocalization(), currentGrid);
         workspace->functionTabs()->setCurrentIndex(1);
         QVERIFY(outline->isVisible());
+        auto *reference = window.findChild<QSlider *>(QStringLiteral("externalReferenceGain"));
+        QVERIFY(reference && reference->isVisible());
+        QCOMPARE(reference->value(), 0);
+        QTest::mouseDClick(reference, Qt::LeftButton);
+        QCOMPARE(reference->value(), 375);
+        QCOMPARE(store.noiseReduction().externalReferenceGainDb, defaults.externalReferenceGainDb);
         QTest::mouseDClick(outline, Qt::LeftButton);
         QCOMPARE(outline->value(), 135);
         QCOMPARE(store.noiseReduction().beamOutlineScalePercent, 135);
