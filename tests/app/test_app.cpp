@@ -30,6 +30,8 @@ class AppTest : public QObject
 private slots:
     void invalidSettingsFallBackToSafeDefaults();
     void persistsAndSanitizesAppearanceSettings();
+    void persistsSliderDefaultsSeparatelyFromActiveValues();
+    void invalidSliderDefaultsFallBackIndependently();
     void persistsNamedControlPresets();
     void migratesLegacyEightChannelControlPresets();
     void rejectsInvalidControlPresets();
@@ -66,6 +68,56 @@ private slots:
     void diagnosticExportPreservesSameNamedLogs();
     void concurrentDiagnosticExportsKeepSeparateBundles();
 };
+
+void AppTest::persistsSliderDefaultsSeparatelyFromActiveValues()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("settings.ini"));
+    const SliderDefaults custom{-10.45, QSize(85, 51), 145};
+    {
+        AppSettings legacy(path);
+        legacy.saveMonitorGainDb(-6.0);
+        legacy.saveLiveLocalizationGrid({496, 279});
+        legacy.saveBeamOutlineScalePercent(180);
+    }
+    {
+        AppSettings upgraded(path);
+        const SliderDefaults factory{0.0, QSize(64, 36), 100};
+        QCOMPARE(upgraded.sliderDefaults(), factory);
+        upgraded.saveSliderDefaults(custom);
+        QCOMPARE(upgraded.noiseReduction().monitorGainDb, -6.0);
+        QCOMPARE(upgraded.noiseReduction().beamOutlineScalePercent, 180);
+        QCOMPARE(upgraded.liveLocalization().heatmapGridColumns, 496);
+        QCOMPARE(upgraded.liveLocalization().heatmapGridRows, 279);
+    }
+    AppSettings reopened(path);
+    QCOMPARE(reopened.sliderDefaults(), custom);
+    reopened.saveNoiseReduction(NoiseReductionSettings{});
+    reopened.saveLiveLocalization(LiveLocalizationSettings{});
+    QCOMPARE(reopened.sliderDefaults(), custom);
+}
+
+void AppTest::invalidSliderDefaultsFallBackIndependently()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("settings.ini"));
+    const SliderDefaults custom{48.0, LiveLocalizationSettings::MaximumGridSize, 50};
+    AppSettings(path).saveSliderDefaults(custom);
+    QCOMPARE(AppSettings(path).sliderDefaults(), custom);
+    {
+        QSettings raw(path, QSettings::IniFormat);
+        raw.setValue(QStringLiteral("sliderDefaults/monitorGainDb"), QStringLiteral("invalid"));
+        raw.setValue(QStringLiteral("sliderDefaults/localizationGrid"), QSize(641, 360));
+    }
+    QTest::ignoreMessage(QtWarningMsg, "Invalid sliderDefaults/monitorGainDb. Using the factory gain.");
+    QTest::ignoreMessage(QtWarningMsg, "Invalid sliderDefaults/localizationGrid. Using the factory grid.");
+    const SliderDefaults restored = AppSettings(path).sliderDefaults();
+    QCOMPARE(restored.monitorGainDb, 0.0);
+    QCOMPARE(restored.localizationGrid, LiveLocalizationSettings::DefaultGridSize);
+    QCOMPARE(restored.beamOutlineScalePercent, custom.beamOutlineScalePercent);
+}
 
 void AppTest::invalidSettingsFallBackToSafeDefaults()
 {

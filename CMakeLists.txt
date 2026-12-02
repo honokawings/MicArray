@@ -64,6 +64,7 @@ set(MICARRAY_SOURCES
     src/ui/noisereductionpage.cpp
     src/ui/powerspectrumwidget.cpp
     src/ui/monitoroutputpanel.cpp
+    src/ui/parameterslider.cpp
     src/ui/workspacesplitter.cpp
     src/ui/processingnodelistwidget.cpp
     src/ui/displayformat.cpp
@@ -127,6 +128,7 @@ set(MICARRAY_HEADERS
     src/ui/noisereductionpage.h
     src/ui/powerspectrumwidget.h
     src/ui/monitoroutputpanel.h
+    src/ui/parameterslider.h
     src/ui/workspacesplitter.h
     src/ui/processingnodelistwidget.h
     src/ui/displayformat.h

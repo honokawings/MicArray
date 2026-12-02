@@ -18,12 +18,14 @@
 #include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
@@ -84,12 +86,14 @@ private slots:
     void liveLocalizationConfigurationStartsNewGeneration();
     void liveLocalizationPageLoadsCalibrationProfile();
     void uiThemeProvidesDistinctPalettes();
+    void horizontalSliderHandlesRemainRoundAndInsideTheWidget();
     void formatsAdaptiveByteUnits();
     void powerSpectrumWidgetStoresRealtimeSeries();
     void noiseReductionVideoAcceptsOnlyVisibleVideoClicks();
     void noiseReductionVideoDragsMarkerAndFinishesOnce();
     void noiseReductionVideoDefaultsToAngularWideAngleProjection();
     void noiseReductionVideoUsesPinholeProjectionAndUnprojection();
+    void developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart();
 };
 
 void DashboardTest::initTestCase()
@@ -1594,6 +1598,47 @@ void DashboardTest::uiThemeProvidesDistinctPalettes()
     QVERIFY(!styleSheetForUiTheme(UiTheme::Dark).contains(QStringLiteral("palette(disabled")));
 }
 
+void DashboardTest::horizontalSliderHandlesRemainRoundAndInsideTheWidget()
+{
+    const QPalette originalPalette = qApp->palette();
+    const auto restorePalette = qScopeGuard([&] { qApp->setPalette(originalPalette); });
+    for (UiTheme theme : {UiTheme::Light, UiTheme::Dark}) {
+        const QPalette palette = paletteForUiTheme(theme);
+        qApp->setPalette(palette);
+        QSlider slider(Qt::Horizontal);
+        slider.setStyleSheet(styleSheetForUiTheme(theme));
+        slider.ensurePolished();
+        slider.resize(180, slider.sizeHint().height());
+        for (int value : {slider.minimum(), 50, slider.maximum()}) {
+            slider.setValue(value);
+            QStyleOptionSlider option;
+            option.initFrom(&slider);
+            option.orientation = slider.orientation();
+            option.state |= QStyle::State_Horizontal;
+            option.minimum = slider.minimum();
+            option.maximum = slider.maximum();
+            option.sliderValue = option.sliderPosition = value;
+            const QRect handle = slider.style()->subControlRect(
+                QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, &slider);
+            QCOMPARE(handle.width(), handle.height());
+            QVERIFY(slider.rect().adjusted(1, 1, -1, -1).contains(handle));
+
+            for (qreal scale : {1.0, 1.25, 1.5, 2.0}) {
+                QImage image(slider.size() * scale, QImage::Format_ARGB32_Premultiplied);
+                image.setDevicePixelRatio(scale);
+                image.fill(Qt::transparent);
+                slider.render(&image);
+                const int x = qRound(handle.center().x() * scale);
+                const QColor accent = palette.color(QPalette::Highlight);
+                const int top = qFloor((handle.top() + 1) * scale);
+                const int bottom = qFloor(handle.bottom() * scale);
+                QCOMPARE(image.pixelColor(x, top), accent);
+                QCOMPARE(image.pixelColor(x, bottom), accent);
+            }
+        }
+    }
+}
+
 void DashboardTest::formatsAdaptiveByteUnits()
 {
     QCOMPARE(formatByteSize(0), QStringLiteral("0 B"));
@@ -1607,6 +1652,78 @@ void DashboardTest::formatsAdaptiveByteUnits()
     QCOMPARE(formatByteRate(-1.0), QStringLiteral("0 B/s"));
     QCOMPARE(formatByteRate(std::numeric_limits<double>::quiet_NaN()), QStringLiteral("0 B/s"));
     QCOMPARE(formatByteRate(std::numeric_limits<double>::infinity()), QStringLiteral("0 B/s"));
+}
+
+void DashboardTest::developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart()
+{
+    AppSettings store;
+    const SliderDefaults defaults{-10.45, {83, 51}, 135};
+    {
+        MainWindow window;
+        window.show();
+        auto *access = window.findChild<DeveloperAccess *>();
+        auto *action = window.findChild<QAction *>(QStringLiteral("sliderDefaultsAction"));
+        auto *gain = window.findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
+        auto *outline = window.findChild<QSlider *>(QStringLiteral("beamOutlineScaleSlider"));
+        auto *workspace = window.findChild<NoiseReductionPage *>();
+        QVERIFY(access && action && gain && outline && workspace);
+        QVERIFY(!action->isVisible());
+        // Exercise the workspace response to a successful login without relying on machine credentials.
+        emit access->unlockedChanged(true);
+        QVERIFY(action->isVisible());
+        gain->setValue(-1850);
+        outline->setValue(75);
+        const auto currentGrid = store.liveLocalization();
+        for (bool save : {false, true}) {
+            action->trigger();
+            auto *dialog = window.findChild<QDialog *>(QStringLiteral("sliderDefaultsDialog"));
+            QVERIFY(dialog && dialog->isVisible());
+            auto *gainInput = dialog->findChild<QDoubleSpinBox *>(QStringLiteral("defaultMonitorGain"));
+            auto *columns = dialog->findChild<QSpinBox *>(QStringLiteral("defaultGridColumns"));
+            auto *rows = dialog->findChild<QSpinBox *>(QStringLiteral("defaultGridRows"));
+            auto *outlineInput = dialog->findChild<QSpinBox *>(QStringLiteral("defaultBeamOutline"));
+            auto *buttons = dialog->findChild<QDialogButtonBox *>();
+            QVERIFY(gainInput && columns && rows && outlineInput && buttons);
+            QCOMPARE(gainInput->value(), SliderDefaults{}.monitorGainDb);
+            gainInput->setValue(defaults.monitorGainDb);
+            columns->setValue(defaults.localizationGrid.width());
+            rows->setValue(defaults.localizationGrid.height());
+            outlineInput->setValue(defaults.beamOutlineScalePercent);
+            if (save) {
+                QTest::keyClick(outlineInput, Qt::Key_Return);
+            } else {
+                QTest::keyClick(dialog, Qt::Key_Escape);
+            }
+            QTRY_VERIFY(!window.findChild<QDialog *>(QStringLiteral("sliderDefaultsDialog")));
+            QCOMPARE(store.sliderDefaults(), save ? defaults : SliderDefaults{});
+        }
+        QCOMPARE(gain->value(), -1850);
+        QCOMPARE(outline->value(), 75);
+        QCOMPARE(store.liveLocalization(), currentGrid);
+        workspace->functionTabs()->setCurrentIndex(1);
+        QVERIFY(outline->isVisible());
+        QTest::mouseDClick(outline, Qt::LeftButton);
+        QCOMPARE(outline->value(), 135);
+        QCOMPARE(store.noiseReduction().beamOutlineScalePercent, 135);
+        emit access->unlockedChanged(false);
+        QVERIFY(!action->isVisible());
+        QTest::mouseDClick(gain, Qt::LeftButton);
+        QCOMPARE(gain->value(), -1045);
+        QCOMPARE(store.noiseReduction().monitorGainDb, defaults.monitorGainDb);
+        gain->setValue(250);
+    }
+    MainWindow reopened;
+    reopened.show();
+    auto *gain = reopened.findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
+    QCOMPARE(gain->value(), 250);
+    QTest::mouseDClick(gain, Qt::LeftButton);
+    QCOMPARE(gain->value(), -1045);
+    auto *tabs = reopened.findChild<QTabWidget *>(QStringLiteral("functionTabs"));
+    tabs->setCurrentIndex(2);
+    auto *grid = reopened.findChild<QSlider *>(QStringLiteral("localizationSpeedSlider"));
+    QTest::mouseDClick(grid, Qt::LeftButton);
+    QCOMPARE(store.liveLocalization().heatmapGridColumns, 83);
+    QCOMPARE(store.liveLocalization().heatmapGridRows, 51);
 }
 
 QTEST_MAIN(DashboardTest)

@@ -8,7 +8,6 @@
 #include <QWidget>
 
 class QCheckBox;
-class QSlider;
 class QTabWidget;
 class QComboBox;
 class QDoubleSpinBox;
@@ -20,6 +19,7 @@ class QTableWidget;
 namespace MicArray {
 
 class LiveLocalizationView;
+class ParameterSlider;
 
 class LiveLocalizationPage : public QWidget
 {
@@ -28,6 +28,7 @@ class LiveLocalizationPage : public QWidget
 public:
     LiveLocalizationPage(AppSettings *settings, LiveLocalizationView *view, QWidget *parent = nullptr);
     void setDeveloperMode(bool enabled);
+    void setDefaultGrid(QSize grid);
     ~LiveLocalizationPage() override;
 
     void setActive(bool active);
@@ -105,7 +106,8 @@ private:
     QTabWidget *m_developerTabs = nullptr;
     QWidget *m_calibrationPanel = nullptr;
     QCheckBox *m_enabledCheck = nullptr;
-    QSlider *m_speedSlider = nullptr;
+    ParameterSlider *m_speedSlider = nullptr;
+    QSize m_defaultGrid;
     QLabel *m_gridSizeLabel = nullptr;
     QComboBox *m_windowSizeCombo = nullptr;
     QDoubleSpinBox *m_soundSpeedSpin = nullptr;

@@ -208,6 +208,10 @@ QToolButton#workspaceMenu::menu-indicator {
     subcontrol-position: center right;
     right: 3px;
 }
+QSlider:horizontal {
+    min-height: 24px;
+    padding: 0 2px;
+}
 QSlider::groove:horizontal {
     height: 4px;
     border-radius: 2px;
@@ -219,10 +223,10 @@ QSlider::sub-page:horizontal {
 }
 QSlider::handle:horizontal {
     width: 14px;
-    margin: -6px 0;
+    margin: -7px 0;
     background: palette(base);
     border: 2px solid palette(highlight);
-    border-radius: 8px;
+    border-radius: 9px;
 }
 QSlider::handle:horizontal:focus, QSlider::handle:horizontal:pressed {
     background: palette(highlight);

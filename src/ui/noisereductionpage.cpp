@@ -7,6 +7,7 @@
 #include "ui/livelocalizationpage.h"
 #include "ui/monitoroutputpanel.h"
 #include "ui/noisereductionvideowidget.h"
+#include "ui/parameterslider.h"
 #include "ui/powerspectrumwidget.h"
 #include "ui/processingnodelistwidget.h"
 #include "ui/workspacesplitter.h"
@@ -23,7 +24,6 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
-#include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTabBar>
@@ -135,6 +135,16 @@ void NoiseReductionPage::resetPanelLayout()
     m_columns->resetSizes();
     m_rightPanes->resetSizes();
     m_monitorPanes->resetSizes();
+}
+
+void NoiseReductionPage::setSliderDefaults(const SliderDefaults &defaults)
+{
+    m_monitorPanel->setDefaultGainDb(defaults.monitorGainDb);
+    m_localization->setDefaultGrid(defaults.localizationGrid);
+    m_defaultOutlinePercent = defaults.beamOutlineScalePercent;
+    const QString hint = tr("双击恢复为 %1%。100% 对应 2 kHz 半功率范围。").arg(m_defaultOutlinePercent);
+    m_beamOutlineScale->setToolTip(hint);
+    m_beamOutlineScale->setAccessibleDescription(hint);
 }
 
 void NoiseReductionPage::advanceStreamGeneration()
@@ -359,16 +369,13 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
     outlineLayout->setContentsMargins(0, 0, 0, 0);
     auto *outlineLabel = new QLabel(tr("虚线范围"), m_beamOutlineRow);
-    m_beamOutlineScale = new QSlider(Qt::Horizontal, m_beamOutlineRow);
+    m_beamOutlineScale = new ParameterSlider(Qt::Horizontal, m_beamOutlineRow);
     m_beamOutlineScale->setObjectName(QStringLiteral("beamOutlineScaleSlider"));
     m_beamOutlineScale->setRange(BeamOutlineMinimumPercent, BeamOutlineMaximumPercent);
     m_beamOutlineScale->setSingleStep(5);
     m_beamOutlineScale->setPageStep(25);
     m_beamOutlineScale->setMinimumHeight(30);
     m_beamOutlineScale->setAccessibleName(tr("虚线范围（百分比）"));
-    const auto outlineHint = tr("调整视频中 A、B1、B2 的虚线显示大小。100% 对应 2 kHz 半功率范围。");
-    m_beamOutlineScale->setToolTip(outlineHint);
-    m_beamOutlineScale->setAccessibleDescription(outlineHint);
     m_beamOutlineScale->installEventFilter(this);
     outlineLabel->setBuddy(m_beamOutlineScale);
     auto *outlineValue = new QLabel(m_beamOutlineRow);
@@ -576,6 +583,7 @@ QWidget *NoiseReductionPage::buildNoisePanel()
 
 void NoiseReductionPage::restoreSettings()
 {
+    setSliderDefaults(m_settingsStore ? m_settingsStore->sliderDefaults() : SliderDefaults{});
     m_settings = m_settingsStore ? m_settingsStore->noiseReduction() : NoiseReductionSettings {};
     m_settings.enabled = true;
     m_settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
@@ -644,6 +652,9 @@ void NoiseReductionPage::restoreSettings()
 
 void NoiseReductionPage::connectUi()
 {
+    connect(m_beamOutlineScale, &ParameterSlider::resetRequested, this, [this] {
+        m_beamOutlineScale->setValue(m_defaultOutlinePercent);
+    });
     connect(m_beamOutlineScale, &QSlider::valueChanged, this, [this] {
         if (!m_beamOutlineScale->isSliderDown()) {
             saveBeamOutlineScale();

@@ -10,9 +10,13 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -237,6 +241,11 @@ MainWindow::MainWindow(QWidget *parent)
     resetLayout->setObjectName(QStringLiteral("resetWorkspaceLayout"));
     menu->addSeparator();
     menu->addAction(m_access->action());
+    auto *sliderDefaults = menu->addAction(tr("滑动条默认值…"));
+    sliderDefaults->setObjectName(QStringLiteral("sliderDefaultsAction"));
+    sliderDefaults->setVisible(m_access->isUnlocked());
+    connect(m_access, &DeveloperAccess::unlockedChanged, sliderDefaults, &QAction::setVisible);
+    connect(sliderDefaults, &QAction::triggered, this, &MainWindow::editSliderDefaults);
     menu->addAction(m_access->changePasswordAction());
     options->setMenu(menu);
     toolbar->addWidget(options);
@@ -403,6 +412,62 @@ void MainWindow::buildSourcePanel()
         });
         dialog->open();
     });
+}
+
+void MainWindow::editSliderDefaults()
+{
+    auto *dialog = new QDialog(this);
+    dialog->setObjectName(QStringLiteral("sliderDefaultsDialog"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("滑动条默认值"));
+    auto *layout = new QFormLayout(dialog);
+    const SliderDefaults saved = m_settings.sliderDefaults();
+    auto *gain = new QDoubleSpinBox(dialog);
+    gain->setObjectName(QStringLiteral("defaultMonitorGain"));
+    gain->setDecimals(2);
+    gain->setRange(-60.0, 48.0);
+    gain->setSingleStep(0.5);
+    gain->setSuffix(tr(" dB"));
+    gain->setValue(saved.monitorGainDb);
+    layout->addRow(tr("监听增益"), gain);
+
+    auto *grid = new QHBoxLayout;
+    auto *columns = new QSpinBox(dialog);
+    auto *rows = new QSpinBox(dialog);
+    columns->setObjectName(QStringLiteral("defaultGridColumns"));
+    rows->setObjectName(QStringLiteral("defaultGridRows"));
+    columns->setAccessibleName(tr("定位网格列数"));
+    rows->setAccessibleName(tr("定位网格行数"));
+    columns->setRange(LiveLocalizationSettings::MinimumGridSize.width(), LiveLocalizationSettings::MaximumGridSize.width());
+    rows->setRange(LiveLocalizationSettings::MinimumGridSize.height(), LiveLocalizationSettings::MaximumGridSize.height());
+    columns->setValue(saved.localizationGrid.width());
+    rows->setValue(saved.localizationGrid.height());
+    grid->addWidget(columns, 1);
+    grid->addWidget(new QLabel(QStringLiteral("×"), dialog));
+    grid->addWidget(rows, 1);
+    layout->addRow(tr("定位网格"), grid);
+
+    auto *outline = new QSpinBox(dialog);
+    outline->setObjectName(QStringLiteral("defaultBeamOutline"));
+    outline->setRange(BeamOutlineMinimumPercent, BeamOutlineMaximumPercent);
+    outline->setSuffix(QStringLiteral("%"));
+    outline->setSingleStep(5);
+    outline->setValue(saved.beamOutlineScalePercent);
+    layout->addRow(tr("虚线范围"), outline);
+    auto *buttons = new QDialogButtonBox(dialog);
+    auto *save = buttons->addButton(tr("保存"), QDialogButtonBox::AcceptRole);
+    save->setDefault(true);
+    save->setProperty("primaryAction", true);
+    buttons->addButton(tr("取消"), QDialogButtonBox::RejectRole);
+    layout->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::accepted, this, [this, gain, columns, rows, outline] {
+        const SliderDefaults defaults{gain->value(), {columns->value(), rows->value()}, outline->value()};
+        m_settings.saveSliderDefaults(defaults);
+        m_workspace->setSliderDefaults(defaults);
+    });
+    dialog->open();
 }
 
 void MainWindow::buildDiagnostics()

@@ -11,7 +11,6 @@ class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
-class QSlider;
 class QSpinBox;
 class QStackedWidget;
 class QTabWidget;
@@ -23,6 +22,7 @@ class CoefficientPad;
 class LiveLocalizationPage;
 class MonitorOutputPanel;
 class NoiseReductionVideoWidget;
+class ParameterSlider;
 class PowerSpectrumWidget;
 class ProcessingNodeListWidget;
 class WorkspaceSplitter;
@@ -39,6 +39,7 @@ public:
     QWidget *sourcePage() const { return m_sourcePage; }
     QTabWidget *functionTabs() const { return m_controlTabs; }
     void resetPanelLayout();
+    void setSliderDefaults(const SliderDefaults &defaults);
     void setDeveloperMode(bool enabled);
     void setActive(bool active);
     void setMonitorPaused(bool paused);
@@ -105,7 +106,8 @@ private:
     CoefficientPad *m_pad = nullptr;
     QLabel *m_coefficientValues = nullptr;
     QWidget *m_beamOutlineRow = nullptr;
-    QSlider *m_beamOutlineScale = nullptr;
+    ParameterSlider *m_beamOutlineScale = nullptr;
+    int m_defaultOutlinePercent = BeamOutlineDefaultPercent;
     QComboBox *m_directionSelectionCombo = nullptr;
     QCheckBox *m_bandPassEnabledCheck = nullptr;
     QComboBox *m_bandPassPresetCombo = nullptr;

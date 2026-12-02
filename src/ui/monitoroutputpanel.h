@@ -5,12 +5,12 @@
 class QCheckBox;
 class QComboBox;
 class QLabel;
-class QSlider;
 class QSpinBox;
 
 namespace MicArray {
 
 struct NoiseReductionSettings;
+class ParameterSlider;
 
 class MonitorOutputPanel : public QFrame
 {
@@ -23,6 +23,7 @@ public:
     void applyTo(NoiseReductionSettings &settings) const;
     void selectRawChannel(int channel);
     void setDeveloperMode(bool enabled);
+    void setDefaultGainDb(double gainDb);
 
 signals:
     void settingsChanged();
@@ -33,10 +34,13 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    void updateGainText();
+
     QCheckBox *m_enabled;
     QComboBox *m_source;
     int m_rawChannel = 0;
-    QSlider *m_gain;
+    ParameterSlider *m_gain;
+    int m_defaultGain = 0;
     QLabel *m_gainValue;
     QWidget *m_bufferRow;
     QSpinBox *m_buffer;

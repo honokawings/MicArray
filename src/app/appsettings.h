@@ -60,6 +60,7 @@ struct AudioAnalysisSettings {
 
 struct LiveLocalizationSettings {
     static constexpr QSize MinimumGridSize{16, 9};
+    static constexpr QSize DefaultGridSize{64, 36};
     static constexpr QSize MaximumGridSize{640, 360};
 
     bool enabled = true;
@@ -69,8 +70,8 @@ struct LiveLocalizationSettings {
         SpatialResolutionMode::RealtimeEnhanced;
     double heatmapOpacity = 0.45;
     double heatmapFocusExponent = 1.5;
-    int heatmapGridColumns = 64;
-    int heatmapGridRows = 36;
+    int heatmapGridColumns = DefaultGridSize.width();
+    int heatmapGridRows = DefaultGridSize.height();
     int windowSamples = 2048;
     int updateIntervalMs = 100;
     double soundSpeedMetersPerSecond = 343.0;
@@ -86,6 +87,14 @@ struct LiveLocalizationSettings {
     int calibrationVersion = 1;
 
     bool operator==(const LiveLocalizationSettings &) const = default;
+};
+
+struct SliderDefaults {
+    double monitorGainDb = 0.0;
+    QSize localizationGrid = LiveLocalizationSettings::DefaultGridSize;
+    int beamOutlineScalePercent = BeamOutlineDefaultPercent;
+
+    bool operator==(const SliderDefaults &) const = default;
 };
 
 struct ControlPreset {
@@ -108,6 +117,7 @@ public:
     AudioSettings audio() const;
     VideoSettings video() const;
     AppearanceSettings appearance() const;
+    SliderDefaults sliderDefaults() const;
     QList<int> workspacePaneSizes(const QString &splitter) const;
     void saveWorkspacePaneSizes(const QString &splitter, const QList<int> &sizes);
     AudioAnalysisSettings audioAnalysis() const;
@@ -120,6 +130,7 @@ public:
     void saveAudio(const AudioSettings &settings);
     void saveVideo(const VideoSettings &settings);
     void saveAppearance(const AppearanceSettings &settings);
+    void saveSliderDefaults(const SliderDefaults &defaults);
     void saveAudioAnalysis(const AudioAnalysisSettings &settings);
     void saveLiveLocalization(const LiveLocalizationSettings &settings);
     void saveLiveLocalizationGrid(QSize grid);

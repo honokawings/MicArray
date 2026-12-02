@@ -4,6 +4,7 @@
 #include "control/directioncontrolmapper.h"
 #include "media/audioframedecoder.h"
 
+#include <QDebug>
 #include <QSettings>
 #include <QRegularExpression>
 #include <QFileInfo>
@@ -762,6 +763,43 @@ AppearanceSettings AppSettings::appearance() const
         value.theme = theme;
     }
     return value;
+}
+
+SliderDefaults AppSettings::sliderDefaults() const
+{
+    SliderDefaults defaults;
+    double gainDb;
+    if (readFiniteNumberSetting(m_settings->value(QStringLiteral("sliderDefaults/monitorGainDb"),
+                                                  defaults.monitorGainDb), &gainDb)
+        && gainDb == sanitizedMonitorGainDb(gainDb)) {
+        defaults.monitorGainDb = gainDb;
+    } else {
+        qWarning("Invalid sliderDefaults/monitorGainDb. Using the factory gain.");
+    }
+    const QSize grid = m_settings->value(QStringLiteral("sliderDefaults/localizationGrid"),
+                                         defaults.localizationGrid).toSize();
+    if (grid == grid.expandedTo(LiveLocalizationSettings::MinimumGridSize)
+                    .boundedTo(LiveLocalizationSettings::MaximumGridSize)) {
+        defaults.localizationGrid = grid;
+    } else {
+        qWarning("Invalid sliderDefaults/localizationGrid. Using the factory grid.");
+    }
+    int percent;
+    if (readIntegerSetting(m_settings->value(QStringLiteral("sliderDefaults/beamOutlineScalePercent"),
+                                             defaults.beamOutlineScalePercent), &percent)
+        && percent == sanitizedBeamOutlineScalePercent(percent)) {
+        defaults.beamOutlineScalePercent = percent;
+    } else {
+        qWarning("Invalid sliderDefaults/beamOutlineScalePercent. Using the factory scale.");
+    }
+    return defaults;
+}
+
+void AppSettings::saveSliderDefaults(const SliderDefaults &defaults)
+{
+    m_settings->setValue(QStringLiteral("sliderDefaults/monitorGainDb"), defaults.monitorGainDb);
+    m_settings->setValue(QStringLiteral("sliderDefaults/localizationGrid"), defaults.localizationGrid);
+    m_settings->setValue(QStringLiteral("sliderDefaults/beamOutlineScalePercent"), defaults.beamOutlineScalePercent);
 }
 
 QList<int> AppSettings::workspacePaneSizes(const QString &splitter) const

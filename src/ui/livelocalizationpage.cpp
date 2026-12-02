@@ -4,6 +4,7 @@
 #include "analysis/cameraviewcalibrator.h"
 #include "analysis/directionprojection.h"
 #include "ui/livelocalizationview.h"
+#include "ui/parameterslider.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -22,7 +23,6 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
-#include <QSlider>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTimer>
@@ -257,14 +257,13 @@ void LiveLocalizationPage::buildUi()
     m_gridSizeLabel->setObjectName(QStringLiteral("localizationGridValue"));
     speedRow->addWidget(m_gridSizeLabel);
     speedLayout->addLayout(speedRow);
-    m_speedSlider = new QSlider(Qt::Horizontal, speedPanel);
+    m_speedSlider = new ParameterSlider(Qt::Horizontal, speedPanel);
     m_speedSlider->setObjectName(QStringLiteral("localizationSpeedSlider"));
     m_speedSlider->setAccessibleName(tr("声源定位网格精度"));
     m_gridSizeLabel->setBuddy(m_speedSlider);
     m_speedSlider->setRange(0, GridSteps - 1);
     m_speedSlider->setPageStep(4);
     m_speedSlider->setTracking(false);
-    m_speedSlider->setToolTip(tr("向左细化网格，向右减少计算量"));
     speedLayout->addWidget(m_speedSlider);
     root->addWidget(speedPanel, 0, Qt::AlignTop);
     auto *controlTabs = new QTabWidget(this);
@@ -534,6 +533,14 @@ void LiveLocalizationPage::setDeveloperMode(bool enabled)
     refreshCalibrationOverlay();
 }
 
+void LiveLocalizationPage::setDefaultGrid(QSize grid)
+{
+    m_defaultGrid = grid;
+    m_speedSlider->setToolTip(tr("双击恢复为 %1 × %2。向左细化网格，向右减少计算量。")
+                                 .arg(grid.width()).arg(grid.height()));
+    showGridSize({m_settings.heatmapGridColumns, m_settings.heatmapGridRows});
+}
+
 void LiveLocalizationPage::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
@@ -593,6 +600,9 @@ void LiveLocalizationPage::updateCalibrationTableHeight()
 
 void LiveLocalizationPage::connectUi()
 {
+    connect(m_speedSlider, &ParameterSlider::resetRequested, this, [this] {
+        applyGridSize(m_defaultGrid);
+    });
     connect(m_enabledCheck, &QCheckBox::toggled, this, [this](bool enabled) {
         m_settings.enabled = enabled;
         emit configureWorkerRequested(m_settings);
@@ -776,6 +786,8 @@ void LiveLocalizationPage::restoreSettings()
 {
     m_settings = m_settingsStore != nullptr
         ? m_settingsStore->liveLocalization() : LiveLocalizationSettings {};
+    setDefaultGrid(m_settingsStore ? m_settingsStore->sliderDefaults().localizationGrid
+                                   : SliderDefaults{}.localizationGrid);
     m_savedCamera = m_settings.camera;
     m_enabledCheck->setChecked(m_settings.enabled);
     if (!m_settings.enabled) {
@@ -860,7 +872,7 @@ void LiveLocalizationPage::refreshSpeed()
 void LiveLocalizationPage::showGridSize(QSize grid)
 {
     m_gridSizeLabel->setText(QStringLiteral("%1 × %2").arg(grid.width()).arg(grid.height()));
-    m_speedSlider->setAccessibleDescription(m_gridSizeLabel->text());
+    m_speedSlider->setAccessibleDescription(m_gridSizeLabel->text() + tr("。") + m_speedSlider->toolTip());
 }
 
 void LiveLocalizationPage::applyCameraToUi(const CameraViewSettings &camera)

@@ -850,6 +850,57 @@ private slots:
         QCOMPARE(reopened.findChild<QSpinBox *>(QStringLiteral("liveHeatmapGridColumnsSpin"))->value(), 85);
     }
 
+    void localizationDoubleClickRestoresExactDefaultGrid()
+    {
+        QTemporaryDir directory;
+        AppSettings settings(directory.filePath(QStringLiteral("grid-default.ini")));
+        auto current = settings.liveLocalization();
+        current.updateIntervalMs = 115;
+        current.windowSamples = 4096;
+        current.heatmapGridColumns = 84;
+        current.heatmapGridRows = 51;
+        settings.saveLiveLocalization(current);
+        auto defaults = settings.sliderDefaults();
+        defaults.localizationGrid = QSize(83, 52);
+        settings.saveSliderDefaults(defaults);
+
+        LiveLocalizationView view;
+        LiveLocalizationPage page(&settings, &view);
+        page.show();
+        page.setVideoFrame(QImage(160, 90, QImage::Format_RGB32), 0, 0);
+        auto *slider = page.findChild<QSlider *>(QStringLiteral("localizationSpeedSlider"));
+        auto *value = page.findChild<QLabel *>(QStringLiteral("localizationGridValue"));
+        QVERIFY(slider && value);
+        QVERIFY(slider->toolTip().contains(QStringLiteral("83 × 52")));
+        QCOMPARE(value->text(), QStringLiteral("84 × 51"));
+        QSignalSpy grids(&page, &LiveLocalizationPage::spatialGridRequested);
+        QSignalSpy configure(&page, &LiveLocalizationPage::configureWorkerRequested);
+
+        // Both custom rectangles correspond to the same slider position.
+        const int position = slider->value();
+        QTest::mouseDClick(slider, Qt::LeftButton);
+        QCOMPARE(slider->value(), position);
+        QCOMPARE(value->text(), QStringLiteral("83 × 52"));
+        current.heatmapGridColumns = 83;
+        current.heatmapGridRows = 52;
+        QCOMPARE(settings.liveLocalization(), current);
+        QCOMPARE(grids.count(), 1);
+        const auto grid = grids.takeFirst().first().value<SpatialResponseGrid>();
+        QCOMPARE(QSize(grid.columns, grid.rows), defaults.localizationGrid);
+
+        page.setDefaultGrid(QSize(127, 73));
+        QVERIFY(slider->toolTip().contains(QStringLiteral("127 × 73")));
+        QCOMPARE(settings.liveLocalization(), current);
+        QVERIFY(grids.isEmpty());
+        QTest::mouseDClick(slider, Qt::LeftButton);
+        QCOMPARE(value->text(), QStringLiteral("127 × 73"));
+        current.heatmapGridColumns = 127;
+        current.heatmapGridRows = 73;
+        QCOMPARE(settings.liveLocalization(), current);
+        QCOMPARE(grids.count(), 1);
+        QVERIFY(configure.isEmpty());
+    }
+
     void localizationSpeedSurfaceTracksTheNoisePageTheme()
     {
         const auto previousPalette = QApplication::palette();

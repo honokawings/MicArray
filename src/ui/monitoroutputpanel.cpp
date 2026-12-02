@@ -2,6 +2,7 @@
 
 #include "media/audioframedecoder.h"
 #include "media/noisereductiontypes.h"
+#include "ui/parameterslider.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -9,7 +10,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
-#include <QSlider>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -19,7 +19,7 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     : QFrame(parent)
     , m_enabled(new QCheckBox(QStringLiteral("监听"), this))
     , m_source(new QComboBox(this))
-    , m_gain(new QSlider(Qt::Horizontal, this))
+    , m_gain(new ParameterSlider(Qt::Horizontal, this))
     , m_gainValue(new QLabel(this))
     , m_bufferRow(new QWidget(this))
     , m_buffer(new QSpinBox(m_bufferRow))
@@ -65,7 +65,7 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     m_gain->setRange(-6000, 4800);
     m_gain->setSingleStep(50);
     m_gain->setPageStep(300);
-    m_gain->setToolTip(tr("方向键调整 0.5 dB，Page Up 和 Page Down 调整 3 dB。"));
+    setDefaultGainDb(NoiseReductionSettings{}.monitorGainDb);
     layout->addWidget(m_gain);
 
     auto *bufferLayout = new QHBoxLayout(m_bufferRow);
@@ -90,15 +90,11 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     connect(m_enabled, &QCheckBox::toggled, this, &MonitorOutputPanel::settingsChanged);
     connect(m_source, &QComboBox::currentIndexChanged, this, &MonitorOutputPanel::settingsChanged);
     connect(m_buffer, &QSpinBox::valueChanged, this, &MonitorOutputPanel::settingsChanged);
-    const auto showGain = [this](int value) {
-        const int decimals = value % 100 == 0 ? 0 : value % 10 == 0 ? 1 : 2;
-        const QString text = tr("%1 dB").arg(value / 100.0, 0, 'f', decimals);
-        m_gainValue->setText(text);
-        m_gain->setAccessibleDescription(tr("当前 %1。%2").arg(text, m_gain->toolTip()));
-    };
-    showGain(m_gain->value());
-    connect(m_gain, &QSlider::valueChanged, this, [this, showGain](int value) {
-        showGain(value);
+    connect(m_gain, &ParameterSlider::resetRequested, this, [this] {
+        m_gain->setValue(m_defaultGain);
+    });
+    connect(m_gain, &QSlider::valueChanged, this, [this](int value) {
+        updateGainText();
         emit gainChanged(value / 100.0);
         if (!m_gain->isSliderDown()) {
             emit gainEditingFinished();
@@ -107,6 +103,22 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
     connect(m_gain, &QSlider::sliderReleased, this, &MonitorOutputPanel::gainEditingFinished);
     restore(NoiseReductionSettings{});
     setDeveloperMode(false);
+}
+
+void MonitorOutputPanel::setDefaultGainDb(double gainDb)
+{
+    m_defaultGain = qRound(gainDb * 100.0);
+    m_gain->setToolTip(tr("双击恢复为 %1 dB。方向键调整 0.5 dB，Page Up 和 Page Down 调整 3 dB。")
+                           .arg(gainDb));
+    updateGainText();
+}
+
+void MonitorOutputPanel::updateGainText()
+{
+    const int value = m_gain->value();
+    const int decimals = value % 100 == 0 ? 0 : value % 10 == 0 ? 1 : 2;
+    m_gainValue->setText(tr("%1 dB").arg(value / 100.0, 0, 'f', decimals));
+    m_gain->setAccessibleDescription(tr("当前 %1。%2").arg(m_gainValue->text(), m_gain->toolTip()));
 }
 
 void MonitorOutputPanel::restore(const NoiseReductionSettings &settings)
