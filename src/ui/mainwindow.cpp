@@ -21,6 +21,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHostAddress>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -32,7 +33,6 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
-#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStyleOptionSlider>
 #include <QTabBar>
@@ -64,7 +64,15 @@ QLabel *fileLabel(QWidget *parent)
     label->setTextFormat(Qt::PlainText);
     label->setWordWrap(true);
     label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    label->hide();
     return label;
+}
+
+void setFileMessage(QLabel *label, const QString &text, const QString &path = {})
+{
+    label->setText(text);
+    label->setToolTip(path);
+    label->setVisible(!text.isEmpty());
 }
 
 const QString sessionFilter = QStringLiteral("MicArray 音视频录制 (*.mav)");
@@ -188,6 +196,8 @@ MainWindow::MainWindow(QWidget *parent)
         uiFont.setPointSizeF(10.5);
     }
     QApplication::setFont(uiFont);
+    // The window already exists when the application font changes. Let new children inherit it immediately.
+    setFont(uiFont);
     setWindowTitle(QStringLiteral("MicArray · 声学工作台"));
     resize(QSize(1280, 760).boundedTo(screen()->availableGeometry().size() - QSize(24, 64)));
     auto *central = new QWidget(this);
@@ -292,6 +302,24 @@ void MainWindow::closeEvent(QCloseEvent *event)
     QMainWindow::closeEvent(event);
 }
 
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::Wheel && (watched == m_host || watched == m_port || watched == m_source)) {
+        event->ignore();
+        return true;
+    }
+    if (watched == m_port && event->type() == QEvent::KeyPress
+        && m_port->hasAcceptableInput() && m_connect->isEnabled()) {
+        const int key = static_cast<QKeyEvent *>(event)->key();
+        if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+            m_port->interpretText();
+            m_connect->click();
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
 void MainWindow::buildConnectionPanel()
 {
     auto *slot = m_workspace->connectionSlot();
@@ -307,11 +335,13 @@ void MainWindow::buildConnectionPanel()
     m_host = new QComboBox(panel);
     m_host->setObjectName(QStringLiteral("deviceHost"));
     m_host->setEditable(true);
+    m_host->installEventFilter(this);
     m_host->setInsertPolicy(QComboBox::NoInsert);
     m_host->addItems({QStringLiteral("192.168.2.10"), QStringLiteral("192.168.5.1")});
     m_host->setCurrentText(saved.host);
     m_port = new QSpinBox(panel);
     m_port->setObjectName(QStringLiteral("devicePort"));
+    m_port->installEventFilter(this);
     m_port->setRange(1, 65535);
     m_port->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_port->setValue(saved.port);
@@ -349,7 +379,6 @@ void MainWindow::buildConnectionPanel()
     layout->addLayout(commands);
     m_connectionFeedback = fileLabel(panel);
     m_connectionFeedback->setObjectName(QStringLiteral("connectionFeedback"));
-    m_connectionFeedback->hide();
     layout->addWidget(m_connectionFeedback);
 }
 
@@ -359,44 +388,40 @@ void MainWindow::buildSourcePanel()
     auto *layout = qobject_cast<QVBoxLayout *>(page->layout());
     m_source = new QComboBox(page);
     m_source->setObjectName(QStringLiteral("sourceCombo"));
+    m_source->installEventFilter(this);
     m_source->setAccessibleName(QStringLiteral("音视频来源"));
     m_source->addItems({QStringLiteral("实时设备"), QStringLiteral("离线录制文件")});
     layout->addWidget(m_source);
-    m_sourceActions = new QStackedWidget(page);
-    layout->addWidget(m_sourceActions);
-    layout->addStretch();
-
-    auto *live = new QWidget(page);
-    live->setAccessibleName(tr("同步录制"));
-    m_sourceActions->addWidget(live);
-    auto *recordLayout = new QVBoxLayout(live);
+    m_liveActions = new QWidget(page);
+    m_liveActions->setAccessibleName(tr("同步录制"));
+    layout->addWidget(m_liveActions);
+    auto *recordLayout = new QVBoxLayout(m_liveActions);
     recordLayout->setContentsMargins(0, 12, 0, 0);
-    auto *format = new QLabel(QStringLiteral("48 通道原始音频  ·  48 kHz  ·  视频"), live);
+    auto *format = new QLabel(QStringLiteral("48 通道原始音频  ·  48 kHz  ·  视频"), m_liveActions);
     format->setWordWrap(true);
     recordLayout->addWidget(format);
-    m_record = new QPushButton(QStringLiteral("开始录制…"), live);
+    m_record = new QPushButton(QStringLiteral("开始录制…"), m_liveActions);
     m_record->setObjectName(QStringLiteral("recordButton"));
     recordLayout->addWidget(m_record);
-    m_recordMessage = fileLabel(live);
+    m_recordMessage = fileLabel(m_liveActions);
     recordLayout->addWidget(m_recordMessage);
-    m_reviewRecording = new QPushButton(QStringLiteral("分析上次录制"), live);
+    m_reviewRecording = new QPushButton(QStringLiteral("分析上次录制"), m_liveActions);
     m_reviewRecording->setObjectName(QStringLiteral("reviewRecording"));
     recordLayout->addWidget(m_reviewRecording);
-    recordLayout->addStretch();
-
-    auto *offlinePage = new QWidget(page);
-    m_sourceActions->addWidget(offlinePage);
-    auto *fileLayout = new QVBoxLayout(offlinePage);
+    m_offlineActions = new QWidget(page);
+    layout->addWidget(m_offlineActions);
+    m_offlineActions->hide();
+    layout->addStretch();
+    auto *fileLayout = new QVBoxLayout(m_offlineActions);
     fileLayout->setContentsMargins(0, 12, 0, 0);
-    m_open = new QPushButton(offlinePage);
+    m_open = new QPushButton(m_offlineActions);
     m_open->setObjectName(QStringLiteral("openSessionButton"));
     fileLayout->addWidget(m_open);
-    m_offlineFile = fileLabel(offlinePage);
+    m_offlineFile = fileLabel(m_offlineActions);
     fileLayout->addWidget(m_offlineFile);
-    m_playError = fileLabel(offlinePage);
+    m_playError = fileLabel(m_offlineActions);
     m_playError->setObjectName(QStringLiteral("playbackFeedback"));
     fileLayout->addWidget(m_playError);
-    fileLayout->addStretch();
     connect(m_open, &QPushButton::clicked, this, [this] {
         const QString initial = m_playPath.isEmpty() ? m_lastRecording : m_playPath;
         const bool wasPlaying = m_player.isPlaying();
@@ -577,6 +602,7 @@ void MainWindow::connectSignals()
     });
     connect(m_connect, &QPushButton::clicked, this, &MainWindow::connectOrDisconnect);
     connect(m_host, &QComboBox::editTextChanged, this, &MainWindow::updateAddressFeedback);
+    connect(m_port, &QSpinBox::valueChanged, this, &MainWindow::updateAddressFeedback);
     connect(m_host->lineEdit(), &QLineEdit::returnPressed, this, [this] {
         if (m_host->isEnabled() && m_connect->isEnabled()) {
             connectOrDisconnect();
@@ -621,7 +647,7 @@ void MainWindow::connectSignals()
     connect(&m_client, &DeviceClient::videoFrameReceived, this, liveFrame);
     connect(&m_player, &AvSessionPlayer::opened, this, [this](const QString &path, const QString &error) {
         if (!error.isEmpty()) {
-            (offline() ? m_playError : m_recordMessage)->setText(error);
+            setFileMessage(offline() ? m_playError : m_recordMessage, error);
             m_workspace->functionTabs()->setCurrentIndex(0);
             if (m_resumeOnOpenFailure && offline() && m_player.isPaused()) {
                 togglePlayback();
@@ -631,9 +657,8 @@ void MainWindow::connectSignals()
             if (!offline()) {
                 m_source->setCurrentIndex(1);
             }
-            m_offlineFile->setText(QFileInfo(path).fileName());
-            m_offlineFile->setToolTip(path);
-            m_playError->clear();
+            setFileMessage(m_offlineFile, QFileInfo(path).fileName(), path);
+            setFileMessage(m_playError, {});
             m_player.play();
             resetProcessing();
         }
@@ -651,13 +676,13 @@ void MainWindow::connectSignals()
     });
     connect(&m_player, &AvSessionPlayer::failed, this, [this](const QString &error) {
         resetProcessing();
-        m_playError->setText(error);
+        setFileMessage(m_playError, error);
         m_logger.warning(QStringLiteral("playback"), error);
         m_workspace->functionTabs()->setCurrentIndex(0);
         updateTransport();
     });
     connect(&m_recorder, &AvSessionRecorder::failed, this, [this](const QString &error) {
-        m_recordMessage->setText(error);
+        setFileMessage(m_recordMessage, error);
         m_logger.error(QStringLiteral("record"), error);
         updateTransport();
         QMessageBox::warning(this, QStringLiteral("录制失败"), error);
@@ -670,7 +695,7 @@ void MainWindow::connectSignals()
             const QImage image = m_videoDecode.result();
             if (image.isNull()) {
                 if (offline()) {
-                    m_playError->setText(QStringLiteral("录制中有无法解码的视频帧。"));
+                    setFileMessage(m_playError, QStringLiteral("录制中有无法解码的视频帧。"));
                 } else {
                     ++m_droppedVideoFrames;
                 }
@@ -799,7 +824,8 @@ void MainWindow::updateSource()
     m_player.cancelOpen();
     m_resumeOnOpenFailure = false;
     m_player.stop();
-    m_sourceActions->setCurrentIndex(m_source->currentIndex());
+    m_liveActions->setVisible(!offline());
+    m_offlineActions->setVisible(offline());
     resetProcessing();
     updateTransport();
 }
@@ -869,19 +895,18 @@ void MainWindow::toggleRecording()
             return;
         }
         if (generation != m_generation || offline() || m_client.state() != DeviceState::Connected) {
-            m_recordMessage->setText(QStringLiteral("设备连接已变化，请重新开始录制。"));
+            setFileMessage(m_recordMessage, QStringLiteral("设备连接已变化，请重新开始录制。"));
             return;
         }
         const QString path = dialog->selectedFiles().value(0);
         QString error;
         if (!m_recorder.start(path, &error)) {
-            m_recordMessage->setText(error);
+            setFileMessage(m_recordMessage, error);
             return;
         }
         m_recordPath = path;
         m_savedNotice->hide();
-        m_recordMessage->setText(QFileInfo(path).fileName());
-        m_recordMessage->setToolTip(path);
+        setFileMessage(m_recordMessage, QFileInfo(path).fileName(), path);
         updateTransport();
     });
     dialog->open();
@@ -911,15 +936,14 @@ void MainWindow::recordingSaved(const QString &error)
     if (error.isEmpty()) {
         m_lastRecording = m_recordPath;
         m_reviewRecording->setToolTip(m_recordPath);
-        m_recordMessage->setText(QStringLiteral("已保存 %1").arg(QFileInfo(m_recordPath).fileName()));
-        m_recordMessage->setToolTip(m_recordPath);
+        setFileMessage(m_recordMessage, QStringLiteral("已保存 %1").arg(QFileInfo(m_recordPath).fileName()), m_recordPath);
         if (m_workspace->functionTabs()->currentIndex() != 0) {
             m_savedNotice->setToolTip(m_recordPath);
             m_savedNotice->show();
             QTimer::singleShot(4000, m_savedNotice, &QWidget::hide);
         }
     } else {
-        m_recordMessage->setText(error);
+        setFileMessage(m_recordMessage, error);
         m_logger.error(QStringLiteral("record"), error);
         QMessageBox::warning(this, QStringLiteral("录制未保存"), error);
     }
@@ -931,7 +955,7 @@ void MainWindow::openSession(const QString &path, bool resumeOnFailure)
     if (path.isEmpty() || m_recorder.isRecording()) {
         return;
     }
-    m_playError->clear();
+    setFileMessage(m_playError, {});
     m_resumeOnOpenFailure = resumeOnFailure;
     m_player.openAsync(path);
     updateTransport();
@@ -946,7 +970,7 @@ void MainWindow::togglePlayback()
         m_workspace->setMonitorPaused(false);
         m_player.resume();
     } else if (offline() && !m_playPath.isEmpty()) {
-        m_playError->clear();
+        setFileMessage(m_playError, {});
         m_player.play();
         resetProcessing();
     }
@@ -967,7 +991,7 @@ void MainWindow::seekPlayback()
         return;
     }
     const qint64 target = timelinePositionMs();
-    m_playError->clear();
+    setFileMessage(m_playError, {});
     m_player.seek(target);
     resetProcessing();
     updateTransport();

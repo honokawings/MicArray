@@ -29,7 +29,6 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
-#include <QStackedWidget>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
@@ -148,8 +147,8 @@ void NoiseReductionPage::setSliderDefaults(const SliderDefaults &defaults)
     m_localization->setDefaultGrid(defaults.localizationGrid);
     m_defaultOutlinePercent = defaults.beamOutlineScalePercent;
     m_defaultExternalGainDb = defaults.externalReferenceGainDb;
-    m_externalGain->setToolTip(tr("双击恢复为 %1 dB。").arg(m_defaultExternalGainDb));
-    const QString hint = tr("双击恢复为 %1%。100% 对应 2 kHz 半功率范围。").arg(m_defaultOutlinePercent);
+    m_externalGain->setToolTip(tr("双击或按 Ctrl+Home 恢复为 %1 dB。").arg(m_defaultExternalGainDb));
+    const QString hint = tr("双击或按 Ctrl+Home 恢复为 %1%。100% 对应 2 kHz 半功率范围。").arg(m_defaultOutlinePercent);
     m_beamOutlineScale->setToolTip(hint);
     m_beamOutlineScale->setAccessibleDescription(hint);
 }
@@ -233,7 +232,7 @@ void NoiseReductionPage::buildUi()
     m_controlTabs->setObjectName(QStringLiteral("functionTabs"));
     m_controlTabs->tabBar()->setObjectName(QStringLiteral("workspaceFunctionBar"));
     m_controlTabs->setUsesScrollButtons(true);
-    m_controlTabs->setMinimumHeight(148);
+    m_controlTabs->setMinimumHeight(128);
     sidebarLayout->addWidget(m_controlTabs, 1);
     m_columns->addWidget(sidebar);
 
@@ -359,7 +358,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     };
     connect(moveUp, &QPushButton::clicked, this, [moveNode] { moveNode(-1); });
     connect(moveDown, &QPushButton::clicked, this, [moveNode] { moveNode(1); });
-    m_nodeParameterStack = new QStackedWidget(panel);
     m_coefficientLabel = new QLabel(tr("双点抑制"), panel);
     m_pad = new CoefficientPad(panel);
     m_coefficientLabel->setBuddy(m_pad);
@@ -388,7 +386,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
         m_videoView->setBeamOutlineScalePercent(percent);
     });
     m_beamOutlineScale->setValue(BeamOutlineDefaultPercent);
-    layout->addWidget(m_nodeParameterStack);
     auto *bandPassGroup = new QGroupBox(panel);
     bandPassGroup->setAccessibleName(tr("输出带通滤波"));
     bandPassGroup->setObjectName(
@@ -429,7 +426,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
                            m_bandPassLowSpin);
     bandPassLayout->addRow(QStringLiteral("上限频率"),
                            m_bandPassHighSpin);
-    m_nodeParameterStack->addWidget(bandPassGroup);
 
     auto *logMmseGroup = new QGroupBox(panel);
     logMmseGroup->setAccessibleName(tr("LogMMSE 降噪"));
@@ -484,7 +480,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
                           m_logMmseNoiseSmoothingSpin);
     logMmseLayout->addRow(QStringLiteral("最小增益"),
                           m_logMmseMinimumGainSpin);
-    m_nodeParameterStack->addWidget(logMmseGroup);
 
     auto *agcGroup = new QGroupBox(panel);
     agcGroup->setAccessibleName(tr("自动增益控制"));
@@ -535,18 +530,10 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     agcLayout->addRow(QStringLiteral("启动时间"), m_agcAttackSpin);
     agcLayout->addRow(QStringLiteral("释放时间"), m_agcReleaseSpin);
     agcLayout->addRow(QStringLiteral("限幅电平"), m_agcLimiterSpin);
-    m_nodeParameterStack->addWidget(agcGroup);
-
-    // Size the stack to the selected node so the direction controls stay within reach.
-    const auto fitCurrentNode = [this](int current) {
-        for (int i = 0; i < m_nodeParameterStack->count(); ++i) {
-            const auto policy = i == current ? QSizePolicy::Preferred : QSizePolicy::Ignored;
-            m_nodeParameterStack->widget(i)->setSizePolicy(policy, policy);
-        }
-        m_nodeParameterStack->updateGeometry();
-    };
-    connect(m_nodeParameterStack, &QStackedWidget::currentChanged, this, fitCurrentNode);
-    fitCurrentNode(m_nodeParameterStack->currentIndex());
+    m_postProcessingEditors = {bandPassGroup, logMmseGroup, agcGroup};
+    for (auto *editor : m_postProcessingEditors) {
+        layout->addWidget(editor);
+    }
 
     auto *direction = new QLabel(QStringLiteral("视频标记"), panel);
     m_directionSelectionCombo = new QComboBox(panel);
@@ -871,10 +858,9 @@ void NoiseReductionPage::updateNodeEditor()
     m_coefficientLabel->setVisible(suppression);
     m_pad->setVisible(suppression);
     m_beamOutlineRow->setVisible(developer && suppression);
-    if (!suppression) {
-        m_nodeParameterStack->setCurrentIndex(node);
+    for (int index = 0; index < static_cast<int>(m_postProcessingEditors.size()); ++index) {
+        m_postProcessingEditors[index]->setVisible(!suppression && node == index);
     }
-    m_nodeParameterStack->setVisible(!suppression);
 }
 
 void NoiseReductionPage::refreshDirectionMarkers()

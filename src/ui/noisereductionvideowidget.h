@@ -55,6 +55,7 @@ signals:
                                const QPointF &normalizedPoint);
 
 protected:
+    void focusOutEvent(QFocusEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
@@ -62,6 +63,7 @@ protected:
     void paintEvent(QPaintEvent *event) override;
 
 private:
+    void cancelDirectionDrag();
     void updateMarkerHint();
     ProjectionResult project(const SoundSourceDirection &direction) const;
     QPainterPath beamOutline(const ContinuousDirectionTarget &target) const;

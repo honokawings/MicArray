@@ -22,7 +22,6 @@ class QPlainTextEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
-class QStackedWidget;
 
 namespace MicArray {
 
@@ -39,6 +38,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     void buildConnectionPanel();
@@ -83,7 +83,8 @@ private:
     QLabel *m_connectionFeedback = nullptr;
     QPushButton *m_connect = nullptr;
     QComboBox *m_source = nullptr;
-    QStackedWidget *m_sourceActions = nullptr;
+    QWidget *m_liveActions = nullptr;
+    QWidget *m_offlineActions = nullptr;
     QPushButton *m_record = nullptr;
     QPushButton *m_recordIndicator = nullptr;
     QLabel *m_savedNotice = nullptr;

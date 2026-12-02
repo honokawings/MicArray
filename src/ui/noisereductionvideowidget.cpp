@@ -128,7 +128,7 @@ void NoiseReductionVideoWidget::setBeamOutlineScalePercent(int percent)
 void NoiseReductionVideoWidget::updateMarkerHint()
 {
     setPreviewInteractionHint(m_markersVisible
-        ? tr("虚线显示比例 %1%（100% 对应 2 kHz 半功率范围）。拖动标记或点击视频设置方向，方向键微调，Shift 加速，Home 回到中心。")
+        ? tr("虚线显示比例 %1%（100% 对应 2 kHz 半功率范围）。拖动标记或点击视频设置方向，Esc 取消拖动，方向键微调，Shift 加速，Home 回到中心。")
               .arg(m_beamOutlineScalePercent)
         : QString());
 }
@@ -137,11 +137,8 @@ void NoiseReductionVideoWidget::setMarkersVisible(bool visible)
 {
     m_markersVisible = visible;
     updateMarkerHint();
-    if (!visible && m_dragSelection) {
-        m_dragSelection.reset();
-        if (m_dragMoved) {
-            emit directionDragCanceled();
-        }
+    if (!visible) {
+        cancelDirectionDrag();
     }
     update();
 }
@@ -164,10 +161,7 @@ void NoiseReductionVideoWidget::setB2MarkerVisible(bool visible)
     }
     m_b2MarkerVisible = visible;
     if (!visible && m_dragSelection == NoiseDirectionSelection::SuppressionB2) {
-        m_dragSelection.reset();
-        if (m_dragMoved) {
-            emit directionDragCanceled();
-        }
+        cancelDirectionDrag();
     }
     if (!visible && m_selection == NoiseDirectionSelection::SuppressionB2) {
         m_selection = NoiseDirectionSelection::EnhancedA;
@@ -189,6 +183,10 @@ ScanDirection NoiseReductionVideoWidget::
 
 void NoiseReductionVideoWidget::keyPressEvent(QKeyEvent *event)
 {
+    if (m_dragSelection && event->key() == Qt::Key_Escape) {
+        cancelDirectionDrag();
+        return;
+    }
     if (calibrationMode() || !m_markersVisible || videoRect().isEmpty()) {
         LiveLocalizationView::keyPressEvent(event);
         return;
@@ -218,7 +216,6 @@ void NoiseReductionVideoWidget::keyPressEvent(QKeyEvent *event)
 
 void NoiseReductionVideoWidget::mousePressEvent(QMouseEvent *event)
 {
-    m_dragSelection.reset();
     if (calibrationMode() || !m_markersVisible) {
         LiveLocalizationView::mousePressEvent(event);
         return;
@@ -242,6 +239,22 @@ void NoiseReductionVideoWidget::mousePressEvent(QMouseEvent *event)
         return;
     }
     VideoPreviewWidget::mousePressEvent(event);
+}
+
+void NoiseReductionVideoWidget::focusOutEvent(QFocusEvent *event)
+{
+    cancelDirectionDrag();
+    LiveLocalizationView::focusOutEvent(event);
+}
+
+void NoiseReductionVideoWidget::cancelDirectionDrag()
+{
+    if (m_dragSelection) {
+        m_dragSelection.reset();
+        if (m_dragMoved) {
+            emit directionDragCanceled();
+        }
+    }
 }
 
 void NoiseReductionVideoWidget::mouseMoveEvent(QMouseEvent *event)
@@ -471,25 +484,7 @@ void NoiseReductionVideoWidget::drawTarget(
     painter.setPen(QPen(color, 2));
     painter.drawLine(point + QPointF(-14, 0), point + QPointF(14, 0));
     painter.drawLine(point + QPointF(0, -14), point + QPointF(0, 14));
-    const QRectF bounds = videoRect().adjusted(2, 2, -2, -2);
-    const QSizeF labelSize = painter.fontMetrics().size(Qt::TextSingleLine, name) + QSize(12, 4);
-    if (bounds.width() < labelSize.width() || bounds.height() < labelSize.height()) {
-        return;
-    }
-    QRectF label(QPointF(point.x() + 11, point.y() - labelSize.height() - 7), labelSize);
-    if (label.right() > bounds.right()) {
-        label.moveRight(point.x() - 11);
-    }
-    if (label.top() < bounds.top()) {
-        label.moveTop(point.y() + 7);
-    }
-    label.moveLeft(qBound(bounds.left(), label.left(), bounds.right() - label.width()));
-    label.moveTop(qBound(bounds.top(), label.top(), bounds.bottom() - label.height()));
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(12, 24, 38, 215));
-    painter.drawRoundedRect(label, 4, 4);
-    painter.setPen(Qt::white);
-    painter.drawText(label, Qt::AlignCenter, name);
+    drawMarkerLabel(painter, point, name);
 }
 
 } // namespace MicArray

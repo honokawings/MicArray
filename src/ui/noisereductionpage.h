@@ -6,13 +6,14 @@
 #include <QThread>
 #include <QWidget>
 
+#include <array>
+
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
 class QSpinBox;
-class QStackedWidget;
 class QTabWidget;
 
 namespace MicArray {
@@ -127,7 +128,7 @@ private:
     QDoubleSpinBox *m_bandPassLowSpin = nullptr;
     QDoubleSpinBox *m_bandPassHighSpin = nullptr;
     ProcessingNodeListWidget *m_processingNodeList = nullptr;
-    QStackedWidget *m_nodeParameterStack = nullptr;
+    std::array<QWidget *, 3> m_postProcessingEditors;
     QCheckBox *m_logMmseEnabledCheck = nullptr;
     QComboBox *m_logMmseFftSizeCombo = nullptr;
     QDoubleSpinBox *m_logMmseOverlapSpin = nullptr;

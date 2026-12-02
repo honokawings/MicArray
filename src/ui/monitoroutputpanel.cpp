@@ -108,7 +108,7 @@ MonitorOutputPanel::MonitorOutputPanel(QWidget *parent)
 void MonitorOutputPanel::setDefaultGainDb(double gainDb)
 {
     m_defaultGain = qRound(gainDb * 100.0);
-    m_gain->setToolTip(tr("双击恢复为 %1 dB。方向键调整 0.5 dB，Page Up 和 Page Down 调整 3 dB。")
+    m_gain->setToolTip(tr("双击或按 Ctrl+Home 恢复为 %1 dB。方向键调整 0.5 dB，Page Up 和 Page Down 调整 3 dB。")
                            .arg(gainDb));
     updateGainText();
 }

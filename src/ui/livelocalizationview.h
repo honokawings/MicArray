@@ -34,6 +34,7 @@ signals:
 protected:
     bool calibrationMode() const { return m_calibrationMode; }
     void setPreviewInteractionHint(const QString &hint);
+    void drawMarkerLabel(QPainter &painter, const QPointF &point, const QString &text) const;
     void keyPressEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void paintEvent(QPaintEvent *event) override;

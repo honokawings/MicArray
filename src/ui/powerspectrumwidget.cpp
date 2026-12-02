@@ -42,6 +42,11 @@ void PowerSpectrumWidget::paintEvent(QPaintEvent *)
     painter.setPen(QPen(QColor(53, 72, 91), 1));
     painter.setBrush(QColor(12, 18, 26));
     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+    if (m_spectrumDbfs.size() < 2) {
+        painter.setPen(QColor(159, 179, 200));
+        painter.drawText(rect().adjusted(4, 2, -4, -2), Qt::AlignCenter, tr("等待音频数据"));
+        return;
+    }
     painter.setBrush(Qt::NoBrush);
     const int leftMargin = width() < 320 ? 41 : 49;
     const QRectF plot = rect().adjusted(leftMargin, 12, -34, -25);
@@ -78,12 +83,6 @@ void PowerSpectrumWidget::paintEvent(QPaintEvent *)
         painter.drawText(QRectF(x - 34, plot.bottom() + 3, 68, 18),
                          Qt::AlignHCenter | Qt::AlignTop, tick);
     }
-    if (m_spectrumDbfs.size() < 2) {
-        painter.setPen(QColor(125, 140, 155));
-        painter.drawText(plot, Qt::AlignCenter, QStringLiteral("等待音频数据"));
-        return;
-    }
-
     QPainterPath curve;
     for (int index = 0; index < m_spectrumDbfs.size(); ++index) {
         const double x =

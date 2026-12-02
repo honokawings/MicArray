@@ -23,6 +23,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QTabBar>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTimer>
@@ -241,9 +242,9 @@ void LiveLocalizationPage::buildUi()
     setBackgroundRole(QPalette::Window);
     setAutoFillBackground(true);
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(12, 14, 12, 12);
     root->setSpacing(12);
     auto *speedPanel = new QWidget(this);
+    m_localizationControls = speedPanel;
     speedPanel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     auto *speedLayout = new QVBoxLayout(speedPanel);
     speedLayout->setContentsMargins(0, 0, 0, 0);
@@ -264,6 +265,7 @@ void LiveLocalizationPage::buildUi()
     m_speedSlider->setRange(0, GridSteps - 1);
     m_speedSlider->setPageStep(4);
     m_speedSlider->setTracking(false);
+    m_speedSlider->installEventFilter(this);
     speedLayout->addWidget(m_speedSlider);
     root->addWidget(speedPanel, 0, Qt::AlignTop);
     auto *controlTabs = new QTabWidget(this);
@@ -507,10 +509,11 @@ void LiveLocalizationPage::buildUi()
     controlTabs->addTab(calibrationScroll, QStringLiteral("视角校准"));
     m_resultLabel = new QLabel(QStringLiteral("方位角 --　俯仰角 --"), realtimePanel);
     m_resultLabel->setWordWrap(true);
-    m_statusLabel = new QLabel(QStringLiteral("等待音视频"), this);
+    m_statusLabel = new QLabel(QStringLiteral("等待音视频"), speedPanel);
     m_statusLabel->setWordWrap(true);
     m_statusLabel->setVisible(false);
-    root->addWidget(m_statusLabel);
+    speedLayout->addWidget(m_statusLabel);
+    connect(controlTabs, &QTabWidget::currentChanged, this, &LiveLocalizationPage::placeLocalizationControls);
     realtimePanelLayout->insertWidget(1, m_resultLabel);
     for (auto *spin : controlTabs->findChildren<QAbstractSpinBox *>()) {
         spin->setKeyboardTracking(false);
@@ -528,15 +531,39 @@ void LiveLocalizationPage::setDeveloperMode(bool enabled)
     if (!enabled && m_calibrating) {
         cancelCalibration();
     }
+    if (enabled) {
+        layout()->setContentsMargins(0, 0, 0, 0);
+    } else {
+        layout()->unsetContentsMargins();
+    }
     m_developerTabs->setVisible(enabled);
     m_statusLabel->setVisible(enabled);
+    placeLocalizationControls();
     refreshCalibrationOverlay();
+}
+
+void LiveLocalizationPage::placeLocalizationControls()
+{
+    // Keep the whole developer form scrollable, even when the sidebar is only a few rows high.
+    QWidget *panel = m_developerMode
+        ? static_cast<QScrollArea *>(m_developerTabs->currentWidget())->widget()
+        : this;
+    if (m_localizationControls->parentWidget() != panel) {
+        static_cast<QVBoxLayout *>(panel->layout())->insertWidget(0, m_localizationControls);
+        m_localizationControls->show();
+        if (m_developerMode) {
+            QWidget::setTabOrder(m_developerTabs->tabBar(), m_enabledCheck);
+            QWidget::setTabOrder(m_enabledCheck, m_speedSlider);
+            QWidget::setTabOrder(m_speedSlider, m_developerTabs->currentWidget() == m_calibrationPanel
+                ? static_cast<QWidget *>(m_centerAzimuthSpin) : static_cast<QWidget *>(m_windowSizeCombo));
+        }
+    }
 }
 
 void LiveLocalizationPage::setDefaultGrid(QSize grid)
 {
     m_defaultGrid = grid;
-    m_speedSlider->setToolTip(tr("双击恢复为 %1 × %2。向左细化网格，向右减少计算量。")
+    m_speedSlider->setToolTip(tr("双击或按 Ctrl+Home 恢复为 %1 × %2。向左细化网格，向右减少计算量。")
                                  .arg(grid.width()).arg(grid.height()));
     showGridSize({m_settings.heatmapGridColumns, m_settings.heatmapGridRows});
 }

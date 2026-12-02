@@ -61,6 +61,7 @@ private:
     static constexpr int MaxPendingAudioFrames = 32;
 
     void buildUi();
+    void placeLocalizationControls();
     void connectUi();
     void restoreSettings();
     bool processingActive() const { return m_active && m_settings.enabled; }
@@ -103,6 +104,7 @@ private:
     bool m_calibrating = false;
 
     bool m_developerMode = false;
+    QWidget *m_localizationControls = nullptr;
     QTabWidget *m_developerTabs = nullptr;
     QWidget *m_calibrationPanel = nullptr;
     QCheckBox *m_enabledCheck = nullptr;

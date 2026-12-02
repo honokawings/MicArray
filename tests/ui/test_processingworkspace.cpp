@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QGroupBox>
 #include <QLayout>
 #include <QPushButton>
 #include <QScrollArea>
@@ -93,9 +94,37 @@ private slots:
                 if (index == 1 && inner == 3) {
                     QVERIFY(panel->verticalScrollBar()->maximum() > 0);
                 }
+                if (index == 1 && inner > 0) {
+                    const auto groups = panel->findChildren<QGroupBox *>();
+                    const auto selected = std::find_if(groups.cbegin(), groups.cend(), [](QGroupBox *group) {
+                        return group->isVisible();
+                    });
+                    QVERIFY(selected != groups.cend());
+                    auto *group = *selected;
+                    const auto lastField = group->layout()->itemAt(group->layout()->count() - 1)->widget();
+                    const int trailingSpace = group->contentsRect().bottom() - lastField->geometry().bottom();
+                    QVERIFY2(trailingSpace <= group->layout()->contentsMargins().bottom() + 1,
+                             qPrintable(QStringLiteral("node %1 has %2 extra pixels below its fields").arg(inner).arg(trailingSpace)));
+                }
             }
         }
         QCOMPARE(workspace.size(), QSize(820, 520));
+        tabs->setFixedHeight(tabs->minimumHeight());
+        for (int index = 0; index < advanced->count(); ++index) {
+            advanced->setCurrentIndex(index);
+            auto *panel = qobject_cast<QScrollArea *>(advanced->currentWidget());
+            auto *last = index == 0
+                ? static_cast<QWidget *>(loc->findChild<QDoubleSpinBox *>(QStringLiteral("liveLocalizationNeuralPeakEnhancementStrengthSpin")))
+                : static_cast<QWidget *>(loc->findChild<QPushButton *>(QStringLiteral("importVideoCalibrationButton")));
+            QVERIFY(last && panel);
+            QCoreApplication::processEvents();
+            QVERIFY(panel->widget()->isAncestorOf(enabled));
+            const QPoint center = last->mapTo(panel->widget(), last->rect().center());
+            panel->ensureVisible(center.x(), center.y(), 0, last->height() / 2 + 1);
+            QVERIFY(panel->viewport()->rect().contains(QRect(last->mapTo(panel->viewport(), QPoint()), last->size())));
+            panel->ensureWidgetVisible(enabled, 0, 0);
+            QVERIFY(panel->viewport()->rect().contains(QRect(enabled->mapTo(panel->viewport(), QPoint()), enabled->size())));
+        }
     }
 
     void sharedPreviewKeepsTheLatestSourceMessage()
@@ -239,6 +268,88 @@ private slots:
         view.setMarkersVisible(true);
         const QRect sideBar(0, 0, qFloor(view.videoRect().left()), view.height());
         QCOMPARE(render().copy(sideBar), narrowPlain.copy(sideBar));
+    }
+
+    void compactSpectrumKeepsWaitingMessageClearOfGridLines()
+    {
+        PowerSpectrumWidget spectrum;
+        spectrum.setFixedSize(166, 68);
+        const auto render = [&] {
+            QImage image(spectrum.size(), QImage::Format_RGB32);
+            spectrum.render(&image);
+            return image;
+        };
+        const auto empty = render();
+        const QRect topTicks(6, 4, spectrum.width() - 12, 14);
+        const QColor background = empty.pixelColor(6, 5);
+        for (int y = topTicks.top(); y <= topTicks.bottom(); ++y) {
+            for (int x = topTicks.left(); x <= topTicks.right(); ++x) {
+                QCOMPARE(empty.pixelColor(x, y), background);
+            }
+        }
+        spectrum.setSpectrum(QStringLiteral("B1"), {-60.0f, -30.0f, -12.0f}, 48000);
+        QVERIFY(render().copy(topTicks) != empty.copy(topTicks));
+        spectrum.clear();
+        QCOMPARE(render(), empty);
+    }
+
+    void calibrationEdgeKeepsNumberAndPredictionInsideVideo()
+    {
+        LiveLocalizationView view;
+        view.resize(480, 360);
+        QImage frame(480, 240, QImage::Format_RGB32);
+        frame.fill(QColor(38, 46, 53));
+        view.setFrame(frame);
+        view.show();
+        const auto render = [&] {
+            QImage image(view.size(), QImage::Format_RGB32);
+            view.render(&image);
+            return image;
+        };
+        const auto plain = render();
+        VideoCalibrationSample sample;
+        sample.normalizedVideoPoint = {1.0, 0.0};
+        view.setCalibrationSamples({sample}, {{0.7, -0.3}});
+        const auto marked = render();
+        const auto video = view.videoRect();
+        const QRect above(0, 0, view.width(), qFloor(video.top()));
+        QCOMPARE(marked.copy(above), plain.copy(above));
+        // At the top-right corner the number must appear below and to the left of the point.
+        const QRect numberArea(qFloor(video.right()) - 48, qCeil(video.top()) + 7, 38, view.fontMetrics().height() + 8);
+        QVERIFY(marked.copy(numberArea) != plain.copy(numberArea));
+    }
+
+    void interruptedMarkerDragRestoresSavedDirection()
+    {
+        NoiseReductionPage workspace(nullptr);
+        workspace.resize(820, 520);
+        workspace.show();
+        workspace.activateWindow();
+        QCoreApplication::processEvents();
+        workspace.setVideoFrame(QImage(160, 90, QImage::Format_RGB32), 0, 0);
+        auto *view = workspace.findChild<NoiseReductionVideoWidget *>();
+        auto *markerChoice = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
+        QVERIFY(view && markerChoice);
+        const auto original = workspace.currentSettings().enhancedA;
+        QSignalSpy configured(&workspace, &NoiseReductionPage::configureWorkerRequested);
+        QSignalSpy finished(view, &NoiseReductionVideoWidget::directionDragFinished);
+        const QPoint center = view->videoRect().center().toPoint();
+        for (bool pressEscape : {true, false}) {
+            view->setFocus();
+            QTest::mousePress(view, Qt::LeftButton, {}, center);
+            QTest::mouseMove(view, center + QPoint(48, 10));
+            QVERIFY(!configured.isEmpty());
+            QVERIFY(configured.last().at(0).value<NoiseReductionSettings>().enhancedA != original);
+            if (pressEscape) {
+                QTest::keyClick(view, Qt::Key_Escape);
+            } else {
+                markerChoice->setFocus();
+            }
+            QTest::mouseRelease(view, Qt::LeftButton, {}, center + QPoint(48, 10));
+            QVERIFY2(finished.isEmpty(), pressEscape ? "Escape committed the drag" : "Focus loss committed the drag");
+            QCOMPARE(configured.last().at(0).value<NoiseReductionSettings>().enhancedA, original);
+            QCOMPARE(workspace.currentSettings().enhancedA, original);
+        }
     }
 
     void markerSelectionKeepsDirectionAndDragPreservesGrabOffset()
@@ -639,6 +750,24 @@ private slots:
         QVERIFY(changedB2.copy(topAxis) != changedB1.copy(topAxis));
     }
 
+    void coefficientAxisCaptionsDoNotStartAnEdit()
+    {
+        CoefficientPad pad;
+        pad.show();
+        QSignalSpy changed(&pad, &CoefficientPad::coefficientsChanged);
+        QSignalSpy finished(&pad, &CoefficientPad::editingFinished);
+        const QPoint caption(qRound(pad.plotRect().right()) - 12, pad.height() - pad.fontMetrics().height() / 2);
+        QTest::mouseClick(&pad, Qt::LeftButton, {}, caption);
+        QTest::mousePress(&pad, Qt::LeftButton, {}, caption);
+        QTest::mouseRelease(&pad, Qt::LeftButton, {}, pad.plotRect().topLeft().toPoint());
+        QCOMPARE(pad.coefficients(), QPointF(5, 5));
+        QVERIFY(changed.isEmpty() && finished.isEmpty());
+        QTest::mousePress(&pad, Qt::LeftButton, {}, pad.plotRect().center().toPoint());
+        QTest::mouseRelease(&pad, Qt::LeftButton, {}, caption);
+        QCOMPARE(pad.coefficients().y(), 0.0);
+        QCOMPARE(finished.size(), 1);
+    }
+
     void externalReferenceSwitchesOnlyB2AndRemembersInputSettings()
     {
         QTemporaryDir directory;
@@ -955,6 +1084,10 @@ private slots:
         QSignalSpy configure(&page, &LiveLocalizationPage::configureWorkerRequested);
         QSignalSpy grids(&page, &LiveLocalizationPage::spatialGridRequested);
         auto expected = settings.liveLocalization();
+        QWheelEvent scrollOverGrid(QPointF(), QPointF(), {}, QPoint(0, 120), {}, {}, Qt::ScrollUpdate, false);
+        QApplication::sendEvent(speed, &scrollOverGrid);
+        QCOMPARE(settings.liveLocalization(), expected);
+        QVERIFY(grids.isEmpty());
         QCOMPARE(speed->maximum() - speed->minimum() + 1, 40);
         const int customPosition = speed->value();
         speed->setSliderDown(true);

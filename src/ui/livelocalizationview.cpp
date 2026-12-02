@@ -195,6 +195,7 @@ void LiveLocalizationView::paintEvent(QPaintEvent *event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    painter.setClipRect(target);
     if (m_displayMode == QStringLiteral("heatmap")) {
         const QImage heatmap = heatmapImage();
         if (!heatmap.isNull()) {
@@ -220,11 +221,10 @@ void LiveLocalizationView::paintEvent(QPaintEvent *event)
         painter.drawEllipse(point, 9, 9);
         painter.drawLine(point + QPointF(-15, 0), point + QPointF(15, 0));
         painter.drawLine(point + QPointF(0, -15), point + QPointF(0, 15));
-        painter.drawText(point + QPointF(13, -10),
-                         QStringLiteral("%1° / %2°  %3%")
-                             .arg(direction.azimuthDegrees, 0, 'f', 1)
-                             .arg(direction.elevationDegrees, 0, 'f', 1)
-                             .arg(direction.confidence * 100.0, 0, 'f', 0));
+        drawMarkerLabel(painter, point, QStringLiteral("%1° / %2°  %3%")
+            .arg(direction.azimuthDegrees, 0, 'f', 1)
+            .arg(direction.elevationDegrees, 0, 'f', 1)
+            .arg(direction.confidence * 100.0, 0, 'f', 0));
         break;
     }
     for (int index = 0; index < m_calibrationSamples.size(); ++index) {
@@ -234,7 +234,6 @@ void LiveLocalizationView::paintEvent(QPaintEvent *event)
         painter.setPen(QPen(QColor(0, 220, 255), 2));
         painter.setBrush(QColor(0, 90, 120, 180));
         painter.drawEllipse(point, 7, 7);
-        painter.drawText(point + QPointF(9, -7), QString::number(index + 1));
         if (index < m_predictedPoints.size()) {
             const QPointF predicted(target.left()
                                         + m_predictedPoints.at(index).x() * target.width(),
@@ -244,6 +243,7 @@ void LiveLocalizationView::paintEvent(QPaintEvent *event)
             painter.drawLine(point, predicted);
             painter.drawRect(QRectF(predicted - QPointF(5, 5), QSizeF(10, 10)));
         }
+        drawMarkerLabel(painter, point, QString::number(index + 1));
     }
     if (m_calibrationMode && hasFocus()) {
         const QPointF cursor(target.left() + m_calibrationCursor.x() * target.width(),
@@ -266,6 +266,29 @@ void LiveLocalizationView::paintEvent(QPaintEvent *event)
         painter.drawText(target.adjusted(12, 12, -12, -12),
                          Qt::AlignLeft | Qt::AlignBottom, m_statusText);
     }
+}
+
+void LiveLocalizationView::drawMarkerLabel(QPainter &painter, const QPointF &point, const QString &text) const
+{
+    const QRectF bounds = videoRect().adjusted(2, 2, -2, -2);
+    const QSizeF size = painter.fontMetrics().size(Qt::TextSingleLine, text) + QSize(12, 4);
+    if (bounds.width() < size.width() || bounds.height() < size.height()) {
+        return;
+    }
+    QRectF label(QPointF(point.x() + 11, point.y() - size.height() - 7), size);
+    if (label.right() > bounds.right()) {
+        label.moveRight(point.x() - 11);
+    }
+    if (label.top() < bounds.top()) {
+        label.moveTop(point.y() + 7);
+    }
+    label.moveLeft(qBound(bounds.left(), label.left(), bounds.right() - size.width()));
+    label.moveTop(qBound(bounds.top(), label.top(), bounds.bottom() - size.height()));
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(12, 24, 38, 215));
+    painter.drawRoundedRect(label, 4, 4);
+    painter.setPen(Qt::white);
+    painter.drawText(label, Qt::AlignCenter, text);
 }
 
 void LiveLocalizationView::invalidateHeatmapCache()

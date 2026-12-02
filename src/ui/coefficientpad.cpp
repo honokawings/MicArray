@@ -25,7 +25,7 @@ CoefficientPad::CoefficientPad(QWidget *parent)
     setAccessibleName(QStringLiteral("双点抑制系数"));
     setToolTip(QStringLiteral("B1、B2 范围均为 0–10。左右调整 B1，上下调整 B2。方向键微调，按住 Shift 加速。"));
     setFocusPolicy(Qt::StrongFocus);
-    setCursor(Qt::CrossCursor);
+    setMouseTracking(true);
     QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     policy.setHeightForWidth(true);
     setSizePolicy(policy);
@@ -125,24 +125,34 @@ void CoefficientPad::moveTo(const QPointF &point)
 void CoefficientPad::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
-        setFocus(Qt::MouseFocusReason);
-        moveTo(event->position());
-        event->accept();
+        m_dragging = plotRect().contains(event->position());
+        if (m_dragging) {
+            setFocus(Qt::MouseFocusReason);
+            moveTo(event->position());
+            event->accept();
+            return;
+        }
     }
+    QWidget::mousePressEvent(event);
 }
 
 void CoefficientPad::mouseMoveEvent(QMouseEvent *event)
 {
-    if (event->buttons() & Qt::LeftButton) {
+    if (m_dragging && event->buttons().testFlag(Qt::LeftButton)) {
         moveTo(event->position());
+    } else {
+        setCursor(plotRect().contains(event->position()) ? Qt::CrossCursor : Qt::ArrowCursor);
     }
 }
 
 void CoefficientPad::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (event->button() == Qt::LeftButton) {
+    if (event->button() == Qt::LeftButton && m_dragging) {
+        m_dragging = false;
         moveTo(event->position());
         emit editingFinished();
+    } else {
+        QWidget::mouseReleaseEvent(event);
     }
 }
 

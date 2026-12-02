@@ -23,6 +23,7 @@
 #include <QFileDialog>
 #include <QGroupBox>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScopeGuard>
@@ -67,6 +68,7 @@ private slots:
     void monitorGainPreviewsDragAndPersistsCompletedEdits();
     void recordsFromDeviceAndReprocessesTheSavedFile();
     void validatesAddressesAndRecoversFromRefusedConnection();
+    void scrollingPastConnectionAndSourceControlsPreservesTheirValues();
     void offlineTransportSurvivesTabSwitchesAndFileErrors();
     void sourcePopupShowsAllChoices();
     void videoDoubleClickRequestsFullScreen();
@@ -86,6 +88,7 @@ private slots:
     void liveLocalizationConfigurationStartsNewGeneration();
     void liveLocalizationPageLoadsCalibrationProfile();
     void uiThemeProvidesDistinctPalettes();
+    void themeSwitchKeepsWorkspaceTypographyAndGeometry();
     void horizontalSliderHandlesRemainRoundAndInsideTheWidget();
     void formatsAdaptiveByteUnits();
     void powerSpectrumWidgetStoresRealtimeSeries();
@@ -571,12 +574,43 @@ void DashboardTest::validatesAddressesAndRecoversFromRefusedConnection()
     QTest::keyClick(host->lineEdit(), Qt::Key_Return);
     QTRY_VERIFY(feedback->isVisible() && feedback->text().contains(QStringLiteral("拒绝")));
     QVERIFY(button->isEnabled() && host->isEnabled());
-    QVERIFY(server.listen(QHostAddress::LocalHost, unusedPort));
-    button->click();
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    port->setValue(unusedPort == 1 ? 2 : 1);
+    QVERIFY(!feedback->isVisible());
+    port->findChild<QLineEdit *>()->clear();
+    QVERIFY(!port->hasAcceptableInput());
+    QTest::keyClick(port, Qt::Key_Return);
+    QVERIFY(host->isEnabled());
+    port->setValue(server.serverPort());
+    port->setFocus();
+    QTest::keyClick(port, Qt::Key_Return);
     QTRY_COMPARE(button->text(), QStringLiteral("断开连接"));
     QVERIFY(!host->isEnabled() && !feedback->isVisible());
     button->click();
     QTRY_COMPARE(button->text(), QStringLiteral("连接设备"));
+}
+
+void DashboardTest::scrollingPastConnectionAndSourceControlsPreservesTheirValues()
+{
+    MainWindow window;
+    window.show();
+    auto *workspace = window.findChild<NoiseReductionPage *>();
+    workspace->functionTabs()->setCurrentIndex(0);
+    auto *host = window.findChild<QComboBox *>(QStringLiteral("deviceHost"));
+    auto *port = window.findChild<QSpinBox *>(QStringLiteral("devicePort"));
+    auto *source = window.findChild<QComboBox *>(QStringLiteral("sourceCombo"));
+    host->setCurrentIndex(0);
+    const int originalPort = port->value();
+    for (QWidget *field : QList<QWidget *>{host, port, source}) {
+        const auto center = field->rect().center();
+        QWheelEvent wheel(center, field->mapToGlobal(center), {}, {0, -120}, {}, {}, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(field, &wheel);
+    }
+    QCOMPARE(host->currentIndex(), 0);
+    QCOMPARE(port->value(), originalPort);
+    QCOMPARE(source->currentIndex(), 0);
+    QTest::keyClick(source, Qt::Key_Down);
+    QCOMPARE(source->currentIndex(), 1);
 }
 
 void DashboardTest::offlineTransportSurvivesTabSwitchesAndFileErrors()
@@ -634,6 +668,14 @@ void DashboardTest::offlineTransportSurvivesTabSwitchesAndFileErrors()
     tabs->setCurrentIndex(0);
     source->setCurrentIndex(1);
     QVERIFY(!play->isVisible());
+    QVERIFY(!feedback->isVisible());
+    auto *sourceScroll = qobject_cast<QScrollArea *>(tabs->currentWidget());
+    QVERIFY(sourceScroll);
+    QCoreApplication::processEvents();
+    const int contentHeight = open->mapTo(sourceScroll->widget(), QPoint()).y() + open->height()
+        + sourceScroll->widget()->layout()->contentsMargins().bottom();
+    sourceScroll->setFixedHeight(contentHeight + 2 * sourceScroll->frameWidth());
+    QTRY_COMPARE(sourceScroll->verticalScrollBar()->maximum(), 0);
     choose(path);
     QTRY_COMPARE(video->frame().width(), 160);
     QVERIFY(window.windowTitle().contains(QFileInfo(path).fileName()));
@@ -653,6 +695,7 @@ void DashboardTest::offlineTransportSurvivesTabSwitchesAndFileErrors()
     tabs->setCurrentIndex(0);
     choose(invalidPath);
     QTRY_VERIFY(!feedback->text().isEmpty());
+    QVERIFY(feedback->isVisible());
     QVERIFY(window.windowTitle().contains(QFileInfo(path).fileName()));
     QCOMPARE(play->text(), QStringLiteral("继续播放"));
     play->click();
@@ -1598,6 +1641,29 @@ void DashboardTest::uiThemeProvidesDistinctPalettes()
     QVERIFY(!styleSheetForUiTheme(UiTheme::Dark).contains(QStringLiteral("palette(disabled")));
 }
 
+void DashboardTest::themeSwitchKeepsWorkspaceTypographyAndGeometry()
+{
+    const QFont original = QApplication::font();
+    const auto restoreFont = qScopeGuard([&] { QApplication::setFont(original); });
+    QFont systemFont = original;
+    systemFont.setPointSizeF(9);
+    QApplication::setFont(systemFont);
+    MainWindow window;
+    window.show();
+    QCoreApplication::processEvents();
+    auto *marker = window.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
+    auto *toggle = window.findChild<QAction *>(QStringLiteral("darkModeAction"));
+    QVERIFY(marker && toggle);
+    const qreal pointSize = QApplication::font().pointSizeF();
+    const QRect field = marker->geometry();
+    for (int i = 0; i < 2; ++i) {
+        QCOMPARE(marker->font().pointSizeF(), pointSize);
+        toggle->trigger();
+        QCoreApplication::processEvents();
+        QCOMPARE(marker->geometry(), field);
+    }
+}
+
 void DashboardTest::horizontalSliderHandlesRemainRoundAndInsideTheWidget()
 {
     const QPalette originalPalette = qApp->palette();
@@ -1725,12 +1791,14 @@ void DashboardTest::developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart()
     reopened.show();
     auto *gain = reopened.findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
     QCOMPARE(gain->value(), 250);
-    QTest::mouseDClick(gain, Qt::LeftButton);
+    QTest::keyClick(gain, Qt::Key_Home);
+    QCOMPARE(gain->value(), gain->minimum());
+    QTest::keyClick(gain, Qt::Key_Home, Qt::ControlModifier);
     QCOMPARE(gain->value(), -1045);
     auto *tabs = reopened.findChild<QTabWidget *>(QStringLiteral("functionTabs"));
     tabs->setCurrentIndex(2);
     auto *grid = reopened.findChild<QSlider *>(QStringLiteral("localizationSpeedSlider"));
-    QTest::mouseDClick(grid, Qt::LeftButton);
+    QTest::keyClick(grid, Qt::Key_Home, Qt::ControlModifier);
     QCOMPARE(store.liveLocalization().heatmapGridColumns, 83);
     QCOMPARE(store.liveLocalization().heatmapGridRows, 51);
 }

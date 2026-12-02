@@ -34,6 +34,7 @@ private:
     void moveTo(const QPointF &point);
     void changeValues(double b1, double b2);
     QPointF m_values;
+    bool m_dragging = false;
 };
 
 } // namespace MicArray
