@@ -26,7 +26,7 @@ CoefficientPad::CoefficientPad(QWidget *parent)
     setToolTip(QStringLiteral("B1、B2 范围均为 0–10。左右调整 B1，上下调整 B2。方向键微调，按住 Shift 加速。"));
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::CrossCursor);
-    QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     policy.setHeightForWidth(true);
     setSizePolicy(policy);
     resize(sizeHint());

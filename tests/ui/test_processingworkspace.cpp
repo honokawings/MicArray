@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QLayout>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -548,14 +549,17 @@ private slots:
     void suppressionEditorAlignsWithTheMarkerAcrossSidebarSizes()
     {
         NoiseReductionPage workspace(nullptr);
-        workspace.resize(1280, 820);
+        workspace.resize(1280, 600);
         workspace.show();
         auto *columns = workspace.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
         auto *pad = workspace.findChild<CoefficientPad *>();
         auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
         auto *external = workspace.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
         auto *panel = qobject_cast<QScrollArea *>(workspace.functionTabs()->widget(1));
-        QVERIFY(columns && pad && marker && external && panel);
+        auto *nodes = workspace.findChild<ProcessingNodeListWidget *>();
+        QVERIFY(columns && pad && marker && external && panel && nodes);
+        QWidget *content = panel->widget();
+        const int sourceMargin = workspace.sourcePage()->layout()->contentsMargins().right();
         QCOMPARE(external->accessibleName(), QStringLiteral("外置参考接入 B2"));
         QLabel *markerLabel = nullptr;
         QLabel *externalLabel = nullptr;
@@ -571,24 +575,39 @@ private slots:
         QVERIFY(markerLabel && externalLabel);
         for (bool developer : {false, true}) {
             workspace.setDeveloperMode(developer);
-            for (int width : {440, 660, 248}) {
+            int previousWidth = 0;
+            for (int width : {248, 440, 660}) {
                 columns->setSizes({width, workspace.width() - width});
                 QCoreApplication::processEvents();
-                const QRectF square = pad->plotRect().translated(pad->mapTo(panel, QPoint()));
-                const QRect selector(marker->mapTo(panel, QPoint()), marker->size());
+                const QRectF square = pad->plotRect().translated(pad->mapTo(content, QPoint()));
+                const QRect selector(marker->mapTo(content, QPoint()), marker->size());
+                QCOMPARE(content->rect().right() - selector.right(), sourceMargin);
+                QVERIFY(selector.width() > previousWidth);
+                previousWidth = selector.width();
                 QVERIFY(pad->plotRect().top() >= pad->fontMetrics().height());
                 QVERIFY(pad->height() - pad->plotRect().bottom() >= pad->fontMetrics().height());
                 QCOMPARE(square.width(), square.height());
                 QVERIFY(std::abs(square.left() - selector.left()) <= 1);
                 QVERIFY(std::abs(square.right() - (selector.x() + selector.width())) <= 1);
                 QVERIFY(square.bottom() < selector.top());
-                const QPoint checkOrigin = external->mapTo(panel, QPoint());
+                const QPoint checkOrigin = external->mapTo(content, QPoint());
                 QVERIFY(checkOrigin.y() > selector.bottom());
                 QCOMPARE(checkOrigin.x(), selector.x());
                 QCOMPARE(externalLabel->mapTo(panel, QPoint()).x(), markerLabel->mapTo(panel, QPoint()).x());
                 QCOMPARE(panel->horizontalScrollBar()->maximum(), 0);
             }
+            QVERIFY(panel->verticalScrollBar()->maximum() > 0);
+            panel->ensureWidgetVisible(external, 0, 0);
+            const QRect checkRect(external->mapTo(panel->viewport(), QPoint()), external->size());
+            QVERIFY(panel->viewport()->rect().contains(checkRect));
+            const QRect markerRect(marker->mapTo(panel->viewport(), QPoint()), marker->size());
+            QVERIFY(panel->viewport()->rect().contains(markerRect));
         }
+        nodes->setCurrentRow(1);
+        QCoreApplication::processEvents();
+        QVERIFY(pad->isHidden());
+        const QRect selector(marker->mapTo(content, QPoint()), marker->size());
+        QCOMPARE(content->rect().right() - selector.right(), sourceMargin);
     }
 
     void coefficientValuesUpdateAtTheirRespectiveAxes()

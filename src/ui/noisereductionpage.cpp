@@ -295,7 +295,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     scroll->setFrameShape(QFrame::NoFrame);
     auto *panel = new QWidget(scroll);
     auto *layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(14, 16, 14, 12);
     layout->setSpacing(10);
     m_nodeControls = new QWidget(panel);
     auto *controlsLayout = new QVBoxLayout(m_nodeControls);
@@ -363,7 +362,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_nodeParameterStack = new QStackedWidget(panel);
     m_coefficientLabel = new QLabel(tr("双点抑制"), panel);
     m_pad = new CoefficientPad(panel);
-    m_pad->setMaximumWidth(m_pad->sizeHint().width());
     m_coefficientLabel->setBuddy(m_pad);
     m_beamOutlineRow = new QWidget(panel);
     auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
@@ -558,14 +556,12 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_directionSelectionCombo->addItem(QStringLiteral("B2　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
     direction->setBuddy(m_directionSelectionCombo);
     auto *fields = new QGridLayout;
-    fields->setColumnStretch(2, 1);
+    fields->setColumnStretch(1, 1);
     fields->setVerticalSpacing(layout->spacing());
     fields->addWidget(m_coefficientLabel, 0, 0, Qt::AlignLeft | Qt::AlignTop);
     fields->addWidget(m_pad, 0, 1);
     fields->addWidget(m_beamOutlineRow, 1, 0, 1, 2);
     fields->addWidget(direction, 2, 0);
-    m_directionSelectionCombo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    m_directionSelectionCombo->setMaximumWidth(m_pad->sizeHint().width());
     fields->addWidget(m_directionSelectionCombo, 2, 1);
     auto *referenceLabel = new QLabel(tr("外置参考"), panel);
     m_externalReference = new QCheckBox(tr("接入 B2"), panel);
