@@ -11,6 +11,7 @@
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QFormLayout;
 class QLabel;
 class QPushButton;
 class QSpinBox;
@@ -102,6 +103,7 @@ private:
     MonitorOutputPanel *m_monitorPanel = nullptr;
     bool m_monitorGainDirty = false;
     QWidget *m_sourcePage = nullptr;
+    QFormLayout *m_noiseForm = nullptr;
     QWidget *m_nodeControls = nullptr;
     QPushButton *m_nodeOrderToggle = nullptr;
     QTabWidget *m_controlTabs = nullptr;
@@ -110,12 +112,11 @@ private:
     PowerSpectrumWidget *m_spectrum = nullptr;
     ArrayLevelWidget *m_arrayLevels = nullptr;
     CoefficientPad *m_pad = nullptr;
-    QLabel *m_coefficientLabel = nullptr;
     QWidget *m_beamOutlineRow = nullptr;
     ParameterSlider *m_beamOutlineScale = nullptr;
     int m_defaultOutlinePercent = BeamOutlineDefaultPercent;
     QCheckBox *m_externalReference = nullptr;
-    QWidget *m_externalControls = nullptr;
+    QWidget *m_externalGainRow = nullptr;
     QComboBox *m_externalDevice = nullptr;
     ParameterSlider *m_externalGain = nullptr;
     QLabel *m_externalGainValue = nullptr;

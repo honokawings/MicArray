@@ -20,7 +20,6 @@
 #include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -122,14 +121,15 @@ void NoiseReductionPage::setActive(bool active)
 void NoiseReductionPage::setDeveloperMode(bool enabled)
 {
     m_monitorPanel->setDeveloperMode(enabled);
-    m_externalControls->setVisible(enabled);
+    m_noiseForm->setRowVisible(m_externalDevice, enabled);
+    m_noiseForm->setRowVisible(m_externalGainRow, enabled);
     if (!enabled) {
         m_nodeOrderToggle->setChecked(false);
         if (m_beamOutlineScale->hasFocus()) {
             m_pad->setFocus(Qt::OtherFocusReason);
         }
     }
-    m_nodeControls->setVisible(enabled);
+    m_noiseForm->setRowVisible(m_nodeControls, enabled);
     updateNodeEditor();
     m_localization->setDeveloperMode(enabled);
 }
@@ -295,11 +295,16 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     auto *panel = new QWidget(scroll);
     auto *layout = new QVBoxLayout(panel);
     layout->setSpacing(10);
+    m_noiseForm = new QFormLayout;
+    m_noiseForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    m_noiseForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_noiseForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_noiseForm->setVerticalSpacing(layout->spacing());
+    layout->addLayout(m_noiseForm);
     m_nodeControls = new QWidget(panel);
-    auto *controlsLayout = new QVBoxLayout(m_nodeControls);
-    controlsLayout->setContentsMargins(0, 0, 0, 0);
-    auto *selection = new QHBoxLayout;
-    auto *nodeLabel = new QLabel(QStringLiteral("处理节点"), m_nodeControls);
+    auto *selection = new QHBoxLayout(m_nodeControls);
+    selection->setContentsMargins(0, 0, 0, 0);
+    auto *nodeLabel = new QLabel(QStringLiteral("处理节点"), panel);
     auto *nodeSelector = new QComboBox(m_nodeControls);
     nodeSelector->setObjectName(QStringLiteral("processingNodeSelector"));
     nodeSelector->setAccessibleName(nodeLabel->text());
@@ -309,11 +314,10 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_nodeOrderToggle->setObjectName(QStringLiteral("editProcessingOrderButton"));
     m_nodeOrderToggle->setAccessibleName(QStringLiteral("调整处理节点顺序"));
     m_nodeOrderToggle->setCheckable(true);
-    selection->addWidget(nodeLabel);
     selection->addWidget(nodeSelector, 1);
     selection->addWidget(m_nodeOrderToggle);
-    controlsLayout->addLayout(selection);
-    auto *orderPanel = new QWidget(m_nodeControls);
+    m_noiseForm->addRow(nodeLabel, m_nodeControls);
+    auto *orderPanel = new QWidget(panel);
     auto *orderLayout = new QVBoxLayout(orderPanel);
     orderLayout->setContentsMargins(0, 0, 0, 0);
     m_processingNodeList = new ProcessingNodeListWidget(orderPanel);
@@ -332,13 +336,12 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     moveRow->addWidget(moveUp);
     moveRow->addWidget(moveDown);
     orderLayout->addLayout(moveRow);
-    controlsLayout->addWidget(orderPanel);
+    m_noiseForm->addRow(orderPanel);
     orderPanel->hide();
     connect(m_nodeOrderToggle, &QPushButton::toggled, this, [this, orderPanel](bool expanded) {
         m_nodeOrderToggle->setText(expanded ? QStringLiteral("收起") : QStringLiteral("排序"));
         orderPanel->setVisible(expanded);
     });
-    layout->addWidget(m_nodeControls);
     auto setMoveAvailability = [this, moveUp, moveDown] {
         const int row = m_processingNodeList->currentRow();
         moveUp->setEnabled(row > 1);
@@ -358,13 +361,11 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     };
     connect(moveUp, &QPushButton::clicked, this, [moveNode] { moveNode(-1); });
     connect(moveDown, &QPushButton::clicked, this, [moveNode] { moveNode(1); });
-    m_coefficientLabel = new QLabel(tr("双点抑制"), panel);
     m_pad = new CoefficientPad(panel);
-    m_coefficientLabel->setBuddy(m_pad);
     m_beamOutlineRow = new QWidget(panel);
     auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
     outlineLayout->setContentsMargins(0, 0, 0, 0);
-    auto *outlineLabel = new QLabel(tr("虚线范围"), m_beamOutlineRow);
+    auto *outlineLabel = new QLabel(tr("虚线范围"), panel);
     m_beamOutlineScale = new ParameterSlider(Qt::Horizontal, m_beamOutlineRow);
     m_beamOutlineScale->setObjectName(QStringLiteral("beamOutlineScaleSlider"));
     m_beamOutlineScale->setRange(BeamOutlineMinimumPercent, BeamOutlineMaximumPercent);
@@ -376,9 +377,9 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     outlineLabel->setBuddy(m_beamOutlineScale);
     auto *outlineValue = new QLabel(m_beamOutlineRow);
     outlineValue->setObjectName(QStringLiteral("beamOutlineScaleValue"));
-    outlineValue->setMinimumWidth(outlineValue->fontMetrics().horizontalAdvance(QStringLiteral("200%")));
+    const int readoutWidth = outlineValue->fontMetrics().horizontalAdvance(QStringLiteral("-60.00 dB"));
+    outlineValue->setMinimumWidth(readoutWidth);
     outlineValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    outlineLayout->addWidget(outlineLabel);
     outlineLayout->addWidget(m_beamOutlineScale, 1);
     outlineLayout->addWidget(outlineValue);
     connect(m_beamOutlineScale, &QSlider::valueChanged, this, [this, outlineValue](int percent) {
@@ -530,9 +531,12 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     agcLayout->addRow(QStringLiteral("启动时间"), m_agcAttackSpin);
     agcLayout->addRow(QStringLiteral("释放时间"), m_agcReleaseSpin);
     agcLayout->addRow(QStringLiteral("限幅电平"), m_agcLimiterSpin);
+    for (auto *form : {bandPassLayout, logMmseLayout, agcLayout}) {
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    }
     m_postProcessingEditors = {bandPassGroup, logMmseGroup, agcGroup};
     for (auto *editor : m_postProcessingEditors) {
-        layout->addWidget(editor);
+        m_noiseForm->addRow(editor);
     }
 
     auto *direction = new QLabel(QStringLiteral("视频标记"), panel);
@@ -542,57 +546,49 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_directionSelectionCombo->addItem(QStringLiteral("B1　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB1));
     m_directionSelectionCombo->addItem(QStringLiteral("B2　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
     direction->setBuddy(m_directionSelectionCombo);
-    auto *fields = new QGridLayout;
-    fields->setColumnStretch(1, 1);
-    fields->setVerticalSpacing(layout->spacing());
-    fields->addWidget(m_coefficientLabel, 0, 0, Qt::AlignLeft | Qt::AlignTop);
-    fields->addWidget(m_pad, 0, 1);
-    fields->addWidget(m_beamOutlineRow, 1, 0, 1, 2);
-    fields->addWidget(direction, 2, 0);
-    fields->addWidget(m_directionSelectionCombo, 2, 1);
+    auto *coefficientLabel = new QLabel(tr("双点抑制"), panel);
+    coefficientLabel->setBuddy(m_pad);
+    m_noiseForm->addRow(coefficientLabel, m_pad);
+    m_noiseForm->setAlignment(coefficientLabel, Qt::AlignLeft | Qt::AlignTop);
+    m_noiseForm->addRow(outlineLabel, m_beamOutlineRow);
+    m_noiseForm->addRow(direction, m_directionSelectionCombo);
     auto *referenceLabel = new QLabel(tr("外置参考"), panel);
     m_externalReference = new QCheckBox(tr("接入 B2"), panel);
     m_externalReference->setObjectName(QStringLiteral("externalReferenceEnabled"));
     m_externalReference->setAccessibleName(tr("外置参考接入 B2"));
     referenceLabel->setBuddy(m_externalReference);
-    fields->addWidget(referenceLabel, 3, 0);
-    fields->addWidget(m_externalReference, 3, 1, Qt::AlignLeft);
-    layout->addLayout(fields);
-
-    m_externalControls = new QWidget(panel);
-    auto *externalForm = new QFormLayout(m_externalControls);
-    externalForm->setContentsMargins(0, 0, 0, 0);
-    m_externalDevice = new QComboBox(m_externalControls);
+    m_noiseForm->addRow(referenceLabel, m_externalReference);
+    m_externalDevice = new QComboBox(panel);
     m_externalDevice->setObjectName(QStringLiteral("externalReferenceDevice"));
     m_externalDevice->setPlaceholderText(tr("无可用麦克风"));
     m_externalDevice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    externalForm->addRow(tr("参考麦克风"), m_externalDevice);
-    auto *gainRow = new QHBoxLayout;
-    m_externalGain = new ParameterSlider(Qt::Horizontal, m_externalControls);
+    m_externalDevice->setAccessibleName(tr("参考输入"));
+    m_noiseForm->addRow(m_externalDevice->accessibleName(), m_externalDevice);
+    m_externalGainRow = new QWidget(panel);
+    auto *gainRow = new QHBoxLayout(m_externalGainRow);
+    gainRow->setContentsMargins(0, 0, 0, 0);
+    m_externalGain = new ParameterSlider(Qt::Horizontal, m_externalGainRow);
     m_externalGain->setObjectName(QStringLiteral("externalReferenceGain"));
     m_externalGain->setAccessibleName(tr("外置参考增益"));
     m_externalGain->setRange(qRound(ExternalReferenceMinimumGainDb * 100), qRound(ExternalReferenceMaximumGainDb * 100));
     m_externalGain->setSingleStep(50);
     m_externalGain->setPageStep(300);
     m_externalGain->installEventFilter(this);
-    m_externalGainValue = new QLabel(m_externalControls);
+    m_externalGainValue = new QLabel(m_externalGainRow);
+    m_externalGainValue->setObjectName(QStringLiteral("externalReferenceGainValue"));
     m_externalGainValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    m_externalGainValue->setMinimumWidth(m_externalGainValue->fontMetrics().horizontalAdvance(QStringLiteral("-60.00 dB")));
+    m_externalGainValue->setMinimumWidth(readoutWidth);
     gainRow->addWidget(m_externalGain, 1);
     gainRow->addWidget(m_externalGainValue);
-    auto *gainLabel = new QLabel(tr("参考增益"), m_externalControls);
+    auto *gainLabel = new QLabel(tr("参考增益"), panel);
     gainLabel->setBuddy(m_externalGain);
-    externalForm->addRow(gainLabel, gainRow);
-    layout->addWidget(m_externalControls);
+    m_noiseForm->addRow(gainLabel, m_externalGainRow);
     m_externalStatus = new QLabel(panel);
     m_externalStatus->setObjectName(QStringLiteral("externalReferenceStatus"));
     m_externalStatus->setTextFormat(Qt::PlainText);
     m_externalStatus->setWordWrap(true);
     layout->addWidget(m_externalStatus);
 
-    for (auto *form : panel->findChildren<QFormLayout *>()) {
-        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    }
     for (auto *spin : panel->findChildren<QAbstractSpinBox *>()) {
         spin->setKeyboardTracking(false);
         spin->installEventFilter(this);
@@ -855,9 +851,8 @@ void NoiseReductionPage::updateNodeEditor()
     const bool developer = !m_nodeControls->isHidden();
     const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
     const bool suppression = !developer || node == ProcessingNodeListWidget::SuppressionNodeId;
-    m_coefficientLabel->setVisible(suppression);
-    m_pad->setVisible(suppression);
-    m_beamOutlineRow->setVisible(developer && suppression);
+    m_noiseForm->setRowVisible(m_pad, suppression);
+    m_noiseForm->setRowVisible(m_beamOutlineRow, developer && suppression);
     for (int index = 0; index < static_cast<int>(m_postProcessingEditors.size()); ++index) {
         m_postProcessingEditors[index]->setVisible(!suppression && node == index);
     }

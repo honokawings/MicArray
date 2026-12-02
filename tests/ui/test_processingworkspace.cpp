@@ -15,6 +15,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QGroupBox>
+#include <QHash>
 #include <QLayout>
 #include <QPushButton>
 #include <QScrollArea>
@@ -666,24 +667,37 @@ private slots:
         auto *pad = workspace.findChild<CoefficientPad *>();
         auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
         auto *external = workspace.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
+        auto *nodeSelector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
+        auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
+        auto *outline = workspace.findChild<QSlider *>(QStringLiteral("beamOutlineScaleSlider"));
+        auto *outlineValue = workspace.findChild<QLabel *>(QStringLiteral("beamOutlineScaleValue"));
+        auto *input = workspace.findChild<QComboBox *>(QStringLiteral("externalReferenceDevice"));
+        auto *gain = workspace.findChild<QSlider *>(QStringLiteral("externalReferenceGain"));
+        auto *gainValue = workspace.findChild<QLabel *>(QStringLiteral("externalReferenceGainValue"));
         auto *panel = qobject_cast<QScrollArea *>(workspace.functionTabs()->widget(1));
         auto *nodes = workspace.findChild<ProcessingNodeListWidget *>();
         QVERIFY(columns && pad && marker && external && panel && nodes);
+        QVERIFY(nodeSelector && order && outline && outlineValue && input && gain && gainValue);
         QWidget *content = panel->widget();
+        const auto fieldRect = [content](const QWidget *field) {
+            return QRect(field->mapTo(content, QPoint()), field->size());
+        };
         const int sourceMargin = workspace.sourcePage()->layout()->contentsMargins().right();
         QCOMPARE(external->accessibleName(), QStringLiteral("外置参考接入 B2"));
-        QLabel *markerLabel = nullptr;
-        QLabel *externalLabel = nullptr;
+        QHash<QWidget *, QLabel *> labels;
         QVERIFY(!workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues")));
         for (auto *label : panel->findChildren<QLabel *>()) {
             QVERIFY(!label->text().contains(QStringLiteral("点击视频放置标记")));
-            if (label->buddy() == marker) {
-                markerLabel = label;
-            } else if (label->buddy() == external) {
-                externalLabel = label;
+            if (label->buddy()) {
+                labels.insert(label->buddy(), label);
             }
         }
-        QVERIFY(markerLabel && externalLabel);
+        const QList<QWidget *> developerFields{nodeSelector, outline, input, gain};
+        QVERIFY(labels.contains(marker) && labels.contains(external) && labels.contains(pad));
+        for (auto *field : developerFields) {
+            QVERIFY(labels.contains(field));
+        }
+        QCOMPARE(labels.value(input)->text(), QStringLiteral("参考输入"));
         for (bool developer : {false, true}) {
             workspace.setDeveloperMode(developer);
             int previousWidth = 0;
@@ -691,12 +705,14 @@ private slots:
                 columns->setSizes({width, workspace.width() - width});
                 QCoreApplication::processEvents();
                 const QRectF square = pad->plotRect().translated(pad->mapTo(content, QPoint()));
-                const QRect selector(marker->mapTo(content, QPoint()), marker->size());
+                const QRect selector = fieldRect(marker);
                 QCOMPARE(content->rect().right() - selector.right(), sourceMargin);
                 QVERIFY(selector.width() > previousWidth);
                 previousWidth = selector.width();
                 QVERIFY(pad->plotRect().top() >= pad->fontMetrics().height());
                 QVERIFY(pad->height() - pad->plotRect().bottom() >= pad->fontMetrics().height());
+                QCOMPARE(pad->height(), pad->heightForWidth(pad->width()));
+                QCOMPARE(fieldRect(labels.value(pad)).top(), fieldRect(pad).top());
                 QCOMPARE(square.width(), square.height());
                 QVERIFY(std::abs(square.left() - selector.left()) <= 1);
                 QVERIFY(std::abs(square.right() - (selector.x() + selector.width())) <= 1);
@@ -704,7 +720,24 @@ private slots:
                 const QPoint checkOrigin = external->mapTo(content, QPoint());
                 QVERIFY(checkOrigin.y() > selector.bottom());
                 QCOMPARE(checkOrigin.x(), selector.x());
-                QCOMPARE(externalLabel->mapTo(panel, QPoint()).x(), markerLabel->mapTo(panel, QPoint()).x());
+                const int labelLeft = fieldRect(labels.value(marker)).left();
+                QCOMPARE(fieldRect(labels.value(external)).left(), labelLeft);
+                QCOMPARE(fieldRect(labels.value(pad)).left(), labelLeft);
+                for (auto *field : developerFields) {
+                    QCOMPARE(field->isVisible(), developer);
+                    QCOMPARE(labels.value(field)->isVisible(), developer);
+                    if (developer) {
+                        QCOMPARE(fieldRect(field).left(), selector.left());
+                        QCOMPARE(fieldRect(labels.value(field)).left(), labelLeft);
+                    }
+                }
+                if (developer) {
+                    QCOMPARE(fieldRect(order).right(), selector.right());
+                    QCOMPARE(fieldRect(input).right(), selector.right());
+                    QCOMPARE(fieldRect(gain).right(), fieldRect(outline).right());
+                    QCOMPARE(fieldRect(outlineValue).right(), selector.right());
+                    QCOMPARE(fieldRect(gainValue).right(), selector.right());
+                }
                 QCOMPARE(panel->horizontalScrollBar()->maximum(), 0);
             }
             QVERIFY(panel->verticalScrollBar()->maximum() > 0);
