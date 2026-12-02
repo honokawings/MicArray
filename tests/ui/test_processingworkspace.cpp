@@ -531,52 +531,93 @@ private slots:
         auto *pad = workspace.findChild<CoefficientPad *>();
         QVERIFY(pad);
         QCOMPARE(pad->coefficients(), QPointF(10.0, 3.75));
-        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->rect().center());
+        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->plotRect().center().toPoint());
         QCOMPARE(pad->coefficients(), QPointF(5.0, 5.0));
         QTest::keyClick(pad, Qt::Key_Right);
         QTest::keyClick(pad, Qt::Key_Up, Qt::ShiftModifier);
         QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 5.25);
         QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 7.5);
-        QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(pad->width() - 1, 1));
+        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->plotRect().topRight().toPoint());
         QCOMPARE(workspace.currentSettings().dualB1SuppressionCoefficient, 10.0);
         QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 10.0);
-        QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(1, pad->height() - 1));
+        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->plotRect().bottomLeft().toPoint());
         QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 0.0);
         QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 0.0);
     }
 
-    void suppressionEditorStaysCompactAsTheSidebarResizes()
+    void suppressionEditorAlignsWithTheMarkerAcrossSidebarSizes()
     {
         NoiseReductionPage workspace(nullptr);
-        workspace.resize(1280, 600);
+        workspace.resize(1280, 820);
         workspace.show();
         auto *columns = workspace.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
         auto *pad = workspace.findChild<CoefficientPad *>();
-        auto *values = workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues"));
-        QVERIFY(columns && pad && values);
+        auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
+        auto *external = workspace.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
+        auto *panel = qobject_cast<QScrollArea *>(workspace.functionTabs()->widget(1));
+        QVERIFY(columns && pad && marker && external && panel);
+        QCOMPARE(external->accessibleName(), QStringLiteral("外置参考接入 B2"));
+        QLabel *markerLabel = nullptr;
+        QLabel *externalLabel = nullptr;
+        QVERIFY(!workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues")));
+        for (auto *label : panel->findChildren<QLabel *>()) {
+            QVERIFY(!label->text().contains(QStringLiteral("点击视频放置标记")));
+            if (label->buddy() == marker) {
+                markerLabel = label;
+            } else if (label->buddy() == external) {
+                externalLabel = label;
+            }
+        }
+        QVERIFY(markerLabel && externalLabel);
         for (bool developer : {false, true}) {
             workspace.setDeveloperMode(developer);
-            workspace.resize(1280, 600);
-            columns->setSizes({440, 820});
-            QCoreApplication::processEvents();
-            const QSize regular = pad->size();
-            QCOMPARE(regular.width(), regular.height());
-
-            workspace.resize(1280, 1080);
-            columns->setSizes({660, 600});
-            QCoreApplication::processEvents();
-            QCOMPARE(pad->size(), regular);
-            QCOMPARE(values->height(), values->sizeHint().height());
-            const int gap = pad->geometry().top() - values->geometry().bottom() - 1;
-            QVERIFY(gap >= 0 && gap <= 12);
-
-            columns->setSizes({248, 1000});
-            QCoreApplication::processEvents();
-            QVERIFY(pad->width() <= regular.width());
-            QCOMPARE(pad->height(), pad->width());
-            QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(pad->width() - 1, 1));
-            QCOMPARE(pad->coefficients(), QPointF(10, 10));
+            for (int width : {440, 660, 248}) {
+                columns->setSizes({width, workspace.width() - width});
+                QCoreApplication::processEvents();
+                const QRectF square = pad->plotRect().translated(pad->mapTo(panel, QPoint()));
+                const QRect selector(marker->mapTo(panel, QPoint()), marker->size());
+                QVERIFY(pad->plotRect().top() >= pad->fontMetrics().height());
+                QVERIFY(pad->height() - pad->plotRect().bottom() >= pad->fontMetrics().height());
+                QCOMPARE(square.width(), square.height());
+                QVERIFY(std::abs(square.left() - selector.left()) <= 1);
+                QVERIFY(std::abs(square.right() - (selector.x() + selector.width())) <= 1);
+                QVERIFY(square.bottom() < selector.top());
+                const QPoint checkOrigin = external->mapTo(panel, QPoint());
+                QVERIFY(checkOrigin.y() > selector.bottom());
+                QCOMPARE(checkOrigin.x(), selector.x());
+                QCOMPARE(externalLabel->mapTo(panel, QPoint()).x(), markerLabel->mapTo(panel, QPoint()).x());
+                QCOMPARE(panel->horizontalScrollBar()->maximum(), 0);
+            }
         }
+    }
+
+    void coefficientValuesUpdateAtTheirRespectiveAxes()
+    {
+        CoefficientPad pad;
+        pad.show();
+        pad.setFocus();
+        QCoreApplication::processEvents();
+        const auto render = [&pad] {
+            QImage image(pad.size(), QImage::Format_RGB32);
+            pad.render(&image);
+            return image;
+        };
+        const QRectF plot = pad.plotRect();
+        const QRect topAxis(0, 0, pad.width(), qFloor(plot.top()) - 1);
+        const int bottom = qCeil(plot.bottom()) + 2;
+        const QRect bottomAxis(0, bottom, pad.width(), pad.height() - bottom);
+        QVERIFY(!topAxis.isEmpty() && !bottomAxis.isEmpty());
+        const QImage initial = render();
+        QTest::keyClick(&pad, Qt::Key_Right);
+        const QImage changedB1 = render();
+        QCOMPARE(pad.coefficients(), QPointF(5.25, 5.0));
+        QCOMPARE(changedB1.copy(topAxis), initial.copy(topAxis));
+        QVERIFY(changedB1.copy(bottomAxis) != initial.copy(bottomAxis));
+        QTest::keyClick(&pad, Qt::Key_Up);
+        const QImage changedB2 = render();
+        QCOMPARE(pad.coefficients(), QPointF(5.25, 5.25));
+        QCOMPARE(changedB2.copy(bottomAxis), changedB1.copy(bottomAxis));
+        QVERIFY(changedB2.copy(topAxis) != changedB1.copy(topAxis));
     }
 
     void externalReferenceSwitchesOnlyB2AndRemembersInputSettings()
@@ -651,38 +692,37 @@ private slots:
         auto *pad = pads.first();
         auto *tabs = workspace.functionTabs();
         auto *list = workspace.findChild<ProcessingNodeListWidget *>();
-        auto *readout = workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues"));
         auto *selector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
         auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
         auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
         auto *video = workspace.findChild<NoiseReductionVideoWidget *>();
-        QVERIFY(list && readout && marker && video && selector && order);
+        QVERIFY(list && marker && video && selector && order);
         QCOMPARE(tabs->count(), 3);
         QWidget *noise = tabs->currentWidget();
         QVERIFY(noise->isAncestorOf(list) && noise->isAncestorOf(pad));
-        QVERIFY(pad->isVisible() && readout->isVisible() && marker->isVisible());
+        QVERIFY(pad->isVisible() && marker->isVisible());
         QVERIFY(!list->isVisible() && !selector->isVisible() && !order->isVisible());
         marker->setCurrentIndex(marker->findData(static_cast<int>(NoiseDirectionSelection::SuppressionB2)));
         QTest::keyClick(pad, Qt::Key_Right);
         workspace.setDeveloperMode(true);
         QCOMPARE(tabs->count(), 3);
         QCOMPARE(tabs->currentWidget(), noise);
-        QVERIFY(selector->isVisible() && !list->isVisible() && pad->isVisible() && readout->isVisible());
+        QVERIFY(selector->isVisible() && !list->isVisible() && pad->isVisible());
         QCOMPARE(list->nodeIdAtRow(list->currentRow()), ProcessingNodeListWidget::SuppressionNodeId);
         selector->setFocus();
         QTest::keyClick(selector, Qt::Key_Down);
-        QVERIFY(!pad->isVisible() && !readout->isVisible());
+        QVERIFY(!pad->isVisible());
         QVERIFY(marker->isVisible() && video->markersVisible());
         QTest::keyClick(selector, Qt::Key_Up);
-        QVERIFY(pad->isVisible() && readout->isVisible());
+        QVERIFY(pad->isVisible());
         QTest::keyClick(pad, Qt::Key_Up);
-        QCOMPARE(readout->text(), QStringLiteral("B1  5.25     B2  5.25"));
+        QCOMPARE(pad->coefficients(), QPointF(5.25, 5.25));
         QTest::mouseClick(order, Qt::LeftButton);
         QVERIFY(list->isVisible());
         list->setCurrentRow(2);
         workspace.setDeveloperMode(false);
         QCOMPARE(tabs->currentWidget(), noise);
-        QVERIFY(!list->isVisible() && pad->isVisible() && readout->isVisible());
+        QVERIFY(!list->isVisible() && pad->isVisible());
         QVERIFY(marker->isVisible() && video->markersVisible());
         QCOMPARE(marker->currentData().toInt(), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
         QCOMPARE(pad->coefficients(), QPointF(5.25, 5.25));
@@ -692,7 +732,7 @@ private slots:
         QCOMPARE(selector->currentIndex(), 2);
         QVERIFY(!order->isChecked() && !list->isVisible() && !pad->isVisible());
         list->setCurrentRow(0);
-        QCOMPARE(readout->text(), QStringLiteral("B1  5.25     B2  5.00"));
+        QCOMPARE(pad->coefficients(), QPointF(5.25, 5.0));
         const auto saved = AppSettings(ini).noiseReduction();
         QCOMPARE(saved.dualB1SuppressionCoefficient, 5.25);
         QCOMPARE(saved.dualB2SuppressionCoefficient, 5.0);

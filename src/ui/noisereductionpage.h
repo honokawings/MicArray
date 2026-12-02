@@ -83,7 +83,7 @@ private:
     void refreshExternalReferenceDevices();
     void refreshExternalReferenceStatus();
     void updateExternalReferenceRoute();
-    void refreshCoefficients();
+    void updateNodeEditor();
 
     AppSettings *m_settingsStore = nullptr;
     NoiseReductionSettings m_settings;
@@ -109,7 +109,7 @@ private:
     PowerSpectrumWidget *m_spectrum = nullptr;
     ArrayLevelWidget *m_arrayLevels = nullptr;
     CoefficientPad *m_pad = nullptr;
-    QLabel *m_coefficientValues = nullptr;
+    QLabel *m_coefficientLabel = nullptr;
     QWidget *m_beamOutlineRow = nullptr;
     ParameterSlider *m_beamOutlineScale = nullptr;
     int m_defaultOutlinePercent = BeamOutlineDefaultPercent;

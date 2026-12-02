@@ -20,6 +20,7 @@
 #include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -129,10 +130,8 @@ void NoiseReductionPage::setDeveloperMode(bool enabled)
             m_pad->setFocus(Qt::OtherFocusReason);
         }
     }
-    m_beamOutlineRow->setVisible(enabled);
     m_nodeControls->setVisible(enabled);
-    const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
-    m_nodeParameterStack->setCurrentIndex(enabled ? node + 1 : 0);
+    updateNodeEditor();
     m_localization->setDeveloperMode(enabled);
 }
 
@@ -298,39 +297,6 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     auto *layout = new QVBoxLayout(panel);
     layout->setContentsMargins(14, 16, 14, 12);
     layout->setSpacing(10);
-    m_externalReference = new QCheckBox(tr("外置参考接入 B2"), panel);
-    m_externalReference->setObjectName(QStringLiteral("externalReferenceEnabled"));
-    layout->addWidget(m_externalReference);
-    m_externalControls = new QWidget(panel);
-    auto *externalForm = new QFormLayout(m_externalControls);
-    externalForm->setContentsMargins(0, 0, 0, 0);
-    m_externalDevice = new QComboBox(m_externalControls);
-    m_externalDevice->setObjectName(QStringLiteral("externalReferenceDevice"));
-    m_externalDevice->setPlaceholderText(tr("无可用麦克风"));
-    m_externalDevice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    externalForm->addRow(tr("参考麦克风"), m_externalDevice);
-    auto *gainRow = new QHBoxLayout;
-    m_externalGain = new ParameterSlider(Qt::Horizontal, m_externalControls);
-    m_externalGain->setObjectName(QStringLiteral("externalReferenceGain"));
-    m_externalGain->setAccessibleName(tr("外置参考增益"));
-    m_externalGain->setRange(qRound(ExternalReferenceMinimumGainDb * 100), qRound(ExternalReferenceMaximumGainDb * 100));
-    m_externalGain->setSingleStep(50);
-    m_externalGain->setPageStep(300);
-    m_externalGain->installEventFilter(this);
-    m_externalGainValue = new QLabel(m_externalControls);
-    m_externalGainValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    m_externalGainValue->setMinimumWidth(m_externalGainValue->fontMetrics().horizontalAdvance(QStringLiteral("-60.00 dB")));
-    gainRow->addWidget(m_externalGain, 1);
-    gainRow->addWidget(m_externalGainValue);
-    auto *gainLabel = new QLabel(tr("参考增益"), m_externalControls);
-    gainLabel->setBuddy(m_externalGain);
-    externalForm->addRow(gainLabel, gainRow);
-    layout->addWidget(m_externalControls);
-    m_externalStatus = new QLabel(panel);
-    m_externalStatus->setObjectName(QStringLiteral("externalReferenceStatus"));
-    m_externalStatus->setTextFormat(Qt::PlainText);
-    m_externalStatus->setWordWrap(true);
-    layout->addWidget(m_externalStatus);
     m_nodeControls = new QWidget(panel);
     auto *controlsLayout = new QVBoxLayout(m_nodeControls);
     controlsLayout->setContentsMargins(0, 0, 0, 0);
@@ -395,23 +361,11 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     connect(moveUp, &QPushButton::clicked, this, [moveNode] { moveNode(-1); });
     connect(moveDown, &QPushButton::clicked, this, [moveNode] { moveNode(1); });
     m_nodeParameterStack = new QStackedWidget(panel);
-    auto *suppression = new QWidget(m_nodeParameterStack);
-    suppression->setMaximumWidth(300);
-    auto *coefficients = new QVBoxLayout(suppression);
-    coefficients->setContentsMargins(0, 0, 0, 0);
-    coefficients->setAlignment(Qt::AlignTop);
-    auto *coeffHeader = new QHBoxLayout;
-    auto *coeffLabel = new QLabel(QStringLiteral("双点抑制"), suppression);
-    coeffHeader->addWidget(coeffLabel);
-    coeffHeader->addStretch();
-    m_coefficientValues = new QLabel(suppression);
-    m_coefficientValues->setObjectName(QStringLiteral("noiseReductionCoefficientValues"));
-    coeffHeader->addWidget(m_coefficientValues);
-    coefficients->addLayout(coeffHeader);
-    m_pad = new CoefficientPad(suppression);
-    coeffLabel->setBuddy(m_pad);
-    coefficients->addWidget(m_pad, 0, Qt::AlignHCenter | Qt::AlignTop);
-    m_beamOutlineRow = new QWidget(suppression);
+    m_coefficientLabel = new QLabel(tr("双点抑制"), panel);
+    m_pad = new CoefficientPad(panel);
+    m_pad->setMaximumWidth(m_pad->sizeHint().width());
+    m_coefficientLabel->setBuddy(m_pad);
+    m_beamOutlineRow = new QWidget(panel);
     auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
     outlineLayout->setContentsMargins(0, 0, 0, 0);
     auto *outlineLabel = new QLabel(tr("虚线范围"), m_beamOutlineRow);
@@ -431,13 +385,11 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     outlineLayout->addWidget(outlineLabel);
     outlineLayout->addWidget(m_beamOutlineScale, 1);
     outlineLayout->addWidget(outlineValue);
-    coefficients->addWidget(m_beamOutlineRow);
     connect(m_beamOutlineScale, &QSlider::valueChanged, this, [this, outlineValue](int percent) {
         outlineValue->setText(tr("%1%").arg(percent));
         m_videoView->setBeamOutlineScalePercent(percent);
     });
     m_beamOutlineScale->setValue(BeamOutlineDefaultPercent);
-    m_nodeParameterStack->addWidget(suppression);
     layout->addWidget(m_nodeParameterStack);
     auto *bandPassGroup = new QGroupBox(panel);
     bandPassGroup->setAccessibleName(tr("输出带通滤波"));
@@ -605,12 +557,55 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_directionSelectionCombo->addItem(QStringLiteral("B1　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB1));
     m_directionSelectionCombo->addItem(QStringLiteral("B2　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
     direction->setBuddy(m_directionSelectionCombo);
-    auto *directions = new QFormLayout;
-    directions->addRow(direction, m_directionSelectionCombo);
-    layout->addLayout(directions);
-    auto *hint = new QLabel(QStringLiteral("点击视频放置标记，拖动或用方向键微调。"), panel);
-    hint->setWordWrap(true);
-    layout->addWidget(hint);
+    auto *fields = new QGridLayout;
+    fields->setColumnStretch(2, 1);
+    fields->setVerticalSpacing(layout->spacing());
+    fields->addWidget(m_coefficientLabel, 0, 0, Qt::AlignLeft | Qt::AlignTop);
+    fields->addWidget(m_pad, 0, 1);
+    fields->addWidget(m_beamOutlineRow, 1, 0, 1, 2);
+    fields->addWidget(direction, 2, 0);
+    m_directionSelectionCombo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    m_directionSelectionCombo->setMaximumWidth(m_pad->sizeHint().width());
+    fields->addWidget(m_directionSelectionCombo, 2, 1);
+    auto *referenceLabel = new QLabel(tr("外置参考"), panel);
+    m_externalReference = new QCheckBox(tr("接入 B2"), panel);
+    m_externalReference->setObjectName(QStringLiteral("externalReferenceEnabled"));
+    m_externalReference->setAccessibleName(tr("外置参考接入 B2"));
+    referenceLabel->setBuddy(m_externalReference);
+    fields->addWidget(referenceLabel, 3, 0);
+    fields->addWidget(m_externalReference, 3, 1, Qt::AlignLeft);
+    layout->addLayout(fields);
+
+    m_externalControls = new QWidget(panel);
+    auto *externalForm = new QFormLayout(m_externalControls);
+    externalForm->setContentsMargins(0, 0, 0, 0);
+    m_externalDevice = new QComboBox(m_externalControls);
+    m_externalDevice->setObjectName(QStringLiteral("externalReferenceDevice"));
+    m_externalDevice->setPlaceholderText(tr("无可用麦克风"));
+    m_externalDevice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    externalForm->addRow(tr("参考麦克风"), m_externalDevice);
+    auto *gainRow = new QHBoxLayout;
+    m_externalGain = new ParameterSlider(Qt::Horizontal, m_externalControls);
+    m_externalGain->setObjectName(QStringLiteral("externalReferenceGain"));
+    m_externalGain->setAccessibleName(tr("外置参考增益"));
+    m_externalGain->setRange(qRound(ExternalReferenceMinimumGainDb * 100), qRound(ExternalReferenceMaximumGainDb * 100));
+    m_externalGain->setSingleStep(50);
+    m_externalGain->setPageStep(300);
+    m_externalGain->installEventFilter(this);
+    m_externalGainValue = new QLabel(m_externalControls);
+    m_externalGainValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_externalGainValue->setMinimumWidth(m_externalGainValue->fontMetrics().horizontalAdvance(QStringLiteral("-60.00 dB")));
+    gainRow->addWidget(m_externalGain, 1);
+    gainRow->addWidget(m_externalGainValue);
+    auto *gainLabel = new QLabel(tr("参考增益"), m_externalControls);
+    gainLabel->setBuddy(m_externalGain);
+    externalForm->addRow(gainLabel, gainRow);
+    layout->addWidget(m_externalControls);
+    m_externalStatus = new QLabel(panel);
+    m_externalStatus->setObjectName(QStringLiteral("externalReferenceStatus"));
+    m_externalStatus->setTextFormat(Qt::PlainText);
+    m_externalStatus->setWordWrap(true);
+    layout->addWidget(m_externalStatus);
 
     for (auto *form : panel->findChildren<QFormLayout *>()) {
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -658,7 +653,6 @@ void NoiseReductionPage::restoreSettings()
     m_settings.secondPlotSource = m_settings.monitorSource;
     m_pad->setCoefficients(m_settings.dualB1SuppressionCoefficient, m_settings.dualB2SuppressionCoefficient);
     m_beamOutlineScale->setValue(m_settings.beamOutlineScalePercent);
-    refreshCoefficients();
     refreshDirectionMarkers();
     m_monitorPanel->restore(m_settings);
     m_arrayLevels->setSelectedChannel(m_settings.rawMonitorChannel);
@@ -817,11 +811,7 @@ void NoiseReductionPage::connectUi()
     connect(m_bandPassHighSpin, &QDoubleSpinBox::valueChanged,
             this, customBandPassChanged);
     connect(m_processingNodeList, &ProcessingNodeListWidget::postProcessingOrderChanged, this, settingsChanged);
-    connect(m_processingNodeList, &ProcessingNodeListWidget::currentNodeChanged, this, [this](int nodeId) {
-        if (!m_nodeControls->isHidden()) {
-            m_nodeParameterStack->setCurrentIndex(nodeId + 1);
-        }
-    });
+    connect(m_processingNodeList, &ProcessingNodeListWidget::currentNodeChanged, this, &NoiseReductionPage::updateNodeEditor);
     connect(m_logMmseEnabledCheck, &QCheckBox::toggled,
             this, settingsChanged);
     connect(m_logMmseFftSizeCombo,
@@ -848,7 +838,6 @@ void NoiseReductionPage::connectUi()
     connect(m_pad, &CoefficientPad::coefficientsChanged, this, [this](double b1, double b2) {
         m_settings.dualB1SuppressionCoefficient = b1;
         m_settings.dualB2SuppressionCoefficient = b2;
-        refreshCoefficients();
         configure(false);
     });
     connect(m_pad, &CoefficientPad::editingFinished, this, [this] {
@@ -878,11 +867,18 @@ void NoiseReductionPage::connectUi()
     });
 }
 
-void NoiseReductionPage::refreshCoefficients()
+void NoiseReductionPage::updateNodeEditor()
 {
-    m_coefficientValues->setText(QStringLiteral("B1  %1     B2  %2")
-        .arg(m_settings.dualB1SuppressionCoefficient, 0, 'f', 2)
-        .arg(m_settings.dualB2SuppressionCoefficient, 0, 'f', 2));
+    const bool developer = !m_nodeControls->isHidden();
+    const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
+    const bool suppression = !developer || node == ProcessingNodeListWidget::SuppressionNodeId;
+    m_coefficientLabel->setVisible(suppression);
+    m_pad->setVisible(suppression);
+    m_beamOutlineRow->setVisible(developer && suppression);
+    if (!suppression) {
+        m_nodeParameterStack->setCurrentIndex(node);
+    }
+    m_nodeParameterStack->setVisible(!suppression);
 }
 
 void NoiseReductionPage::refreshDirectionMarkers()
