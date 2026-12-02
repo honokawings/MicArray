@@ -237,10 +237,12 @@ LiveLocalizationSettings sanitizeLiveLocalizationSettings(LiveLocalizationSettin
         || value.heatmapFocusExponent > 4.0) {
         value.heatmapFocusExponent = defaults.heatmapFocusExponent;
     }
-    if (value.heatmapGridColumns < 16 || value.heatmapGridColumns > 640) {
+    if (value.heatmapGridColumns < LiveLocalizationSettings::MinimumGridSize.width()
+        || value.heatmapGridColumns > LiveLocalizationSettings::MaximumGridSize.width()) {
         value.heatmapGridColumns = defaults.heatmapGridColumns;
     }
-    if (value.heatmapGridRows < 9 || value.heatmapGridRows > 360) {
+    if (value.heatmapGridRows < LiveLocalizationSettings::MinimumGridSize.height()
+        || value.heatmapGridRows > LiveLocalizationSettings::MaximumGridSize.height()) {
         value.heatmapGridRows = defaults.heatmapGridRows;
     }
     if (value.windowSamples < 512 || value.windowSamples > 8192
@@ -1455,10 +1457,7 @@ void AppSettings::saveLiveLocalization(const LiveLocalizationSettings &settingsV
     m_settings->setValue(group + QStringLiteral("heatmapOpacity"), value.heatmapOpacity);
     m_settings->setValue(group + QStringLiteral("heatmapFocusExponent"),
                          value.heatmapFocusExponent);
-    m_settings->setValue(group + QStringLiteral("heatmapGridColumns"),
-                         value.heatmapGridColumns);
-    m_settings->setValue(group + QStringLiteral("heatmapGridRows"),
-                         value.heatmapGridRows);
+    saveLiveLocalizationGrid({value.heatmapGridColumns, value.heatmapGridRows});
     m_settings->setValue(group + QStringLiteral("windowSamples"), value.windowSamples);
     m_settings->setValue(group + QStringLiteral("updateIntervalMs"), value.updateIntervalMs);
     m_settings->setValue(group + QStringLiteral("soundSpeedMetersPerSecond"),
@@ -1518,6 +1517,12 @@ void AppSettings::saveLiveLocalization(const LiveLocalizationSettings &settingsV
                              sample.angularDeviationDegrees);
     }
     m_settings->sync();
+}
+
+void AppSettings::saveLiveLocalizationGrid(QSize grid)
+{
+    m_settings->setValue(QStringLiteral("liveLocalization/heatmapGridColumns"), grid.width());
+    m_settings->setValue(QStringLiteral("liveLocalization/heatmapGridRows"), grid.height());
 }
 
 void AppSettings::saveMonitorGainDb(double gainDb)

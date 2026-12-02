@@ -3,7 +3,6 @@
 #include "analysis/calibrationprofile.h"
 #include "analysis/cameraviewcalibrator.h"
 #include "analysis/directionprojection.h"
-#include "media/audioframedecoder.h"
 #include "ui/livelocalizationview.h"
 
 #include <QCheckBox>
@@ -30,34 +29,19 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <utility>
 
 namespace MicArray {
 namespace {
 
-struct SpeedProfile {
-    const char16_t *name;
-    int intervalMs;
-    int columns;
-    int rows;
-    int window;
-};
+constexpr auto MinimumGrid = LiveLocalizationSettings::MinimumGridSize;
+constexpr auto MaximumGrid = LiveLocalizationSettings::MaximumGridSize;
+constexpr int GridSteps = MaximumGrid.width() / MinimumGrid.width();
 
-constexpr std::array<SpeedProfile, 5> SpeedProfiles{{
-    {u"精细", 250, 192, 108, 4096},
-    {u"较精细", 150, 112, 63, 2048},
-    {u"均衡", 100, 64, 36, 2048},
-    {u"较快", 65, 48, 27, 1024},
-    {u"快速", 40, 32, 18, 512},
-}};
-
-bool matchesSpeed(const LiveLocalizationSettings &settings, const SpeedProfile &profile)
+QSize gridForSpeed(int position)
 {
-    return settings.updateIntervalMs == profile.intervalMs
-        && settings.heatmapGridColumns == profile.columns && settings.heatmapGridRows == profile.rows
-        && settings.windowSamples == profile.window;
+    return MinimumGrid * (GridSteps - position);
 }
 
 QDoubleSpinBox *angleSpin(QWidget *parent, const QString &objectName,
@@ -106,11 +90,6 @@ LiveLocalizationPage::LiveLocalizationPage(AppSettings *settings, LiveLocalizati
                      || result.generation
                          != m_gridGeneration) {
                     return;
-                }
-                m_lastComputeMs = result.elapsedMilliseconds;
-                m_scheduledIntervalMs = result.scheduledIntervalMs;
-                if (!m_speedSlider->isSliderDown()) {
-                    updateSpeedTiming();
                 }
                 if (result.directions.isEmpty()) {
                     m_resultLabel->setText(QStringLiteral("方位角 --　俯仰角 --"));
@@ -274,25 +253,19 @@ void LiveLocalizationPage::buildUi()
     m_enabledCheck->setObjectName(QStringLiteral("liveLocalizationEnabledCheck"));
     speedRow->addWidget(m_enabledCheck);
     speedRow->addStretch();
-    auto *speedLabel = new QLabel(QStringLiteral("处理速度"), speedPanel);
-    m_speedName = new QLabel(speedPanel);
-    m_speedName->setObjectName(QStringLiteral("localizationSpeedName"));
-    speedRow->addWidget(speedLabel);
-    speedRow->addWidget(m_speedName);
+    m_gridSizeLabel = new QLabel(speedPanel);
+    m_gridSizeLabel->setObjectName(QStringLiteral("localizationGridValue"));
+    speedRow->addWidget(m_gridSizeLabel);
     speedLayout->addLayout(speedRow);
     m_speedSlider = new QSlider(Qt::Horizontal, speedPanel);
     m_speedSlider->setObjectName(QStringLiteral("localizationSpeedSlider"));
-    m_speedSlider->setAccessibleName(QStringLiteral("声源定位处理速度"));
-    m_speedSlider->setRange(0, static_cast<int>(SpeedProfiles.size()) - 1);
-    m_speedSlider->setPageStep(1);
+    m_speedSlider->setAccessibleName(tr("声源定位网格精度"));
+    m_gridSizeLabel->setBuddy(m_speedSlider);
+    m_speedSlider->setRange(0, GridSteps - 1);
+    m_speedSlider->setPageStep(4);
     m_speedSlider->setTracking(false);
-    m_speedSlider->setToolTip(QStringLiteral("向右加快定位；向左增加方向网格密度和分析窗长。"));
-    speedLabel->setBuddy(m_speedSlider);
+    m_speedSlider->setToolTip(tr("向左细化网格，向右减少计算量"));
     speedLayout->addWidget(m_speedSlider);
-    m_speedDetails = new QLabel(speedPanel);
-    m_speedDetails->setObjectName(QStringLiteral("localizationSpeedDetails"));
-    m_speedDetails->setWordWrap(true);
-    speedLayout->addWidget(m_speedDetails);
     root->addWidget(speedPanel, 0, Qt::AlignTop);
     auto *controlTabs = new QTabWidget(this);
     m_developerTabs = controlTabs;
@@ -362,10 +335,10 @@ void LiveLocalizationPage::buildUi()
     m_heatmapGridColumnsSpin = new QSpinBox(localizationGroup);
     m_heatmapGridColumnsSpin->setObjectName(
         QStringLiteral("liveHeatmapGridColumnsSpin"));
-    m_heatmapGridColumnsSpin->setRange(16, 640);
+    m_heatmapGridColumnsSpin->setRange(MinimumGrid.width(), MaximumGrid.width());
     m_heatmapGridRowsSpin = new QSpinBox(localizationGroup);
     m_heatmapGridRowsSpin->setObjectName(QStringLiteral("liveHeatmapGridRowsSpin"));
-    m_heatmapGridRowsSpin->setRange(9, 360);
+    m_heatmapGridRowsSpin->setRange(MinimumGrid.height(), MaximumGrid.height());
     m_updateIntervalSpin = new QSpinBox(localizationGroup);
     m_updateIntervalSpin->setObjectName(
         QStringLiteral("liveLocalizationUpdateIntervalSpin"));
@@ -626,15 +599,16 @@ void LiveLocalizationPage::connectUi()
         updateProcessingState();
         persistSettings();
     });
-    connect(m_speedSlider, &QSlider::valueChanged, this, &LiveLocalizationPage::applySpeed);
+    connect(m_speedSlider, &QSlider::valueChanged, this, [this](int position) {
+        applyGridSize(gridForSpeed(position));
+    });
     connect(m_speedSlider, &QSlider::sliderMoved, this, [this](int position) {
-        const auto &profile = SpeedProfiles.at(position);
-        m_speedName->setText(QString::fromUtf16(profile.name));
-        m_speedDetails->setText(QStringLiteral("%1 × %2 网格 · 目标 %3 ms/次")
-                                    .arg(profile.columns).arg(profile.rows).arg(profile.intervalMs));
+        showGridSize(gridForSpeed(position));
     });
     connect(m_speedSlider, &QSlider::sliderReleased, this, [this] {
-        applySpeed(m_speedSlider->sliderPosition());
+        if (m_speedSlider->sliderPosition() == m_speedSlider->value()) {
+            showGridSize({m_settings.heatmapGridColumns, m_settings.heatmapGridRows});
+        }
     });
     auto updateAnalysis = [this] {
         m_settings.windowSamples = m_windowSizeCombo->currentData().toInt();
@@ -697,14 +671,10 @@ void LiveLocalizationPage::connectUi()
         persistSettings();
     });
     connect(m_heatmapGridColumnsSpin, &QSpinBox::valueChanged, this, [this](int value) {
-        m_settings.heatmapGridColumns = value;
-        rebuildSpatialGrid();
-        persistSettings();
+        applyGridSize({value, m_settings.heatmapGridRows});
     });
     connect(m_heatmapGridRowsSpin, &QSpinBox::valueChanged, this, [this](int value) {
-        m_settings.heatmapGridRows = value;
-        rebuildSpatialGrid();
-        persistSettings();
+        applyGridSize({m_settings.heatmapGridColumns, value});
     });
     connect(m_updateIntervalSpin, &QSpinBox::valueChanged, this, [this](int value) {
         m_settings.updateIntervalMs = value;
@@ -855,55 +825,42 @@ void LiveLocalizationPage::persistSettings()
     }
 }
 
-void LiveLocalizationPage::applySpeed(int position)
+void LiveLocalizationPage::applyGridSize(QSize grid)
 {
-    const auto &profile = SpeedProfiles.at(position);
-    if (!matchesSpeed(m_settings, profile)) {
-        const QSignalBlocker interval(m_updateIntervalSpin), columns(m_heatmapGridColumnsSpin),
-            rows(m_heatmapGridRowsSpin), window(m_windowSizeCombo);
-        m_settings.updateIntervalMs = profile.intervalMs;
-        m_settings.heatmapGridColumns = profile.columns;
-        m_settings.heatmapGridRows = profile.rows;
-        m_settings.windowSamples = profile.window;
-        m_updateIntervalSpin->setValue(profile.intervalMs);
-        m_heatmapGridColumnsSpin->setValue(profile.columns);
-        m_heatmapGridRowsSpin->setValue(profile.rows);
-        m_windowSizeCombo->setCurrentIndex(m_windowSizeCombo->findData(profile.window));
-        emit configureWorkerRequested(m_settings);
-        startNewProcessingEpoch();
-        persistSettings();
+    if (grid == QSize(m_settings.heatmapGridColumns, m_settings.heatmapGridRows)) {
+        return;
     }
+    m_settings.heatmapGridColumns = grid.width();
+    m_settings.heatmapGridRows = grid.height();
+    const QSignalBlocker columns(m_heatmapGridColumnsSpin), rows(m_heatmapGridRowsSpin);
+    m_heatmapGridColumnsSpin->setValue(grid.width());
+    m_heatmapGridRowsSpin->setValue(grid.height());
     refreshSpeed();
+    rebuildSpatialGrid();
+    if (m_settingsStore) {
+        m_settingsStore->saveLiveLocalizationGrid(grid);
+    }
 }
 
 void LiveLocalizationPage::refreshSpeed()
 {
-    const auto closest = std::min_element(SpeedProfiles.begin(), SpeedProfiles.end(),
-        [this](const SpeedProfile &a, const SpeedProfile &b) {
-            return std::abs(a.intervalMs - m_settings.updateIntervalMs)
-                < std::abs(b.intervalMs - m_settings.updateIntervalMs);
-        });
+    const QSize grid(m_settings.heatmapGridColumns, m_settings.heatmapGridRows);
+    const double areaRatio = static_cast<double>(grid.width() * grid.height())
+        / (MinimumGrid.width() * MinimumGrid.height());
+    int scale = qRound(std::sqrt(areaRatio));
+    // Keep both end stops reachable from a custom rectangular grid.
+    if (grid != MinimumGrid && grid != MaximumGrid) {
+        scale = std::clamp(scale, 2, GridSteps - 1);
+    }
     const QSignalBlocker slider(m_speedSlider);
-    m_speedSlider->setValue(static_cast<int>(closest - SpeedProfiles.begin()));
-    m_speedName->setText(matchesSpeed(m_settings, *closest) ? QString::fromUtf16(closest->name)
-                                                           : QStringLiteral("自定义"));
-    updateSpeedTiming();
+    m_speedSlider->setValue(GridSteps - scale);
+    showGridSize(grid);
 }
 
-void LiveLocalizationPage::updateSpeedTiming()
+void LiveLocalizationPage::showGridSize(QSize grid)
 {
-    const QString grid = QStringLiteral("%1 × %2 网格").arg(m_settings.heatmapGridColumns).arg(m_settings.heatmapGridRows);
-    const QString timing = m_lastComputeMs < 0
-        ? QStringLiteral("目标 %1 ms/次").arg(m_settings.updateIntervalMs)
-        : QStringLiteral("计算 %1 ms").arg(m_lastComputeMs);
-    m_speedDetails->setText(QStringLiteral("%1 · %2").arg(grid, timing));
-    const QString description = QStringLiteral("分析窗 %1 点（%2 ms），目标周期 %3 ms，当前调度间隔 %4 ms。")
-        .arg(m_settings.windowSamples)
-        .arg(1000.0 * m_settings.windowSamples / AudioFrameDecoder::DefaultSampleRate, 0, 'f', 1)
-        .arg(m_settings.updateIntervalMs)
-        .arg(std::max<qint64>(m_settings.updateIntervalMs, m_scheduledIntervalMs));
-    m_speedDetails->setToolTip(description);
-    m_speedSlider->setAccessibleDescription(m_speedName->text() + QStringLiteral("。") + description);
+    m_gridSizeLabel->setText(QStringLiteral("%1 × %2").arg(grid.width()).arg(grid.height()));
+    m_speedSlider->setAccessibleDescription(m_gridSizeLabel->text());
 }
 
 void LiveLocalizationPage::applyCameraToUi(const CameraViewSettings &camera)
@@ -941,9 +898,6 @@ void LiveLocalizationPage::startNewProcessingEpoch()
 
 void LiveLocalizationPage::rebuildSpatialGrid()
 {
-    m_lastComputeMs = -1;
-    m_scheduledIntervalMs = 0;
-    refreshSpeed();
     const quint64 generation = ++m_gridGeneration;
     m_view->setExpectedSpatialResponseGeneration(generation);
     SpatialResponseGrid grid;

@@ -20,6 +20,7 @@
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSlider>
+#include <QSplitter>
 #include <QStyleOptionSlider>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -66,7 +67,7 @@ private slots:
         auto *advanced = workspace.findChild<QTabWidget *>(QStringLiteral("localizationDeveloperTabs"));
         auto *list = workspace.findChild<ProcessingNodeListWidget *>();
         auto *enabled = workspace.findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
-        auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationSpeedName"));
+        auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationGridValue"));
         QVERIFY(tabs && loc && advanced && list && enabled && speed);
         for (int index : {1, 2}) {
             tabs->setCurrentIndex(index);
@@ -515,6 +516,39 @@ private slots:
         QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 100.0);
     }
 
+    void suppressionEditorStaysCompactAsTheSidebarResizes()
+    {
+        NoiseReductionPage workspace(nullptr);
+        workspace.resize(1280, 600);
+        workspace.show();
+        auto *columns = workspace.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
+        auto *pad = workspace.findChild<CoefficientPad *>();
+        auto *values = workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues"));
+        QVERIFY(columns && pad && values);
+        for (bool developer : {false, true}) {
+            workspace.setDeveloperMode(developer);
+            workspace.resize(1280, 600);
+            columns->setSizes({440, 820});
+            QCoreApplication::processEvents();
+            const QSize regular = pad->size();
+
+            workspace.resize(1280, 1080);
+            columns->setSizes({660, 600});
+            QCoreApplication::processEvents();
+            QCOMPARE(pad->size(), regular);
+            QCOMPARE(values->height(), values->sizeHint().height());
+            const int gap = pad->geometry().top() - values->geometry().bottom() - 1;
+            QVERIFY(gap >= 0 && gap <= 12);
+
+            columns->setSizes({248, 1000});
+            QCoreApplication::processEvents();
+            QVERIFY(pad->width() <= regular.width());
+            QCOMPARE(pad->height(), regular.height());
+            QTest::mouseClick(pad, Qt::LeftButton, {}, QPoint(pad->width() - 1, 1));
+            QCOMPARE(pad->coefficients(), QPointF(100, 100));
+        }
+    }
+
     void suppressionNodeSharesTheOperatorEditorAcrossPermissionChanges()
     {
         QTemporaryDir temp;
@@ -728,9 +762,9 @@ private slots:
         QVERIFY(!advanced->isVisible());
         QVERIFY(slider->isVisible());
         slider->setValue(slider->maximum());
-        QCOMPARE(settings.liveLocalization().updateIntervalMs, 40);
-        QCOMPARE(settings.liveLocalization().heatmapGridColumns, 32);
-        QCOMPARE(settings.liveLocalization().windowSamples, 512);
+        QCOMPARE(settings.liveLocalization().updateIntervalMs, LiveLocalizationSettings{}.updateIntervalMs);
+        QCOMPARE(settings.liveLocalization().heatmapGridColumns, 16);
+        QCOMPARE(settings.liveLocalization().windowSamples, LiveLocalizationSettings{}.windowSamples);
         QCOMPARE(settings.liveLocalization().displayMode, QStringLiteral("heatmap"));
         workspace.setDeveloperMode(true);
         QVERIFY(advanced->isVisible());
@@ -744,7 +778,7 @@ private slots:
         QVERIFY(!advanced->isVisible());
     }
 
-    void localizationSpeedAppliesOneCoherentProfileAndRestoresCustomSettings()
+    void localizationSliderChangesOnlyGridAndReachesBothLimits()
     {
         QTemporaryDir directory;
         AppSettings settings(directory.filePath(QStringLiteral("speed.ini")));
@@ -752,59 +786,67 @@ private slots:
         custom.updateIntervalMs = 115;
         custom.heatmapGridColumns = 84;
         custom.heatmapGridRows = 51;
+        custom.windowSamples = 4096;
         custom.locatorId = QStringLiteral("obsolete-locator");
         settings.saveLiveLocalization(custom);
         LiveLocalizationView view;
         LiveLocalizationPage page(&settings, &view);
         auto *speed = page.findChild<QSlider *>(QStringLiteral("localizationSpeedSlider"));
-        auto *name = page.findChild<QLabel *>(QStringLiteral("localizationSpeedName"));
+        auto *name = page.findChild<QLabel *>(QStringLiteral("localizationGridValue"));
         auto *gridWidth = page.findChild<QSpinBox *>(QStringLiteral("liveHeatmapGridColumnsSpin"));
-        QVERIFY(speed && name && gridWidth);
+        auto *gridHeight = page.findChild<QSpinBox *>(QStringLiteral("liveHeatmapGridRowsSpin"));
+        QVERIFY(speed && name && gridWidth && gridHeight);
         QVERIFY(!page.findChild<QComboBox *>(QStringLiteral("liveLocalizationLocatorCombo")));
-        QCOMPARE(name->text(), QStringLiteral("自定义"));
+        QVERIFY(!page.findChild<QLabel *>(QStringLiteral("localizationSpeedDetails")));
+        for (auto *label : page.findChildren<QLabel *>()) {
+            QVERIFY(label->text() != QStringLiteral("处理速度"));
+        }
+        QCOMPARE(name->text(), QStringLiteral("84 × 51"));
         QCOMPARE(gridWidth->value(), 84);
         page.setVideoFrame(QImage(160, 90, QImage::Format_RGB32), 0, 0);
         QSignalSpy configure(&page, &LiveLocalizationPage::configureWorkerRequested);
         QSignalSpy grids(&page, &LiveLocalizationPage::spatialGridRequested);
-        int previousInterval = 1001;
-        int previousArea = 640 * 360;
-        int previousWindow = 8192;
+        auto expected = settings.liveLocalization();
+        QCOMPARE(speed->maximum() - speed->minimum() + 1, 40);
+        const int customPosition = speed->value();
+        speed->setSliderDown(true);
+        speed->setSliderPosition(speed->minimum());
+        speed->setSliderPosition(customPosition);
+        speed->setSliderDown(false);
+        QCOMPARE(name->text(), QStringLiteral("84 × 51"));
+        QCOMPARE(grids.count(), 0);
+        speed->setSliderDown(true);
+        speed->setSliderPosition(speed->minimum());
+        QCOMPARE(name->text(), QStringLiteral("640 × 360"));
+        QCOMPARE(grids.count(), 0);
+        QCOMPARE(settings.liveLocalization(), expected);
+        speed->setSliderDown(false);
         for (int level = speed->minimum(); level <= speed->maximum(); ++level) {
             speed->setValue(level);
-            QCOMPARE(configure.count(), 1);
+            QCOMPARE(configure.count(), 0);
             QCOMPARE(grids.count(), 1);
-            const auto actual = configure.takeFirst().at(0).value<LiveLocalizationSettings>();
             const auto grid = grids.takeFirst().at(0).value<SpatialResponseGrid>();
-            QCOMPARE(actual.locatorId, LiveLocalizationSettings{}.locatorId);
-            QCOMPARE(grid.columns, actual.heatmapGridColumns);
-            QCOMPARE(grid.rows, actual.heatmapGridRows);
+            const int scale = speed->maximum() - level + 1;
+            expected.heatmapGridColumns = 16 * scale;
+            expected.heatmapGridRows = 9 * scale;
+            QCOMPARE(settings.liveLocalization(), expected);
+            QCOMPARE(grid.columns, gridWidth->value());
+            QCOMPARE(grid.rows, gridHeight->value());
+            QCOMPARE(grid.columns, expected.heatmapGridColumns);
+            QCOMPARE(grid.rows, expected.heatmapGridRows);
             QCOMPARE(grid.columns * grid.rows, grid.directions.size());
-            QVERIFY(actual.updateIntervalMs < previousInterval);
-            QVERIFY(grid.directions.size() < previousArea);
-            QVERIFY(actual.windowSamples <= previousWindow);
-            QCOMPARE(settings.liveLocalization().updateIntervalMs, actual.updateIntervalMs);
-            QVERIFY(name->text() != QStringLiteral("自定义"));
-            previousInterval = actual.updateIntervalMs;
-            previousArea = grid.columns * grid.rows;
-            previousWindow = actual.windowSamples;
         }
-        auto *details = page.findChild<QLabel *>(QStringLiteral("localizationSpeedDetails"));
-        QVERIFY(details);
-        page.setActive(true);
-        const QByteArray audio(AudioFrameDecoder::FramePayloadBytes, 0);
-        for (int frame = 0; frame < 3; ++frame) {
-            page.submitAdjustedAudioFrame(audio, 0, frame * 4167);
-        }
-        QTRY_VERIFY_WITH_TIMEOUT(details->text().contains(QStringLiteral("计算")), 3000);
-        QVERIFY(details->text().contains(QStringLiteral("32 × 18")));
-        page.setActive(false);
-        QVERIFY(details->text().contains(QStringLiteral("目标 40 ms")));
+        QCOMPARE(name->text(), QStringLiteral("16 × 9"));
+        gridWidth->setValue(gridWidth->maximum() - 1);
+        gridHeight->setValue(gridHeight->maximum());
+        QTest::keyClick(speed, Qt::Key_Home);
+        QCOMPARE(gridWidth->value(), gridWidth->maximum());
+        QCOMPARE(gridHeight->value(), gridHeight->maximum());
         gridWidth->setValue(85);
-        QCOMPARE(name->text(), QStringLiteral("自定义"));
-        QCOMPARE(settings.liveLocalization().heatmapGridColumns, 85);
+        QCOMPARE(name->text(), QStringLiteral("85 × 360"));
         LiveLocalizationView secondView;
         LiveLocalizationPage reopened(&settings, &secondView);
-        QCOMPARE(reopened.findChild<QLabel *>(QStringLiteral("localizationSpeedName"))->text(), QStringLiteral("自定义"));
+        QCOMPARE(reopened.findChild<QLabel *>(QStringLiteral("localizationGridValue"))->text(), name->text());
         QCOMPARE(reopened.findChild<QSpinBox *>(QStringLiteral("liveHeatmapGridColumnsSpin"))->value(), 85);
     }
 
@@ -821,7 +863,7 @@ private slots:
         workspace.show();
         auto *tabs = workspace.functionTabs();
         auto *loc = workspace.findChild<LiveLocalizationPage *>();
-        auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationSpeedName"));
+        auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationGridValue"));
         QVERIFY(loc && speed);
         for (auto theme : {UiTheme::Dark, UiTheme::Light}) {
             const auto palette = paletteForUiTheme(theme);

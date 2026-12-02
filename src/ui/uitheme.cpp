@@ -145,6 +145,7 @@ QComboBox QLineEdit, QAbstractSpinBox QLineEdit {
     padding: 0;
 }
 QComboBox {
+    combobox-popup: 0;
     padding-right: 22px;
 }
 QComboBox:focus {
@@ -233,6 +234,9 @@ QPlainTextEdit, QTextEdit, QTableView, QListView {
     border-radius: 5px;
     selection-background-color: palette(highlight);
     selection-color: palette(highlighted-text);
+}
+QComboBox QAbstractItemView::item {
+    padding: 4px 8px;
 }
 QHeaderView::section {
     background: palette(alternate-base);

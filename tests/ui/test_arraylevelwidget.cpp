@@ -22,11 +22,17 @@ QPoint peakDot(const QImage &image)
 {
     QRect redPixels;
     for (int y = 0; y < image.height(); ++y) {
+        bool foundInRow = false;
         for (int x = 0; x < image.width(); ++x) {
             const QColor color = image.pixelColor(x, y);
             if (color.red() > 130 && color.red() > color.green() * 1.4 && color.green() > color.blue()) {
                 redPixels |= QRect(x, y, 1, 1);
+                foundInRow = true;
             }
+        }
+        // The readout below the illuminated dot can contain red subpixels on Windows.
+        if (!foundInRow && !redPixels.isEmpty()) {
+            break;
         }
     }
     return redPixels.isEmpty() ? QPoint(-1, -1) : redPixels.center();

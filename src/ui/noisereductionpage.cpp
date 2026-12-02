@@ -36,22 +36,6 @@
 namespace MicArray {
 namespace {
 
-QScrollArea *scrollablePanel(QWidget *panel, int minimumHeight)
-{
-    auto *scroll = new QScrollArea;
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setMinimumHeight(minimumHeight);
-    scroll->setWidgetResizable(true);
-    scroll->setWidget(panel);
-    return scroll;
-}
-
-int contentHeight(QWidget *panel, int width)
-{
-    const int height = panel->hasHeightForWidth() ? panel->heightForWidth(width) : panel->sizeHint().height();
-    return std::max(height, panel->minimumSizeHint().height());
-}
-
 void selectData(QComboBox *combo, int value)
 {
     const int index = combo->findData(value);
@@ -144,13 +128,11 @@ void NoiseReductionPage::setDeveloperMode(bool enabled)
     const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
     m_nodeParameterStack->setCurrentIndex(enabled ? node + 1 : 0);
     m_localization->setDeveloperMode(enabled);
-    m_leftPanes->refreshDefaultSizes();
 }
 
 void NoiseReductionPage::resetPanelLayout()
 {
     m_columns->resetSizes();
-    m_leftPanes->resetSizes();
     m_rightPanes->resetSizes();
     m_monitorPanes->resetSizes();
 }
@@ -213,21 +195,25 @@ void NoiseReductionPage::buildUi()
     root->setContentsMargins(0, 0, 0, 0);
     m_columns = new WorkspaceSplitter(Qt::Horizontal, QStringLiteral("workspaceColumns"), m_settingsStore, this);
     root->addWidget(m_columns);
-    m_leftPanes = new WorkspaceSplitter(Qt::Vertical, QStringLiteral("controlPanes"), m_settingsStore, m_columns);
-    m_leftPanes->setMinimumWidth(248);
+    auto *sidebar = new QWidget;
+    sidebar->setMinimumWidth(248);
+    auto *sidebarLayout = new QVBoxLayout(sidebar);
+    sidebarLayout->setContentsMargins(0, 0, 0, 0);
+    sidebarLayout->setSpacing(8);
     m_connectionSlot = new QWidget;
+    m_connectionSlot->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     auto *connectionLayout = new QVBoxLayout(m_connectionSlot);
     connectionLayout->setContentsMargins(0, 0, 0, 0);
-    m_leftPanes->addWidget(scrollablePanel(m_connectionSlot, 66));
+    sidebarLayout->addWidget(m_connectionSlot);
     m_monitorPanel = new MonitorOutputPanel;
-    m_leftPanes->addWidget(scrollablePanel(m_monitorPanel, 58));
+    sidebarLayout->addWidget(m_monitorPanel);
     m_controlTabs = new QTabWidget;
     m_controlTabs->setObjectName(QStringLiteral("functionTabs"));
     m_controlTabs->tabBar()->setObjectName(QStringLiteral("workspaceFunctionBar"));
     m_controlTabs->setUsesScrollButtons(true);
     m_controlTabs->setMinimumHeight(148);
-    m_leftPanes->addWidget(m_controlTabs);
-    m_columns->addWidget(m_leftPanes);
+    sidebarLayout->addWidget(m_controlTabs, 1);
+    m_columns->addWidget(sidebar);
 
     m_rightPanes = new WorkspaceSplitter(Qt::Vertical, QStringLiteral("displayPanes"), m_settingsStore, m_columns);
     m_videoView = new NoiseReductionVideoWidget(m_rightPanes);
@@ -249,15 +235,6 @@ void NoiseReductionPage::buildUi()
         const int sidebar = std::clamp(qRound(available * 0.30), 264, 388);
         return QList<int>{sidebar, std::max(1, available - sidebar)};
     });
-    m_leftPanes->initialize({tr("设备连接与监听输出的高度"), tr("监听输出与功能页的高度")}, [this] {
-        const int available = m_leftPanes->height() - 2 * m_leftPanes->handleWidth();
-        const int monitor = std::max(1, contentHeight(m_monitorPanel, m_leftPanes->width()));
-        const int connectionBudget = available - monitor - m_controlTabs->minimumHeight();
-        const int preferredConnection = contentHeight(m_connectionSlot, m_leftPanes->width());
-        const int connection = std::max(m_leftPanes->widget(0)->minimumHeight(),
-                                        std::min(preferredConnection, connectionBudget));
-        return QList<int>{connection, monitor, std::max(1, available - connection - monitor)};
-    });
     m_rightPanes->initialize({tr("视频与监听区域的高度")}, [this] {
         const int available = m_rightPanes->height() - m_rightPanes->handleWidth();
         const int spectrum = std::clamp(available / 4, 112, 200);
@@ -268,7 +245,6 @@ void NoiseReductionPage::buildUi()
         const int arrayWidth = std::clamp(qRound(available * 0.30), 128, 300);
         return QList<int>{std::max(1, available - arrayWidth), arrayWidth};
     });
-    m_connectionSlot->installEventFilter(this);
 
     m_sourcePage = new QWidget(m_controlTabs);
     new QVBoxLayout(m_sourcePage);
@@ -364,6 +340,7 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     connect(moveDown, &QPushButton::clicked, this, [moveNode] { moveNode(1); });
     m_nodeParameterStack = new QStackedWidget(panel);
     auto *suppression = new QWidget(m_nodeParameterStack);
+    suppression->setMaximumWidth(300);
     auto *coefficients = new QVBoxLayout(suppression);
     coefficients->setContentsMargins(0, 0, 0, 0);
     auto *coeffHeader = new QHBoxLayout;
@@ -592,7 +569,7 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     for (auto *combo : panel->findChildren<QComboBox *>()) {
         combo->installEventFilter(this);
     }
-    layout->addStretch();
+    layout->addStretch(1);
     scroll->setWidget(panel);
     return scroll;
 }
@@ -904,12 +881,9 @@ void NoiseReductionPage::setBandPassCutoffs(double low, double high)
 
 bool NoiseReductionPage::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == m_connectionSlot && event->type() == QEvent::LayoutRequest) {
-        m_leftPanes->refreshDefaultSizes();
-    } else if (watched == m_beamOutlineScale && event->type() == QEvent::Hide
-               && m_beamOutlineScale->isSliderDown()) {
+    if (watched == m_beamOutlineScale && event->type() == QEvent::Hide && m_beamOutlineScale->isSliderDown()) {
         m_beamOutlineScale->setSliderDown(false);
-    } else if (watched != m_connectionSlot && event->type() == QEvent::Wheel) {
+    } else if (event->type() == QEvent::Wheel) {
         event->ignore();
         return true;
     }

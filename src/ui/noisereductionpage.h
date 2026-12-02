@@ -90,7 +90,6 @@ private:
     quint64 m_streamGeneration = 0;
     QWidget *m_connectionSlot = nullptr;
     WorkspaceSplitter *m_columns = nullptr;
-    WorkspaceSplitter *m_leftPanes = nullptr;
     WorkspaceSplitter *m_rightPanes = nullptr;
     WorkspaceSplitter *m_monitorPanes = nullptr;
     MonitorOutputPanel *m_monitorPanel = nullptr;

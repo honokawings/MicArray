@@ -59,9 +59,12 @@ struct AudioAnalysisSettings {
 };
 
 struct LiveLocalizationSettings {
+    static constexpr QSize MinimumGridSize{16, 9};
+    static constexpr QSize MaximumGridSize{640, 360};
+
     bool enabled = true;
     QString locatorId = QStringLiteral("gcc-phat-tdoa");
-    QString displayMode = QStringLiteral("marker");
+    QString displayMode = QStringLiteral("heatmap");
     SpatialResolutionMode spatialResolutionMode =
         SpatialResolutionMode::RealtimeEnhanced;
     double heatmapOpacity = 0.45;
@@ -119,6 +122,7 @@ public:
     void saveAppearance(const AppearanceSettings &settings);
     void saveAudioAnalysis(const AudioAnalysisSettings &settings);
     void saveLiveLocalization(const LiveLocalizationSettings &settings);
+    void saveLiveLocalizationGrid(QSize grid);
     void saveNoiseReduction(const NoiseReductionSettings &settings);
     void saveMonitorGainDb(double gainDb);
     void saveRawMonitorChannel(int channel);

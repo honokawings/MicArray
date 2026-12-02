@@ -64,9 +64,9 @@ private:
     void restoreSettings();
     bool processingActive() const { return m_active && m_settings.enabled; }
     void updateProcessingState();
-    void applySpeed(int position);
+    void applyGridSize(QSize grid);
     void refreshSpeed();
-    void updateSpeedTiming();
+    void showGridSize(QSize grid);
     void persistSettings();
     void applyCameraToUi(const CameraViewSettings &camera);
     void updateCameraView(const CameraViewSettings &camera);
@@ -106,10 +106,7 @@ private:
     QWidget *m_calibrationPanel = nullptr;
     QCheckBox *m_enabledCheck = nullptr;
     QSlider *m_speedSlider = nullptr;
-    QLabel *m_speedName = nullptr;
-    QLabel *m_speedDetails = nullptr;
-    qint64 m_lastComputeMs = -1;
-    qint64 m_scheduledIntervalMs = 0;
+    QLabel *m_gridSizeLabel = nullptr;
     QComboBox *m_windowSizeCombo = nullptr;
     QDoubleSpinBox *m_soundSpeedSpin = nullptr;
     QDoubleSpinBox *m_smoothingSpin = nullptr;

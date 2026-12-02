@@ -83,7 +83,6 @@ void LiveLocalizationWorker::setActive(bool active)
 void LiveLocalizationWorker::setSpatialGrid(const SpatialResponseGrid &grid,
                                             quint64 generation)
 {
-    m_processingCostMs = 0;
     m_grid = grid;
     m_gridGeneration = generation;
     if (m_spatialProvider != nullptr) {
@@ -138,7 +137,7 @@ void LiveLocalizationWorker::pushAdjustedFrame(const QByteArray &payload,
     m_latestFrameTimestamp = timestamp;
     if (m_lastAnalysisTimestamp >= 0
         && timestamp - m_lastAnalysisTimestamp
-            < scheduledIntervalMs() * 1000) {
+            < m_settings.updateIntervalMs * 1000) {
         return;
     }
     m_lastAnalysisTimestamp = timestamp;
@@ -151,7 +150,7 @@ void LiveLocalizationWorker::captureStableDirection(quint64 requestId)
     if (m_directionHistory.size() < 5
         || m_latestFrameTimestamp < 0
         || m_latestFrameTimestamp - m_directionHistory.last().timestampMicroseconds
-            > std::max(CalibrationFreshnessMicroseconds, scheduledIntervalMs() * 1500)) {
+            > std::max<qint64>(CalibrationFreshnessMicroseconds, m_settings.updateIntervalMs * 1500)) {
         emit calibrationSampleReady(requestId, false, sample,
                                     QStringLiteral("有效定位样本不足，请保持声源稳定"));
         return;
@@ -221,13 +220,6 @@ void LiveLocalizationWorker::clearStreamState()
     discardIncompleteWindow();
     m_totalSamples = 0;
     m_lastAnalysisTimestamp = -1;
-    m_processingCostMs = 0;
-}
-
-qint64 LiveLocalizationWorker::scheduledIntervalMs() const
-{
-    // Leave time between passes for ingesting the next 48-channel window.
-    return std::max<qint64>(m_settings.updateIntervalMs, (m_processingCostMs * 5 + 3) / 4);
 }
 
 bool LiveLocalizationWorker::rebuildLocator()
@@ -292,14 +284,12 @@ void LiveLocalizationWorker::analyzeLatest(qint64 timestampMicroseconds)
     const QVector<SoundSourceDirection> directions = m_locator->locate(window);
     // The spatial scan and peak refinement below are part of the same pass.
     const auto publishResult = qScopeGuard([&] {
-        const qint64 cost = (elapsed.nsecsElapsed() + 999'999) / 1'000'000;
-        m_processingCostMs = std::max(cost, (3 * m_processingCostMs + cost) / 4);
         LiveLocalizationResult result;
         result.directions = directions;
         result.timestampMicroseconds = timestampMicroseconds;
-        result.elapsedMilliseconds = cost;
+        result.elapsedMilliseconds = (elapsed.nsecsElapsed() + 999'999) / 1'000'000;
         result.generation = m_gridGeneration;
-        result.scheduledIntervalMs = scheduledIntervalMs();
+        result.scheduledIntervalMs = m_settings.updateIntervalMs;
         emit localizationReady(result);
     });
     if (!directions.isEmpty()) {
@@ -309,7 +299,7 @@ void LiveLocalizationWorker::analyzeLatest(qint64 timestampMicroseconds)
         while (!m_directionHistory.isEmpty()
                && timestampMicroseconds
                        - m_directionHistory.first().timestampMicroseconds
-                   > std::max<qint64>(1'000'000, scheduledIntervalMs() * 5000)) {
+                   > std::max(1'000'000, m_settings.updateIntervalMs * 5000)) {
             m_directionHistory.removeFirst();
         }
     } else {

@@ -13,6 +13,7 @@
 #include "ui/noisereductionvideowidget.h"
 #include "ui/powerspectrumwidget.h"
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QBuffer>
 #include <QCheckBox>
@@ -65,6 +66,7 @@ private slots:
     void recordsFromDeviceAndReprocessesTheSavedFile();
     void validatesAddressesAndRecoversFromRefusedConnection();
     void offlineTransportSurvivesTabSwitchesAndFileErrors();
+    void sourcePopupShowsAllChoices();
     void videoDoubleClickRequestsFullScreen();
     void videoPreviewReportsActualVideoRectangle();
     void liveLocalizationViewAcceptsOnlyVideoClicks();
@@ -198,12 +200,10 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
         window.show();
         QCoreApplication::processEvents();
         auto *columns = window.findChild<QSplitter *>(QStringLiteral("workspaceColumns"));
-        auto *left = window.findChild<QSplitter *>(QStringLiteral("controlPanes"));
         auto *right = window.findChild<QSplitter *>(QStringLiteral("displayPanes"));
         auto *monitor = window.findChild<QSplitter *>(QStringLiteral("monitorPanes"));
-        QVERIFY(columns && left && right && monitor);
+        QVERIFY(columns && right && monitor);
         QCOMPARE(columns->count(), 2);
-        QCOMPARE(left->count(), 3);
         QCOMPARE(right->count(), 2);
         QCOMPARE(monitor->count(), 2);
         QCOMPARE(monitor->orientation(), Qt::Horizontal);
@@ -218,17 +218,12 @@ void DashboardTest::adjustablePanelsSupportDragKeyboardRestoreAndRestart()
         QTRY_VERIFY(columns->sizes().first() >= oldWidth + 60);
         draggedWidths = columns->sizes();
 
-        const QList<int> initial = left->sizes();
-        QTest::keyClick(left->handle(1), Qt::Key_Down, Qt::ShiftModifier);
-        QVERIFY(left->sizes()[0] > initial[0]);
-        QTest::keyClick(left->handle(2), Qt::Key_Down);
-        QVERIFY(left->sizes()[2] < initial[2]);
-        QTest::mouseDClick(left->handle(2), Qt::LeftButton);
-        QCOMPARE(left->sizes(), initial);
-        QCOMPARE(columns->sizes(), draggedWidths);
         const int videoHeight = right->sizes().first();
         QTest::keyClick(right->handle(1), Qt::Key_Up, Qt::ShiftModifier);
         QVERIFY(right->sizes().first() < videoHeight);
+        QTest::mouseDClick(right->handle(1), Qt::LeftButton);
+        QCOMPARE(right->sizes().first(), videoHeight);
+        QTest::keyClick(right->handle(1), Qt::Key_Up, Qt::ShiftModifier);
         changedHeights = right->sizes();
         const int initialArrayWidth = monitor->sizes().last();
         QTest::keyClick(monitor->handle(1), Qt::Key_Left, Qt::ShiftModifier);
@@ -278,9 +273,6 @@ void DashboardTest::monitorControlsShareOnePanelInBothModes()
     auto *value = panel->findChild<QLabel *>(QStringLiteral("monitorGainValue"));
     auto *buffer = panel->findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
     QVERIFY(source && enabled && gain && value && buffer);
-    auto *scroll = qobject_cast<QScrollArea *>(panel->parentWidget()->parentWidget());
-    QVERIFY(scroll && scroll->widget() == panel);
-    auto *viewport = scroll->viewport();
     QVERIFY(!panel->findChild<QToolButton *>(QStringLiteral("monitorParametersButton")));
     QCOMPARE(window.size(), QSize(820, 520));
     const auto bounds = [&window](QWidget *widget) {
@@ -288,26 +280,53 @@ void DashboardTest::monitorControlsShareOnePanelInBothModes()
     };
     QVERIFY(bounds(panel).top() > bounds(workspace->connectionSlot()).bottom());
     QVERIFY(bounds(panel).right() < bounds(spectrum).left());
+    const int standardHeight = panel->height();
+    const int connectionHeight = workspace->connectionSlot()->height();
     for (bool developer : {false, true, false}) {
         workspace->setDeveloperMode(developer);
         QCoreApplication::processEvents();
         QCOMPARE(buffer->isVisible(), developer);
-        QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(), 0);
+        if (developer) {
+            QTRY_VERIFY(panel->height() > standardHeight);
+        } else {
+            QTRY_COMPARE(panel->height(), standardHeight);
+        }
         QList<QWidget *> controls{source, enabled, gain, value};
         if (developer) {
             controls.append(buffer);
         }
         for (QWidget *control : controls) {
             QVERIFY(control->isVisible());
-            QTRY_VERIFY2(viewport->rect().contains(QRect(control->mapTo(viewport, QPoint()), control->size())),
-                         qPrintable(control->objectName()));
+            QVERIFY2(bounds(panel).contains(bounds(control)), qPrintable(control->objectName()));
         }
         const QRect sourceRect = bounds(source);
         const QRect gainRect = bounds(gain);
-        QVERIFY(gainRect.center().y() >= sourceRect.top() && gainRect.center().y() <= sourceRect.bottom());
-        QVERIFY(!sourceRect.intersects(gainRect) && !gainRect.intersects(bounds(value)));
+        QVERIFY(sourceRect.bottom() < bounds(value).top());
+        QVERIFY(bounds(value).bottom() < gainRect.top());
+        QCOMPARE(sourceRect.left(), gainRect.left());
+        QCOMPARE(sourceRect.right(), gainRect.right());
         QVERIFY(gain->width() > gain->style()->pixelMetric(QStyle::PM_SliderLength, nullptr, gain));
+        const int monitorHeight = panel->height();
+        const int tabHeight = workspace->functionTabs()->height();
+        window.resize(1080, 820);
+        QCoreApplication::processEvents();
+        QCOMPARE(panel->height(), monitorHeight);
+        QCOMPARE(workspace->connectionSlot()->height(), connectionHeight);
+        QVERIFY(workspace->functionTabs()->height() > tabHeight);
+        window.resize(820, 520);
+        QCoreApplication::processEvents();
+        QCOMPARE(panel->height(), monitorHeight);
+        QCOMPARE(workspace->connectionSlot()->height(), connectionHeight);
     }
+    auto *host = window.findChild<QComboBox *>(QStringLiteral("deviceHost"));
+    auto *feedback = window.findChild<QLabel *>(QStringLiteral("connectionFeedback"));
+    const QString validHost = host->currentText();
+    host->setEditText(QStringLiteral("invalid:port"));
+    QTRY_VERIFY(workspace->connectionSlot()->height() > connectionHeight);
+    QVERIFY(feedback->isVisible() && bounds(workspace->connectionSlot()).contains(bounds(feedback)));
+    QVERIFY(feedback->height() >= feedback->heightForWidth(feedback->width()));
+    host->setEditText(validHost);
+    QTRY_COMPARE(workspace->connectionSlot()->height(), connectionHeight);
 }
 
 void DashboardTest::monitorGainPreviewsDragAndPersistsCompletedEdits()
@@ -641,6 +660,40 @@ void DashboardTest::offlineTransportSurvivesTabSwitchesAndFileErrors()
     QTRY_COMPARE(video->frame().width(), 160);
     source->setCurrentIndex(0);
     QVERIFY(!timeline->isVisible() && video->frame().isNull());
+}
+
+void DashboardTest::sourcePopupShowsAllChoices()
+{
+    MainWindow window;
+    window.resize(820, 520);
+    window.move(8, 8);
+    window.show();
+    auto *tabs = window.findChild<QTabWidget *>(QStringLiteral("functionTabs"));
+    auto *source = window.findChild<QComboBox *>(QStringLiteral("sourceCombo"));
+    auto *theme = window.findChild<QAction *>(QStringLiteral("darkModeAction"));
+    QVERIFY(tabs && source && theme);
+    tabs->setCurrentIndex(0);
+    for (bool dark : {false, true}) {
+        if (theme->isChecked() != dark) {
+            theme->trigger();
+        }
+        for (int selected : {0, 1}) {
+            source->setCurrentIndex(selected);
+            QTest::mouseClick(source, Qt::LeftButton);
+            auto *view = source->view();
+            QVERIFY(QTest::qWaitForWindowExposed(view->window()));
+            for (int row = 0; row < source->count(); ++row) {
+                const QRect item = view->visualRect(source->model()->index(row, 0));
+                QVERIFY(item.height() >= source->fontMetrics().height());
+                QVERIFY(view->viewport()->rect().contains(item));
+            }
+            const int other = 1 - selected;
+            QTest::keyClick(view, selected == 0 ? Qt::Key_Down : Qt::Key_Up);
+            QTest::keyClick(view, Qt::Key_Return);
+            QTRY_COMPARE(source->currentIndex(), other);
+            QTRY_VERIFY(!view->isVisible());
+        }
+    }
 }
 
 void DashboardTest::videoDoubleClickRequestsFullScreen()
