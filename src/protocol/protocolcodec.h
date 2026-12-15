@@ -29,6 +29,9 @@ struct HostFrame {
     QByteArray rawFrame;
     QByteArray postTailPreview;
     bool postTailPreviewComplete = false;
+    // Optional session audio only, never part of the 48-channel device payload.
+    // One synchronous B3 block, mono PCM16LE at the array sample rate.
+    QByteArray recordedReference;
 };
 
 enum class ParseErrorCode {

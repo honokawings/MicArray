@@ -68,6 +68,8 @@ public:
     void close();
     bool isPlaying() const { return m_playing; }
     bool isPaused() const { return m_paused; }
+    bool hasRecordedReference() const;
+    bool isSimulatedReference() const;
     qint64 durationMs() const;
     qint64 positionMs() const;
     void setAudioReadyCheck(std::function<bool()> ready);

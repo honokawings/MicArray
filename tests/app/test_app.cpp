@@ -52,9 +52,11 @@ private slots:
     void invalidLiveLocalizationFieldsFallBackIndependently();
     void invalidHeatmapFocusFallsBackIndependently();
     void usesNoiseReductionProcessingDefaults();
+    void persistsVoiceBalanceAndRejectsInvalidPercentages();
     void retainsExplicitMonitorSourceFromExistingSettings();
     void persistsNoiseReductionInputSettings();
     void persistsNoiseReductionSettings();
+    void migratesExplicitReferenceDeviceOnly();
     void persistsBeamOutlineScaleIndependently();
     void persistsOriginalMonitorChannel();
     void migratesLegacyNoiseDirectionCodesToContinuousAngles();
@@ -848,6 +850,8 @@ void AppTest::persistsNoiseReductionSettings()
     expected.dualB2SuppressionCoefficient = 6.75;
     expected.monitorEnabled = false;
     expected.monitorBufferMilliseconds = 400;
+    expected.externalReferenceDeviceName = QStringLiteral("Receiver");
+    expected.externalReferenceDeviceId = QByteArray::fromHex("A00100FF");
     expected.monitorSource = NoiseSignalSource::SuppressionB1;
     expected.monitorGainDb = 6.5;
     expected.firstPlotSource = NoiseSignalSource::FirstElement;
@@ -897,6 +901,30 @@ void AppTest::persistsNoiseReductionSettings()
         settings.saveNoiseReduction(expected);
     }
     QCOMPARE(AppSettings(path).noiseReduction(), expected);
+}
+
+void AppTest::migratesExplicitReferenceDeviceOnly()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("devices.ini"));
+    const QByteArray original("previous-id");
+    QSettings legacy(path, QSettings::IniFormat);
+    const auto legacyId = QStringLiteral("noiseReduction/referenceInputDeviceId");
+    const auto name = QStringLiteral("noiseReduction/externalReferenceDeviceName");
+    legacy.setValue(legacyId, QByteArray());
+    legacy.sync();
+    QVERIFY(AppSettings(path).noiseReduction().externalReferenceDeviceId.isEmpty());
+    legacy.setValue(legacyId, original);
+    legacy.sync();
+    QCOMPARE(AppSettings(path).noiseReduction().externalReferenceDeviceId, original);
+    legacy.setValue(name, QStringLiteral("Newer selection"));
+    legacy.sync();
+    QVERIFY(AppSettings(path).noiseReduction().externalReferenceDeviceId.isEmpty());
+    AppSettings(path).saveExternalReferenceDeviceId("another-id");
+    QCOMPARE(AppSettings(path).noiseReduction().externalReferenceDeviceId, QByteArray("another-id"));
+    AppSettings(path).saveNoiseReduction(NoiseReductionSettings{});
+    QVERIFY(AppSettings(path).noiseReduction().externalReferenceDeviceId.isEmpty());
 }
 
 void AppTest::persistsBeamOutlineScaleIndependently()
@@ -997,6 +1025,37 @@ void AppTest::usesNoiseReductionProcessingDefaults()
     QCOMPARE(actual.mapping.elevationMaximumDegrees, 90.0);
     QCOMPARE(actual.camera.horizontalFovDegrees, 180.0);
     QCOMPARE(actual.camera.verticalFovDegrees, 180.0);
+}
+
+void AppTest::persistsVoiceBalanceAndRejectsInvalidPercentages()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("tone.ini"));
+    AppSettings store(path);
+    QVERIFY(!store.hasSavedMonitorSource());
+    auto settings = store.noiseReduction();
+    QCOMPARE(settings.trebleSofteningPercent, 100);
+    QCOMPARE(settings.vowelRecoveryPercent, 100);
+    settings.trebleSofteningPercent = 0;
+    settings.vowelRecoveryPercent = 37;
+    store.saveNoiseReduction(settings);
+    QVERIFY(store.hasSavedMonitorSource());
+    const auto restored = AppSettings(path).noiseReduction();
+    QCOMPARE(restored.trebleSofteningPercent, 0);
+    QCOMPARE(restored.vowelRecoveryPercent, 37);
+
+    QSettings raw(path, QSettings::IniFormat);
+    raw.setValue(QStringLiteral("noiseReduction/trebleSofteningPercent"), QStringLiteral("oops"));
+    raw.setValue(QStringLiteral("noiseReduction/vowelRecoveryPercent"), -1);
+    raw.sync();
+    QCOMPARE(store.noiseReduction().trebleSofteningPercent, 100);
+    QCOMPARE(store.noiseReduction().vowelRecoveryPercent, 100);
+    settings.trebleSofteningPercent = 101;
+    settings.vowelRecoveryPercent = 0;
+    store.saveNoiseReduction(settings);
+    QCOMPARE(store.noiseReduction().trebleSofteningPercent, 100);
+    QCOMPARE(store.noiseReduction().vowelRecoveryPercent, 0);
 }
 
 void AppTest::retainsExplicitMonitorSourceFromExistingSettings()

@@ -516,6 +516,8 @@ NoiseReductionSettings sanitizeNoiseReductionSettings(
     if (!validNoiseSource(value.secondPlotSource)) {
         value.secondPlotSource = defaults.secondPlotSource;
     }
+    value.trebleSofteningPercent = sanitizedVoiceBalancePercent(value.trebleSofteningPercent);
+    value.vowelRecoveryPercent = sanitizedVoiceBalancePercent(value.vowelRecoveryPercent);
     value.monitorGainDb = sanitizedGainDb(value.monitorGainDb);
     value.externalReferenceGainDb = sanitizedGainDb(value.externalReferenceGainDb);
     value.beamOutlineScalePercent = sanitizedBeamOutlineScalePercent(value.beamOutlineScalePercent);
@@ -1109,6 +1111,11 @@ LiveLocalizationSettings AppSettings::liveLocalization() const
     return sanitizeLiveLocalizationSettings(value);
 }
 
+bool AppSettings::hasSavedMonitorSource() const
+{
+    return m_settings->contains(QStringLiteral("noiseReduction/monitorSource"));
+}
+
 bool AppSettings::hasSavedNoiseDirections() const
 {
     for (const auto &target : {QStringLiteral("enhancedA"), QStringLiteral("suppressionB1"),
@@ -1127,6 +1134,12 @@ NoiseReductionSettings AppSettings::noiseReduction() const
     const NoiseReductionSettings defaults;
     NoiseReductionSettings value;
     const QString group = QStringLiteral("noiseReduction/");
+    value.spatialSpeechProfilePath =
+        m_settings->value(group + QStringLiteral("spatialSpeechProfilePath")).toString();
+    readIntegerSetting(m_settings->value(group + QStringLiteral("trebleSofteningPercent")),
+                       &value.trebleSofteningPercent);
+    readIntegerSetting(m_settings->value(group + QStringLiteral("vowelRecoveryPercent")),
+                       &value.vowelRecoveryPercent);
     value.enabled =
         m_settings->value(group + QStringLiteral("enabled"), defaults.enabled)
             .toBool();
@@ -1238,6 +1251,13 @@ NoiseReductionSettings AppSettings::noiseReduction() const
     const QVariant external = m_settings->value(group + QStringLiteral("externalReferenceEnabled"), false);
     value.externalReferenceEnabled = external.toString() == QStringLiteral("true") || external.toString() == QStringLiteral("1");
     value.externalReferenceDeviceName = m_settings->value(group + QStringLiteral("externalReferenceDeviceName")).toString();
+    // The older receiver selector stored an empty ID for automatic mode. A
+    // nonempty ID was an explicit choice. A newer named selection takes priority.
+    const QString idKey = group + QStringLiteral("externalReferenceDeviceId");
+    value.externalReferenceDeviceId = m_settings->value(idKey).toByteArray();
+    if (!m_settings->contains(idKey) && value.externalReferenceDeviceName.isEmpty()) {
+        value.externalReferenceDeviceId = m_settings->value(group + QStringLiteral("referenceInputDeviceId")).toByteArray();
+    }
     readDouble(QStringLiteral("singleSuppressionCoefficient"),
                defaults.singleSuppressionCoefficient,
                &value.singleSuppressionCoefficient);
@@ -1603,9 +1623,24 @@ void AppSettings::saveMonitorGainDb(double gainDb)
     m_settings->setValue(QStringLiteral("noiseReduction/monitorGainDb"), sanitizedGainDb(gainDb));
 }
 
+double AppSettings::spatialSpeechMonitorGainDb() const
+{
+    return sanitizedGainDb(m_settings->value(QStringLiteral("noiseReduction/spatialSpeechMonitorGainDb")).toDouble());
+}
+
+void AppSettings::saveSpatialSpeechMonitorGainDb(double gainDb)
+{
+    m_settings->setValue(QStringLiteral("noiseReduction/spatialSpeechMonitorGainDb"), sanitizedGainDb(gainDb));
+}
+
 void AppSettings::saveExternalReferenceGainDb(double gainDb)
 {
     m_settings->setValue(QStringLiteral("noiseReduction/externalReferenceGainDb"), sanitizedGainDb(gainDb));
+}
+
+void AppSettings::saveExternalReferenceDeviceId(const QByteArray &id)
+{
+    m_settings->setValue(QStringLiteral("noiseReduction/externalReferenceDeviceId"), id);
 }
 
 void AppSettings::saveRawMonitorChannel(int channel)
@@ -1626,6 +1661,10 @@ void AppSettings::saveNoiseReduction(
     const NoiseReductionSettings value =
         sanitizeNoiseReductionSettings(settingsValue);
     const QString group = QStringLiteral("noiseReduction/");
+    m_settings->setValue(group + QStringLiteral("spatialSpeechProfilePath"),
+                         value.spatialSpeechProfilePath);
+    m_settings->setValue(group + QStringLiteral("trebleSofteningPercent"), value.trebleSofteningPercent);
+    m_settings->setValue(group + QStringLiteral("vowelRecoveryPercent"), value.vowelRecoveryPercent);
     m_settings->setValue(group + QStringLiteral("enabled"), value.enabled);
     m_settings->setValue(group + QStringLiteral("inputMode"),
                          noiseInputModeKey(value.inputMode));
@@ -1651,6 +1690,7 @@ void AppSettings::saveNoiseReduction(
     saveMonitorGainDb(value.monitorGainDb);
     m_settings->setValue(group + QStringLiteral("externalReferenceEnabled"), value.externalReferenceEnabled);
     m_settings->setValue(group + QStringLiteral("externalReferenceDeviceName"), value.externalReferenceDeviceName);
+    saveExternalReferenceDeviceId(value.externalReferenceDeviceId);
     saveExternalReferenceGainDb(value.externalReferenceGainDb);
     saveRawMonitorChannel(value.rawMonitorChannel);
     m_settings->setValue(group + QStringLiteral("firstPlotSource"),

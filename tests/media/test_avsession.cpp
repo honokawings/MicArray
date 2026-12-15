@@ -4,6 +4,7 @@
 #include <QBuffer>
 #include <QFile>
 #include <QImage>
+#include <QRandomGenerator>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtEndian>
@@ -60,6 +61,9 @@ class AvSessionTest : public QObject
 
 private slots:
     void roundTripPreservesRaw48AndOrdersBothTracks();
+    void acceptsRawV2HeaderWithMatchingIndex();
+    void embeddedReferencePreservesRawCompressedAndMissingBlocks();
+    void embeddedReferenceRejectsInvalidDataAndHeaderMismatch();
     void incompleteRecordingPreservesDestination();
     void pauseResumeAndReplay();
     void damagedIndexAndPayloadAreReported();
@@ -86,6 +90,8 @@ void AvSessionTest::roundTripPreservesRaw48AndOrdersBothTracks()
 
     AvSessionPlayer player;
     QVERIFY2(player.open(path, &error), qPrintable(error));
+    QVERIFY(!player.hasRecordedReference());
+    QVERIFY(!player.isSimulatedReference());
     QCOMPARE(player.durationMs(), 17);
     QList<HostFrame> played;
     connect(&player, &AvSessionPlayer::frameReady, this,
@@ -128,6 +134,132 @@ void AvSessionTest::incompleteRecordingPreservesDestination()
     QVERIFY(error.contains(QStringLiteral("JPEG")));
     QVERIFY(previous.open(QIODevice::ReadOnly));
     QCOMPARE(previous.readAll(), "previous");
+}
+
+void AvSessionTest::acceptsRawV2HeaderWithMatchingIndex()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("v2.mav"));
+    const HostFrame input = audio(5000);
+    QString error;
+    QVERIFY2(record(path, {video(0), input}, &error), qPrintable(error));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QVERIFY(file.seek(7));
+    QCOMPARE(file.write("2", 1), 1);
+    file.close();
+
+    AvSessionPlayer player;
+    QVERIFY2(player.open(path, &error), qPrintable(error));
+    QVERIFY(!player.hasRecordedReference());
+    QVERIFY(!player.isSimulatedReference());
+    QList<HostFrame> played;
+    connect(&player, &AvSessionPlayer::frameReady, this,
+            [&](const HostFrame &frame) { played.append(frame); });
+    QSignalSpy done(&player, &AvSessionPlayer::finished);
+    player.play();
+    QTRY_COMPARE(done.size(), 1);
+    QCOMPARE(played.size(), 2);
+    QCOMPARE(played.last().payload, input.payload);
+}
+
+void AvSessionTest::embeddedReferencePreservesRawCompressedAndMissingBlocks()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("with-reference.mav");
+    HostFrame compressed = audio(5000), raw = audio(15000);
+    compressed.recordedReference.fill('\x27', 400);
+    raw.recordedReference.fill('\x52', 400);
+    QRandomGenerator random(87);
+    for (int i = 0; i < raw.payload.size(); i += 4) {
+        qToLittleEndian(random.generate(), raw.payload.data() + i);
+    }
+    const QList<HostFrame> expected{video(0), compressed, audio(10000), raw};
+    QString error;
+    QVERIFY2(record(path, {raw, expected[0], expected[2], compressed}, &error), qPrintable(error));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.read(8), QByteArray("MAVRAW03"));
+    QVERIFY(file.seek(file.size() - 56 - 4 * 24));
+    const auto index = file.read(4 * 24);
+    QCOMPARE(index.size(), 4 * 24);
+    QCOMPARE(qFromLittleEndian<quint16>(index.constData() + 24 + 20), 4);
+    QCOMPARE(qFromLittleEndian<quint16>(index.constData() + 3 * 24 + 20), 5);
+    file.close();
+
+    AvSessionPlayer player;
+    QVERIFY2(player.open(path, &error), qPrintable(error));
+    QVERIFY(player.hasRecordedReference());
+    QVERIFY(!player.isSimulatedReference());
+    QList<HostFrame> played;
+    connect(&player, &AvSessionPlayer::frameReady, this, [&](const HostFrame &frame) { played.append(frame); });
+    QSignalSpy done(&player, &AvSessionPlayer::finished);
+    player.play();
+    QTRY_COMPARE(done.size(), 1);
+    QCOMPARE(played.size(), expected.size());
+    for (int i = 0; i < played.size(); ++i) {
+        QCOMPARE(played[i].timestampMicros, expected[i].timestampMicros);
+        QCOMPARE(played[i].payload, expected[i].payload);
+        QCOMPARE(played[i].payloadLength, expected[i].payload.size());
+        QCOMPARE(played[i].recordedReference, expected[i].recordedReference);
+    }
+    played.clear();
+    player.seek(15);
+    player.resume();
+    QTRY_COMPARE(done.size(), 2);
+    QCOMPARE(played.size(), 2);
+    QCOMPARE(played.front().type, FrameType::Video);
+    QVERIFY(played.front().recordedReference.isEmpty());
+    QCOMPARE(played.last().recordedReference, raw.recordedReference);
+    player.close();
+    QVERIFY(!player.hasRecordedReference());
+
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QCOMPARE(file.write("MAVSIM03", 8), 8);
+    file.close();
+    QSignalSpy opened(&player, &AvSessionPlayer::opened);
+    player.openAsync(path);
+    QTRY_COMPARE(opened.size(), 1);
+    QVERIFY(opened.first().at(1).toString().isEmpty());
+    QVERIFY(player.hasRecordedReference());
+    QVERIFY(player.isSimulatedReference());
+    player.close();
+    QVERIFY(!player.isSimulatedReference());
+}
+
+void AvSessionTest::embeddedReferenceRejectsInvalidDataAndHeaderMismatch()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("invalid-reference.mav");
+    QString error;
+    HostFrame first = audio(0), image = video(5000);
+    first.recordedReference.fill('a', 399);
+    QVERIFY(!record(path, {first, image}, &error));
+    QVERIFY(error.contains("B3"));
+    first.recordedReference.append('b');
+    image.recordedReference = first.recordedReference;
+    QVERIFY(!record(path, {first, image}, &error));
+    QVERIFY(error.contains("B3"));
+    image.recordedReference.clear();
+    QVERIFY2(record(path, {image, first}, &error), qPrintable(error));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QCOMPARE(file.write("MAVRAW02", 8), 8);
+    file.close();
+    AvSessionPlayer player;
+    QVERIFY(!player.open(path, &error));
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QCOMPARE(file.write("MAVRAW03", 8), 8);
+    // Flip only the final reference byte before the two timestamp index entries.
+    QVERIFY(file.seek(file.size() - 56 - 2 * 24 - 1));
+    QCOMPARE(file.write("a", 1), 1);
+    file.close();
+    QVERIFY2(player.open(path, &error), qPrintable(error));
+    QSignalSpy failure(&player, &AvSessionPlayer::failed);
+    QSignalSpy played(&player, &AvSessionPlayer::frameReady);
+    player.play();
+    QTRY_COMPARE(failure.size(), 1);
+    QCOMPARE(played.size(), 0);
 }
 
 void AvSessionTest::pauseResumeAndReplay()

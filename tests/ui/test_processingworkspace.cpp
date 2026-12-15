@@ -1,21 +1,20 @@
 #include "analysis/directionprojection.h"
 #include "app/appsettings.h"
 #include "media/audioframedecoder.h"
-#include "media/bandpassfilter.h"
+#include "media/externalreferenceinput.h"
 #include "ui/arraylevelwidget.h"
 #include "ui/coefficientpad.h"
 #include "ui/livelocalizationpage.h"
 #include "ui/noisereductionpage.h"
 #include "ui/noisereductionvideowidget.h"
 #include "ui/powerspectrumwidget.h"
-#include "ui/processingnodelistwidget.h"
 #include "ui/uitheme.h"
 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
-#include <QGroupBox>
 #include <QHash>
+#include <QLabel>
 #include <QLayout>
 #include <QPushButton>
 #include <QScrollArea>
@@ -23,6 +22,7 @@
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSlider>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStyleOptionSlider>
 #include <QTabWidget>
@@ -68,17 +68,15 @@ private slots:
         auto *tabs = workspace.functionTabs();
         auto *loc = workspace.findChild<LiveLocalizationPage *>();
         auto *advanced = workspace.findChild<QTabWidget *>(QStringLiteral("localizationDeveloperTabs"));
-        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
+        auto *voice = workspace.findChild<QSlider *>(QStringLiteral("vowelRecoverySlider"));
         auto *enabled = workspace.findChild<QCheckBox *>(QStringLiteral("liveLocalizationEnabledCheck"));
         auto *speed = workspace.findChild<QLabel *>(QStringLiteral("localizationGridValue"));
-        QVERIFY(tabs && loc && advanced && list && enabled && speed);
+        QVERIFY(tabs && loc && advanced && voice && enabled && speed);
         for (int index : {1, 2}) {
             tabs->setCurrentIndex(index);
-            for (int inner = 0; inner < (index == 2 ? advanced->count() : list->count()); ++inner) {
+            for (int inner = 0; inner < (index == 2 ? advanced->count() : 1); ++inner) {
                 if (index == 2) {
                     advanced->setCurrentIndex(inner);
-                } else {
-                    list->setCurrentRow(inner);
                 }
                 auto *panel = qobject_cast<QScrollArea *>(index == 2 ? advanced->currentWidget() : tabs->currentWidget());
                 QVERIFY(panel);
@@ -92,20 +90,11 @@ private slots:
                 QVERIFY2(panel->horizontalScrollBar()->maximum() == 0,
                          qPrintable(QStringLiteral("tab %1/%2 overflows horizontally by %3 px")
                                     .arg(index).arg(inner).arg(panel->horizontalScrollBar()->maximum())));
-                if (index == 1 && inner == 3) {
-                    QVERIFY(panel->verticalScrollBar()->maximum() > 0);
-                }
-                if (index == 1 && inner > 0) {
-                    const auto groups = panel->findChildren<QGroupBox *>();
-                    const auto selected = std::find_if(groups.cbegin(), groups.cend(), [](QGroupBox *group) {
-                        return group->isVisible();
-                    });
-                    QVERIFY(selected != groups.cend());
-                    auto *group = *selected;
-                    const auto lastField = group->layout()->itemAt(group->layout()->count() - 1)->widget();
-                    const int trailingSpace = group->contentsRect().bottom() - lastField->geometry().bottom();
-                    QVERIFY2(trailingSpace <= group->layout()->contentsMargins().bottom() + 1,
-                             qPrintable(QStringLiteral("node %1 has %2 extra pixels below its fields").arg(inner).arg(trailingSpace)));
+                if (index == 1) {
+                    QVERIFY(voice->isVisible());
+                    panel->ensureWidgetVisible(voice, 0, 0);
+                    const QRect area(voice->mapTo(panel->viewport(), QPoint()), voice->size());
+                    QVERIFY(panel->viewport()->rect().contains(area));
                 }
             }
         }
@@ -320,6 +309,51 @@ private slots:
         QVERIFY(marked.copy(numberArea) != plain.copy(numberArea));
     }
 
+    void liveSideDragPreviewsLatestPointAndRestoresOnCancel_data()
+    {
+        QTest::addColumn<bool>("developer");
+        QTest::newRow("operator") << false;
+        QTest::newRow("developer") << true;
+    }
+
+    void liveSideDragPreviewsLatestPointAndRestoresOnCancel()
+    {
+        QFETCH(bool, developer);
+        NoiseReductionPage page(nullptr);
+        page.setDeveloperMode(developer);
+        auto *view = page.findChild<NoiseReductionVideoWidget *>();
+        QVERIFY(view);
+        QCOMPARE(page.currentSettings().spatialSpeechProfilePath, SpatialSpeechProfile::clarityKey());
+        const auto initial = page.currentSettings();
+        QSignalSpy configured(&page, &NoiseReductionPage::configureWorkerRequested);
+        for (auto side : {NoiseDirectionSelection::SuppressionB1, NoiseDirectionSelection::SuppressionB2}) {
+            configured.clear();
+            emit view->directionDragged(side, {.23, .67});
+            emit view->directionDragged(side, {.71, .45});
+            QTRY_VERIFY(!configured.isEmpty());
+            const auto preview = configured.last().at(0).value<NoiseReductionSettings>();
+            const auto direction = view->unprojectVideoPointForCurrentMode({.71, .45});
+            const auto point = side == NoiseDirectionSelection::SuppressionB1 ? preview.suppressionB1 : preview.suppressionB2;
+            QCOMPARE(point.azimuthDegrees, direction.azimuthDegrees);
+            QCOMPARE(point.elevationDegrees, direction.elevationDegrees);
+            QCOMPARE(preview.enhancedA, initial.enhancedA);
+            QCOMPARE(page.currentSettings().suppressionB1, initial.suppressionB1);
+            QCOMPARE(page.currentSettings().suppressionB2, initial.suppressionB2);
+            emit view->directionDragged(side, {.25, .5});
+            emit view->directionDragCanceled();
+            QTest::qWait(90);
+            const auto restored = configured.last().at(0).value<NoiseReductionSettings>();
+            QCOMPARE(restored.suppressionB1, initial.suppressionB1);
+            QCOMPARE(restored.suppressionB2, initial.suppressionB2);
+        }
+        emit view->directionDragged(NoiseDirectionSelection::SuppressionB1, {.7,.3});
+        emit view->directionDragFinished(NoiseDirectionSelection::SuppressionB1, {.35,.54});
+        const auto committed = page.currentSettings().suppressionB1;
+        QTest::qWait(90);
+        QCOMPARE(configured.last().at(0).value<NoiseReductionSettings>().suppressionB1, committed);
+        QVERIFY(committed != initial.suppressionB1);
+    }
+
     void interruptedMarkerDragRestoresSavedDirection()
     {
         NoiseReductionPage workspace(nullptr);
@@ -335,12 +369,18 @@ private slots:
         QSignalSpy configured(&workspace, &NoiseReductionPage::configureWorkerRequested);
         QSignalSpy finished(view, &NoiseReductionVideoWidget::directionDragFinished);
         const QPoint center = view->videoRect().center().toPoint();
+        QSignalSpy moved(view, &NoiseReductionVideoWidget::directionDragged);
         for (bool pressEscape : {true, false}) {
+            moved.clear();
+            configured.clear();
             view->setFocus();
             QTest::mousePress(view, Qt::LeftButton, {}, center);
             QTest::mouseMove(view, center + QPoint(48, 10));
-            QVERIFY(!configured.isEmpty());
-            QVERIFY(configured.last().at(0).value<NoiseReductionSettings>().enhancedA != original);
+            QVERIFY(!moved.isEmpty());
+            QCOMPARE(moved.last().at(0).value<NoiseDirectionSelection>(), NoiseDirectionSelection::EnhancedA);
+            // A is a visual preview until release. Moving it must not reset the speech filter.
+            QVERIFY(configured.isEmpty());
+            QCOMPARE(workspace.currentSettings().enhancedA, original);
             if (pressEscape) {
                 QTest::keyClick(view, Qt::Key_Escape);
             } else {
@@ -348,9 +388,14 @@ private slots:
             }
             QTest::mouseRelease(view, Qt::LeftButton, {}, center + QPoint(48, 10));
             QVERIFY2(finished.isEmpty(), pressEscape ? "Escape committed the drag" : "Focus loss committed the drag");
+            QVERIFY(!configured.isEmpty());
             QCOMPARE(configured.last().at(0).value<NoiseReductionSettings>().enhancedA, original);
             QCOMPARE(workspace.currentSettings().enhancedA, original);
         }
+        // Closing while still dragging must not call back into a partially destroyed page.
+        view->setFocus();
+        QTest::mousePress(view, Qt::LeftButton, {}, center);
+        QTest::mouseMove(view, center + QPoint(48, 10));
     }
 
     void markerSelectionKeepsDirectionAndDragPreservesGrabOffset()
@@ -489,11 +534,15 @@ private slots:
         const auto original = workspace.currentSettings().enhancedA;
         QSignalSpy configured(&workspace, &NoiseReductionPage::configureWorkerRequested);
         const QPoint center = view->videoRect().center().toPoint();
+        QSignalSpy moved(view, &NoiseReductionVideoWidget::directionDragged);
+        QSignalSpy canceled(view, &NoiseReductionVideoWidget::directionDragCanceled);
         QTest::mousePress(view, Qt::LeftButton, {}, center);
         QTest::mouseMove(view, center + QPoint(48, 10));
-        QVERIFY(!configured.isEmpty());
-        QVERIFY(configured.last().at(0).value<NoiseReductionSettings>().enhancedA != original);
+        QVERIFY(!moved.isEmpty());
+        QVERIFY(configured.isEmpty());
         tabs->setCurrentWidget(loc);
+        QCOMPARE(canceled.count(), 1);
+        QVERIFY(!configured.isEmpty());
         QCOMPARE(configured.last().at(0).value<NoiseReductionSettings>().enhancedA, original);
         QTest::mouseRelease(view, Qt::LeftButton, {}, center + QPoint(48, 10));
         const int labelBottom = speed->mapTo(loc, QPoint(0, speed->height())).y();
@@ -516,109 +565,58 @@ private slots:
         QVERIFY(workspace.currentSettings().enhancedA != original);
     }
 
-    void developerCutoffsAndNodeOrderMatchProcessing()
+    void developerVoiceControlsAreLiveAndPersistAcrossPermissions()
     {
-        QTemporaryDir temp;
-        AppSettings settings(temp.filePath(QStringLiteral("settings.ini")));
-        NoiseReductionSettings legacy;
-        legacy.bandPass = {true, BandPassPreset::Music, 30000, 48000};
-        legacy.logMmse.fftSize = 256;
-        legacy.logMmse.overlapRatio = 0.9999;
-        settings.saveNoiseReduction(legacy);
-        NoiseReductionPage workspace(&settings);
-        auto *preset = workspace.findChild<QComboBox *>(QStringLiteral("noiseReductionBandPassPresetCombo"));
-        auto *low = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionBandPassLowSpin"));
-        auto *high = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionBandPassHighSpin"));
-        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
-        auto *up = workspace.findChild<QPushButton *>(QStringLiteral("moveProcessingNodeUpButton"));
-        auto *down = workspace.findChild<QPushButton *>(QStringLiteral("moveProcessingNodeDownButton"));
-        QVERIFY(preset && low && high && list && up && down);
-        const double maxHz = BandPassFilter::maximumCutoffHz(AudioFrameDecoder::DefaultSampleRate);
-        QCOMPARE(workspace.currentSettings().bandPass.lowCutoffHz, maxHz - 1);
-        QCOMPARE(workspace.currentSettings().bandPass.highCutoffHz, maxHz);
-        QCOMPARE(workspace.currentSettings().bandPass.preset, BandPassPreset::Custom);
-        QCOMPARE(workspace.currentSettings().logMmse.overlapRatio, 0.875);
-        preset->setCurrentIndex(preset->findData(static_cast<int>(BandPassPreset::Voice)));
-        QCOMPARE(low->value(), 100.0);
-        QCOMPARE(high->value(), 8000.0);
-        low->setValue(10000);
-        QCOMPARE(low->value(), 7999.0);
-        QCOMPARE(high->minimum(), 8000.0);
-        QCOMPARE(settings.noiseReduction().bandPass.preset, BandPassPreset::Custom);
-        QWheelEvent wheel(QPointF(), QPointF(), {}, QPoint(0, -120), {}, {}, Qt::ScrollUpdate, false);
-        QApplication::sendEvent(low, &wheel);
-        QCOMPARE(low->value(), 7999.0);
-        preset->setCurrentIndex(preset->findData(static_cast<int>(BandPassPreset::Music)));
-        QCOMPARE(low->value(), 40.0);
-        QCOMPARE(high->value(), 16000.0);
-        QCOMPARE(high->minimum(), 41.0);
-        const auto originalOrder = list->postProcessingOrder();
-        workspace.setDeveloperMode(true);
-        workspace.show();
-        auto *selector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
-        auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
-        QVERIFY(selector && order);
-        QCOMPARE(selector->model(), list->model());
-        QVERIFY(!list->isVisible());
-        QTest::mouseClick(order, Qt::LeftButton);
-        QVERIFY(list->isVisible() && up->isVisible() && down->isVisible());
-        QCOMPARE(list->dragDropMode(), QAbstractItemView::InternalMove);
-        list->setCurrentRow(0);
-        QVERIFY(!up->isEnabled() && !down->isEnabled());
-        list->setCurrentRow(1);
-        QVERIFY(!up->isEnabled() && down->isEnabled());
-        down->click();
-        QCOMPARE(list->currentRow(), 2);
-        QCOMPARE(selector->currentIndex(), 2);
-        QCOMPARE(selector->currentData().toInt(), static_cast<int>(originalOrder.first()));
-        QCOMPARE(settings.noiseReduction().postProcessingOrder.at(1), originalOrder.first());
-        up->click();
-        QCOMPARE(settings.noiseReduction().postProcessingOrder, originalOrder);
-        QTest::mouseClick(order, Qt::LeftButton);
-        QVERIFY(!list->isVisible() && selector->isVisible());
-        QCOMPARE(selector->currentIndex(), 1);
-    }
-
-    void developerStagesUseTheEditedValuesAndRespectBypass()
-    {
-        QTemporaryDir temp;
-        AppSettings settings(temp.filePath(QStringLiteral("settings.ini")));
-        NoiseReductionPage workspace(&settings);
-        workspace.resize(960, 640);
-        workspace.setDeveloperMode(true);
-        workspace.show();
-        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
-        auto *log = workspace.findChild<QCheckBox *>(QStringLiteral("noiseReductionLogMmseEnabledCheck"));
-        auto *fft = workspace.findChild<QComboBox *>(QStringLiteral("noiseReductionLogMmseFftSizeCombo"));
-        auto *overlap = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionLogMmseOverlapSpin"));
-        auto *snr = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionLogMmsePriorSnrSpin"));
-        auto *agc = workspace.findChild<QCheckBox *>(QStringLiteral("noiseReductionAgcEnabledCheck"));
-        auto *target = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("noiseReductionAgcTargetSpin"));
-        QVERIFY(list && log && fft && overlap && snr && agc && target);
-        list->setCurrentRow(2);
-        QVERIFY(log->isVisible() && !agc->isVisible());
-        QTest::keyClick(log, Qt::Key_Space);
-        fft->setCurrentIndex(fft->findData(1024));
-        overlap->setValue(0.75);
-        snr->setValue(snr->maximum());
-        QVERIFY(snr->maximum() < 1.0);
-        auto saved = settings.noiseReduction();
-        QVERIFY(saved.logMmse.enabled);
-        QCOMPARE(saved.logMmse.fftSize, 1024);
-        QCOMPARE(saved.logMmse.overlapRatio, 0.75);
-        QCOMPARE(saved.logMmse.priorSnrSmoothing, snr->value());
-        list->setCurrentRow(3);
-        QVERIFY(agc->isVisible() && !log->isVisible());
-        QTest::keyClick(agc, Qt::Key_Space);
-        target->setValue(-24.5);
-        saved = settings.noiseReduction();
-        QVERIFY(saved.automaticGainControl.enabled);
-        QCOMPARE(saved.automaticGainControl.targetLevelDbfs, -24.5);
-        QTest::keyClick(agc, Qt::Key_Space);
-        QVERIFY(!settings.noiseReduction().automaticGainControl.enabled);
-        workspace.setDeveloperMode(false);
-        QCOMPARE(workspace.functionTabs()->currentIndex(), 1);
-        QVERIFY(!agc->isVisible());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto path = directory.filePath(QStringLiteral("voice.ini"));
+        AppSettings settings(path);
+        {
+            NoiseReductionPage page(&settings);
+            page.resize(980, 720);
+            page.show();
+            auto *treble = page.findChild<QSlider *>(QStringLiteral("trebleSofteningSlider"));
+            auto *vowels = page.findChild<QSlider *>(QStringLiteral("vowelRecoverySlider"));
+            auto *buffer = page.findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
+            QVERIFY(treble && vowels && buffer);
+            QVERIFY(!buffer->isVisible());
+            for (auto *slider : {treble, vowels}) {
+                QVERIFY(!slider->isVisible());
+                QCOMPARE(slider->orientation(), Qt::Horizontal);
+                QCOMPARE(slider->minimum(), 0);
+                QCOMPARE(slider->maximum(), 100);
+                QCOMPARE(slider->value(), 100);
+            }
+            page.setDeveloperMode(true);
+            QVERIFY(treble->isVisible() && vowels->isVisible() && buffer->isVisible());
+            QSignalSpy configured(&page, &NoiseReductionPage::configureWorkerRequested);
+            treble->setValue(0);
+            QCOMPARE(page.currentSettings().trebleSofteningPercent, 0);
+            QCOMPARE(page.currentSettings().vowelRecoveryPercent, 100);
+            QCOMPARE(settings.noiseReduction().trebleSofteningPercent, 0);
+            treble->setValue(43);
+            vowels->setValue(71);
+            QTRY_VERIFY(!configured.isEmpty());
+            const auto applied = configured.last().at(0).value<NoiseReductionSettings>();
+            QCOMPARE(applied.trebleSofteningPercent, 43);
+            QCOMPARE(applied.vowelRecoveryPercent, 71);
+            QCOMPARE(applied.spatialSpeechProfilePath, SpatialSpeechProfile::clarityKey());
+            QCOMPARE(settings.noiseReduction().trebleSofteningPercent, 43);
+            QCOMPARE(settings.noiseReduction().vowelRecoveryPercent, 71);
+            page.setDeveloperMode(false);
+            QVERIFY(!treble->isVisible() && !vowels->isVisible() && !buffer->isVisible());
+            QCOMPARE(page.currentSettings().trebleSofteningPercent, 43);
+            QCOMPARE(page.currentSettings().vowelRecoveryPercent, 71);
+        }
+        AppSettings reopened(path);
+        NoiseReductionPage restored(&reopened);
+        restored.setDeveloperMode(true);
+        auto *treble = restored.findChild<QSlider *>(QStringLiteral("trebleSofteningSlider"));
+        auto *vowels = restored.findChild<QSlider *>(QStringLiteral("vowelRecoverySlider"));
+        QVERIFY(treble && vowels);
+        QCOMPARE(treble->value(), 43);
+        QCOMPARE(vowels->value(), 71);
+        QCOMPARE(restored.currentSettings().spatialSpeechProfilePath, SpatialSpeechProfile::clarityKey());
     }
 
     void migratesLegacyModesAndChangesCoefficients()
@@ -636,6 +634,7 @@ private slots:
             raw.setValue(QStringLiteral("noiseReduction/dualB2SuppressionCoefficient"), 3.75);
         }
         NoiseReductionPage workspace(&settings);
+        QCOMPARE(workspace.currentSettings().spatialSpeechProfilePath, SpatialSpeechProfile::clarityKey());
         QCOMPARE(workspace.currentSettings().mode, NoiseReductionMode::TwoPoint);
         QCOMPARE(workspace.currentSettings().algorithm, NoiseReductionAlgorithm::FixedParameterWiener);
         QCOMPARE(workspace.currentSettings().inputMode, NoiseReductionInputMode::Raw48SoftwareBeamforming);
@@ -643,19 +642,23 @@ private slots:
         QVERIFY(workspace.currentSettings().enabled);
         auto *pad = workspace.findChild<CoefficientPad *>();
         QVERIFY(pad);
+        auto *b1 = pad->findChild<QSlider *>(QStringLiteral("b1SuppressionSlider"));
+        auto *b2 = pad->findChild<QSlider *>(QStringLiteral("b2SuppressionSlider"));
+        QVERIFY(b1 && b2);
         QCOMPARE(pad->coefficients(), QPointF(10.0, 3.75));
-        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->plotRect().center().toPoint());
-        QCOMPARE(pad->coefficients(), QPointF(5.0, 5.0));
-        QTest::keyClick(pad, Qt::Key_Right);
-        QTest::keyClick(pad, Qt::Key_Up, Qt::ShiftModifier);
-        QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 5.25);
-        QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 7.5);
-        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->plotRect().topRight().toPoint());
-        QCOMPARE(workspace.currentSettings().dualB1SuppressionCoefficient, 10.0);
-        QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 10.0);
-        QTest::mouseClick(pad, Qt::LeftButton, {}, pad->plotRect().bottomLeft().toPoint());
+        QTest::keyClick(b1, Qt::Key_Home);
         QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 0.0);
+        QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 3.75);
+        QTest::keyClick(b2, Qt::Key_End);
+        QCOMPARE(workspace.currentSettings().dualB1SuppressionCoefficient, 0.0);
+        QCOMPARE(workspace.currentSettings().dualB2SuppressionCoefficient, 10.0);
+        QTest::keyClick(b2, Qt::Key_Home);
         QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 0.0);
+        QTest::keyClick(b1, Qt::Key_End);
+        NoiseReductionPage reopened(&settings);
+        auto *restored = reopened.findChild<CoefficientPad *>();
+        QVERIFY(restored);
+        QCOMPARE(restored->coefficients(), QPointF(10.0, 0.0));
     }
 
     void suppressionEditorAlignsWithTheMarkerAcrossSidebarSizes()
@@ -667,23 +670,22 @@ private slots:
         auto *pad = workspace.findChild<CoefficientPad *>();
         auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
         auto *external = workspace.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
-        auto *nodeSelector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
-        auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
+        auto *treble = workspace.findChild<QSlider *>(QStringLiteral("trebleSofteningSlider"));
+        auto *vowels = workspace.findChild<QSlider *>(QStringLiteral("vowelRecoverySlider"));
         auto *outline = workspace.findChild<QSlider *>(QStringLiteral("beamOutlineScaleSlider"));
         auto *outlineValue = workspace.findChild<QLabel *>(QStringLiteral("beamOutlineScaleValue"));
         auto *input = workspace.findChild<QComboBox *>(QStringLiteral("externalReferenceDevice"));
         auto *gain = workspace.findChild<QSlider *>(QStringLiteral("externalReferenceGain"));
         auto *gainValue = workspace.findChild<QLabel *>(QStringLiteral("externalReferenceGainValue"));
         auto *panel = qobject_cast<QScrollArea *>(workspace.functionTabs()->widget(1));
-        auto *nodes = workspace.findChild<ProcessingNodeListWidget *>();
-        QVERIFY(columns && pad && marker && external && panel && nodes);
-        QVERIFY(nodeSelector && order && outline && outlineValue && input && gain && gainValue);
+        QVERIFY(columns && pad && marker && external && panel);
+        QVERIFY(treble && vowels && outline && outlineValue && input && gain && gainValue);
         QWidget *content = panel->widget();
         const auto fieldRect = [content](const QWidget *field) {
             return QRect(field->mapTo(content, QPoint()), field->size());
         };
         const int sourceMargin = workspace.sourcePage()->layout()->contentsMargins().right();
-        QCOMPARE(external->accessibleName(), QStringLiteral("外置参考接入 B2"));
+        QVERIFY(external->accessibleName().contains(QStringLiteral("B3")));
         QHash<QWidget *, QLabel *> labels;
         QVERIFY(!workspace.findChild<QLabel *>(QStringLiteral("noiseReductionCoefficientValues")));
         for (auto *label : panel->findChildren<QLabel *>()) {
@@ -692,37 +694,39 @@ private slots:
                 labels.insert(label->buddy(), label);
             }
         }
-        const QList<QWidget *> developerFields{nodeSelector, outline, input, gain};
-        QVERIFY(labels.contains(marker) && labels.contains(external) && labels.contains(pad));
+        const QList<QWidget *> developerFields{outline, input, gain, treble, vowels};
+        auto *b1 = pad->findChild<QSlider *>(QStringLiteral("b1SuppressionSlider"));
+        auto *b2 = pad->findChild<QSlider *>(QStringLiteral("b2SuppressionSlider"));
+        QVERIFY(labels.contains(marker) && labels.contains(external));
+        QVERIFY(b1 && b2 && labels.contains(b1) && labels.contains(b2));
         for (auto *field : developerFields) {
             QVERIFY(labels.contains(field));
         }
-        QCOMPARE(labels.value(input)->text(), QStringLiteral("参考输入"));
+        QVERIFY(!labels.value(input)->text().isEmpty());
         for (bool developer : {false, true}) {
             workspace.setDeveloperMode(developer);
             int previousWidth = 0;
             for (int width : {248, 440, 660}) {
                 columns->setSizes({width, workspace.width() - width});
                 QCoreApplication::processEvents();
-                const QRectF square = pad->plotRect().translated(pad->mapTo(content, QPoint()));
                 const QRect selector = fieldRect(marker);
                 QCOMPARE(content->rect().right() - selector.right(), sourceMargin);
                 QVERIFY(selector.width() > previousWidth);
                 previousWidth = selector.width();
-                QVERIFY(pad->plotRect().top() >= pad->fontMetrics().height());
-                QVERIFY(pad->height() - pad->plotRect().bottom() >= pad->fontMetrics().height());
-                QCOMPARE(pad->height(), pad->heightForWidth(pad->width()));
-                QCOMPARE(fieldRect(labels.value(pad)).top(), fieldRect(pad).top());
-                QCOMPARE(square.width(), square.height());
-                QVERIFY(std::abs(square.left() - selector.left()) <= 1);
-                QVERIFY(std::abs(square.right() - (selector.x() + selector.width())) <= 1);
-                QVERIFY(square.bottom() < selector.top());
+                const int labelLeft = fieldRect(labels.value(marker)).left();
+                for (auto *slider : {b1, b2}) {
+                    QVERIFY(slider->isVisible());
+                    QCOMPARE(fieldRect(slider).left(), labelLeft);
+                    QCOMPARE(fieldRect(slider).right(), selector.right());
+                    QCOMPARE(fieldRect(labels.value(slider)).left(), labelLeft);
+                    QVERIFY(fieldRect(labels.value(slider)).bottom() < fieldRect(slider).top());
+                }
+                QVERIFY(fieldRect(b1).bottom() < fieldRect(labels.value(b2)).top());
+                QVERIFY(fieldRect(b2).bottom() < selector.top());
                 const QPoint checkOrigin = external->mapTo(content, QPoint());
                 QVERIFY(checkOrigin.y() > selector.bottom());
                 QCOMPARE(checkOrigin.x(), selector.x());
-                const int labelLeft = fieldRect(labels.value(marker)).left();
                 QCOMPARE(fieldRect(labels.value(external)).left(), labelLeft);
-                QCOMPARE(fieldRect(labels.value(pad)).left(), labelLeft);
                 for (auto *field : developerFields) {
                     QCOMPARE(field->isVisible(), developer);
                     QCOMPARE(labels.value(field)->isVisible(), developer);
@@ -732,7 +736,8 @@ private slots:
                     }
                 }
                 if (developer) {
-                    QCOMPARE(fieldRect(order).right(), selector.right());
+                    QVERIFY(!fieldRect(treble).intersects(fieldRect(vowels)));
+                    QVERIFY(!fieldRect(gain).intersects(fieldRect(vowels)));
                     QCOMPARE(fieldRect(input).right(), selector.right());
                     QCOMPARE(fieldRect(gain).right(), fieldRect(outline).right());
                     QCOMPARE(fieldRect(outlineValue).right(), selector.right());
@@ -740,68 +745,319 @@ private slots:
                 }
                 QCOMPARE(panel->horizontalScrollBar()->maximum(), 0);
             }
-            QVERIFY(panel->verticalScrollBar()->maximum() > 0);
             panel->ensureWidgetVisible(external, 0, 0);
             const QRect checkRect(external->mapTo(panel->viewport(), QPoint()), external->size());
             QVERIFY(panel->viewport()->rect().contains(checkRect));
             const QRect markerRect(marker->mapTo(panel->viewport(), QPoint()), marker->size());
             QVERIFY(panel->viewport()->rect().contains(markerRect));
         }
-        nodes->setCurrentRow(1);
+        workspace.setDeveloperMode(false);
         QCoreApplication::processEvents();
-        QVERIFY(pad->isHidden());
-        const QRect selector(marker->mapTo(content, QPoint()), marker->size());
-        QCOMPARE(content->rect().right() - selector.right(), sourceMargin);
+        QVERIFY(pad->isVisible() && marker->isVisible());
+        QCOMPARE(content->rect().right() - fieldRect(marker).right(), sourceMargin);
     }
 
-    void coefficientValuesUpdateAtTheirRespectiveAxes()
+    void suppressionSlidersHaveIndependentReadoutsAndResets()
     {
         CoefficientPad pad;
-        pad.show();
-        pad.setFocus();
-        QCoreApplication::processEvents();
-        const auto render = [&pad] {
-            QImage image(pad.size(), QImage::Format_RGB32);
-            pad.render(&image);
-            return image;
-        };
-        const QRectF plot = pad.plotRect();
-        const QRect topAxis(0, 0, pad.width(), qFloor(plot.top()) - 1);
-        const int bottom = qCeil(plot.bottom()) + 2;
-        const QRect bottomAxis(0, bottom, pad.width(), pad.height() - bottom);
-        QVERIFY(!topAxis.isEmpty() && !bottomAxis.isEmpty());
-        const QImage initial = render();
-        QTest::keyClick(&pad, Qt::Key_Right);
-        const QImage changedB1 = render();
-        QCOMPARE(pad.coefficients(), QPointF(5.25, 5.0));
-        QCOMPARE(changedB1.copy(topAxis), initial.copy(topAxis));
-        QVERIFY(changedB1.copy(bottomAxis) != initial.copy(bottomAxis));
-        QTest::keyClick(&pad, Qt::Key_Up);
-        const QImage changedB2 = render();
-        QCOMPARE(pad.coefficients(), QPointF(5.25, 5.25));
-        QCOMPARE(changedB2.copy(bottomAxis), changedB1.copy(bottomAxis));
-        QVERIFY(changedB2.copy(topAxis) != changedB1.copy(topAxis));
-    }
-
-    void coefficientAxisCaptionsDoNotStartAnEdit()
-    {
-        CoefficientPad pad;
-        pad.show();
+        auto *b1 = pad.findChild<QSlider *>(QStringLiteral("b1SuppressionSlider"));
+        auto *b2 = pad.findChild<QSlider *>(QStringLiteral("b2SuppressionSlider"));
+        auto *value1 = pad.findChild<QLabel *>(QStringLiteral("b1SuppressionValue"));
+        auto *value2 = pad.findChild<QLabel *>(QStringLiteral("b2SuppressionValue"));
+        QVERIFY(b1 && b2 && value1 && value2);
+        for (auto *slider : {b1, b2}) {
+            QCOMPARE(slider->orientation(), Qt::Horizontal);
+            QCOMPARE(slider->minimum(), 0);
+            QCOMPARE(slider->maximum(), 1000);
+        }
         QSignalSpy changed(&pad, &CoefficientPad::coefficientsChanged);
         QSignalSpy finished(&pad, &CoefficientPad::editingFinished);
-        const QPoint caption(qRound(pad.plotRect().right()) - 12, pad.height() - pad.fontMetrics().height() / 2);
-        QTest::mouseClick(&pad, Qt::LeftButton, {}, caption);
-        QTest::mousePress(&pad, Qt::LeftButton, {}, caption);
-        QTest::mouseRelease(&pad, Qt::LeftButton, {}, pad.plotRect().topLeft().toPoint());
-        QCOMPARE(pad.coefficients(), QPointF(5, 5));
+        pad.setCoefficients(2.25, 7.75);
+        QCOMPARE(value1->text(), QStringLiteral("2.25"));
+        QCOMPARE(value2->text(), QStringLiteral("7.75"));
+        QWheelEvent wheel(QPointF(), QPointF(), {}, QPoint(0, -120), {}, {}, Qt::ScrollUpdate, false);
+        QCoreApplication::sendEvent(b2, &wheel);
         QVERIFY(changed.isEmpty() && finished.isEmpty());
-        QTest::mousePress(&pad, Qt::LeftButton, {}, pad.plotRect().center().toPoint());
-        QTest::mouseRelease(&pad, Qt::LeftButton, {}, caption);
-        QCOMPARE(pad.coefficients().y(), 0.0);
-        QCOMPARE(finished.size(), 1);
+        QTest::keyClick(b1, Qt::Key_Right);
+        QCOMPARE(value1->text(), QStringLiteral("2.35"));
+        QCOMPARE(value2->text(), QStringLiteral("7.75"));
+        QTest::keyClick(b2, Qt::Key_PageUp);
+        QCOMPARE(pad.coefficients(), QPointF(2.35, 8.75));
+        QTest::keyClick(b1, Qt::Key_Home, Qt::ControlModifier);
+        QCOMPARE(pad.coefficients(), QPointF(5.0, 8.75));
+        QTest::mouseDClick(b2, Qt::LeftButton);
+        QCOMPARE(pad.coefficients(), QPointF(5.0, 5.0));
+        QCOMPARE(changed.size(), 4);
+        QCOMPARE(finished.size(), 4);
     }
 
-    void externalReferenceSwitchesOnlyB2AndRemembersInputSettings()
+    void suppressionDragPreviewsAndFlushesLastValue()
+    {
+        QTemporaryDir temp;
+        AppSettings settings(temp.filePath(QStringLiteral("sliders.ini")));
+        NoiseReductionPage page(&settings);
+        auto *b1 = page.findChild<QSlider *>(QStringLiteral("b1SuppressionSlider"));
+        QVERIFY(b1);
+        QSignalSpy configured(&page, &NoiseReductionPage::configureWorkerRequested);
+        b1->setSliderDown(true);
+        for (int position = 501; position <= 625; ++position) {
+            b1->setSliderPosition(position);
+        }
+        QCOMPARE(page.currentSettings().dualB1SuppressionCoefficient, 6.25);
+        QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 5.0);
+        QVERIFY(configured.isEmpty());
+        QTRY_COMPARE(configured.size(), 1);
+        b1->setSliderPosition(750);
+        b1->setSliderDown(false);
+        QCOMPARE(configured.size(), 2);
+        QCOMPARE(settings.noiseReduction().dualB1SuppressionCoefficient, 7.5);
+        QCOMPARE(settings.noiseReduction().dualB2SuppressionCoefficient, 5.0);
+    }
+
+    void builtInVoiceProcessingIsReadyWithoutModeSelection()
+    {
+        QTemporaryDir directory;
+        AppSettings settings(directory.filePath(QStringLiteral("live.ini")));
+        NoiseReductionPage page(&settings);
+        page.resize(980, 720);
+        page.show();
+        auto *status = page.findChild<QLabel *>(QStringLiteral("spatialSpeechStatus"));
+        auto *coverage = page.findChild<QLabel *>(QStringLiteral("directionSuppressionStatus"));
+        auto *monitor = page.findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+        QVERIFY(status && coverage && monitor);
+        QCOMPARE(page.currentSettings().monitorSource, NoiseSignalSource::Denoised);
+        QCOMPARE(monitor->currentData().toInt(), int(NoiseSignalSource::Denoised));
+        for (bool developer : {false, true, false}) {
+            page.setDeveloperMode(developer);
+            QCoreApplication::processEvents();
+            const auto current = page.currentSettings();
+            QCOMPARE(current.spatialSpeechProfilePath, SpatialSpeechProfile::clarityKey());
+            QCOMPARE(current.inputMode, NoiseReductionInputMode::Raw48SoftwareBeamforming);
+            QVERIFY(current.enabled);
+            QVERIFY(!status->isVisible());
+            QCOMPARE(coverage->isVisible(), developer);
+            if (developer) {
+                QVERIFY(coverage->text().contains(QStringLiteral("B1")));
+                QVERIFY(coverage->text().contains(QStringLiteral("B2")));
+                QVERIFY(coverage->text().contains(QStringLiteral("B3")));
+            }
+            for (auto name : {"spatialSpeechEnabled", "spatialSpeechBrowse", "spatialSpeechLive",
+                              "spatialSpeechClean", "spatialSpeechManual", "spatialSpeechClarity",
+                              "spatialSpeechFile", "processingNodeSelector", "editProcessingOrderButton",
+                              "noiseReductionProcessingNodeList", "noiseReductionBandPassEnabledCheck",
+                              "noiseReductionLogMmseEnabledCheck", "noiseReductionAgcEnabledCheck"}) {
+                QVERIFY2(!page.findChild<QObject *>(QString::fromLatin1(name)), name);
+            }
+        }
+        monitor->setCurrentIndex(monitor->findData(int(NoiseSignalSource::EnhancedA)));
+        QVERIFY(coverage->isVisible());
+        QVERIFY(coverage->text().contains(QStringLiteral("降噪输出")));
+        QVERIFY(!coverage->text().contains(QStringLiteral("覆盖")));
+        monitor->setCurrentIndex(monitor->findData(int(NoiseSignalSource::Denoised)));
+        QVERIFY(!coverage->isVisible());
+    }
+
+    void legacyVoiceProfilesMigrateWhenEdited_data()
+    {
+        QTest::addColumn<QString>("profile");
+        QTest::newRow("standard") << QString{};
+        QTest::newRow("direction") << SpatialSpeechProfile::liveKey();
+        QTest::newRow("speech") << SpatialSpeechProfile::speechKey();
+        QTest::newRow("manual") << SpatialSpeechProfile::manualKey();
+        QTest::newRow("missing file") << QStringLiteral("missing.mspf");
+    }
+
+    void legacyVoiceProfilesMigrateWhenEdited()
+    {
+        QFETCH(QString, profile);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto path = directory.filePath(QStringLiteral("migration.ini"));
+        AppSettings settings(path);
+        NoiseReductionSettings saved;
+        saved.spatialSpeechProfilePath = profile;
+        saved.monitorSource = NoiseSignalSource::FirstElement;
+        saved.rawMonitorChannel = 17;
+        saved.monitorGainDb = 24.75;
+        saved.monitorEnabled = false;
+        saved.enhancedA = {10, -20};
+        saved.suppressionB1 = {-40, 10};
+        saved.suppressionB2 = {55, 25};
+        saved.bandPass.enabled = true;
+        saved.logMmse.enabled = true;
+        saved.automaticGainControl.enabled = true;
+        settings.saveNoiseReduction(saved);
+        settings.saveSpatialSpeechMonitorGainDb(6.12);
+        const auto storedProfile = [&path] {
+            return QSettings(path, QSettings::IniFormat)
+                .value(QStringLiteral("noiseReduction/spatialSpeechProfilePath")).toString();
+        };
+        QCOMPARE(storedProfile(), profile);
+
+        NoiseReductionPage page(&settings);
+        auto *status = page.findChild<QLabel *>(QStringLiteral("spatialSpeechStatus"));
+        auto *monitor = page.findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+        auto *gain = page.findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
+        QVERIFY(status && monitor && gain);
+        QCoreApplication::processEvents();
+        const auto current = page.currentSettings();
+        QCOMPARE(current.spatialSpeechProfilePath, SpatialSpeechProfile::clarityKey());
+        QCOMPARE(current.inputMode, NoiseReductionInputMode::Raw48SoftwareBeamforming);
+        QVERIFY(current.enabled && !current.monitorEnabled);
+        QCOMPARE(current.monitorSource, NoiseSignalSource::FirstElement);
+        QCOMPARE(current.rawMonitorChannel, 17);
+        QVERIFY(!current.bandPass.enabled && !current.logMmse.enabled && !current.automaticGainControl.enabled);
+        QCOMPARE(current.enhancedA, saved.enhancedA);
+        QCOMPARE(current.suppressionB1, saved.suppressionB1);
+        QCOMPARE(current.suppressionB2, saved.suppressionB2);
+        QCOMPARE(gain->value(), 2475);
+        QVERIFY(status->isHidden());
+        QCOMPARE(storedProfile(), profile);
+
+        monitor->setCurrentIndex(monitor->findData(int(NoiseSignalSource::Denoised)));
+        QCOMPARE(gain->value(), 612);
+        QCOMPARE(storedProfile(), SpatialSpeechProfile::clarityKey());
+        QCOMPARE(settings.noiseReduction().monitorSource, NoiseSignalSource::Denoised);
+        QCOMPARE(settings.noiseReduction().monitorGainDb, 24.75);
+        QCOMPARE(settings.spatialSpeechMonitorGainDb(), 6.12);
+        monitor->setCurrentIndex(monitor->findData(int(NoiseSignalSource::FirstElement)));
+        QCOMPARE(gain->value(), 2475);
+    }
+
+    void manualConflictIdentifiesTheMarkerOnA()
+    {
+        QTemporaryDir directory;
+        AppSettings settings(directory.filePath(QStringLiteral("conflict.ini")));
+        auto saved = settings.noiseReduction();
+        saved.spatialSpeechProfilePath = SpatialSpeechProfile::clarityKey();
+        saved.monitorSource = NoiseSignalSource::Denoised;
+        saved.enhancedA = {10, -20};
+        saved.suppressionB1 = {10.5, -20};
+        saved.suppressionB2 = {-40, -20};
+        saved.dualB1SuppressionCoefficient = 5;
+        settings.saveNoiseReduction(saved);
+        NoiseReductionPage page(&settings);
+        auto *status = page.findChild<QLabel *>(QStringLiteral("directionSuppressionStatus"));
+        QVERIFY(status);
+        QTRY_VERIFY(status->text().contains(QStringLiteral("B1 与 A")));
+        QVERIFY(status->text().contains(QStringLiteral("抑制优先")));
+        QVERIFY(!status->isHidden());
+        QVERIFY(!status->text().contains(QStringLiteral("覆盖")));
+        auto *b1 = page.findChild<QSlider *>(QStringLiteral("b1SuppressionSlider"));
+        QVERIFY(b1);
+        QTest::keyClick(b1, Qt::Key_Home);
+        QTRY_VERIFY(status->isHidden());
+        page.setDeveloperMode(true);
+        QVERIFY(!status->isHidden());
+        QVERIFY(!status->text().contains(QStringLiteral("B1 与 A")));
+    }
+
+    void playbackReferenceShowsProvenanceAndKeepsLiveSetting()
+    {
+        QTemporaryDir directory;
+        AppSettings settings(directory.filePath(QStringLiteral("playback.ini")));
+        auto saved = settings.noiseReduction();
+        saved.spatialSpeechProfilePath = SpatialSpeechProfile::clarityKey();
+        saved.externalReferenceEnabled = false;
+        saved.monitorEnabled = false;
+        saved.monitorSource = NoiseSignalSource::Denoised;
+        settings.saveNoiseReduction(saved);
+        NoiseReductionPage page(&settings);
+        auto *external = page.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
+        auto *status = page.findChild<QLabel *>(QStringLiteral("externalReferenceStatus"));
+        auto *device = page.findChild<QComboBox *>(QStringLiteral("externalReferenceDevice"));
+        QVERIFY(external && status && device);
+        page.setSessionPlayback(true, false, false);
+        QVERIFY(!external->isEnabled() && !external->isChecked());
+        QVERIFY(status->text().contains(QStringLiteral("没有 B3")));
+        QVERIFY(!status->isHidden());
+        page.setSessionPlayback(true, true, true);
+        QVERIFY(external->isEnabled() && external->isChecked());
+        QVERIFY(device->isHidden());
+        QVERIFY(status->text().contains(QStringLiteral("模拟")));
+        external->setChecked(false);
+        page.setSessionPlayback(true, true, false);
+        QVERIFY(!external->isChecked());
+        QVERIFY(status->text().contains(QStringLiteral("实录")));
+        external->setChecked(true);
+        QVERIFY(!settings.noiseReduction().externalReferenceEnabled);
+        page.setDeveloperMode(true);
+        QVERIFY(device->isHidden());
+        page.setActive(true);
+        const QByteArray raw(AudioFrameDecoder::FramePayloadBytes, '\0');
+        const QByteArray reference(2 * AudioFrameDecoder::SamplesPerFrame, '\x11');
+        // The B3 meter publishes every 200 ms. Do not fill the playback queue.
+        for (int batch = 0; batch < 3; ++batch) {
+            for (int i = 0; i < 24; ++i) {
+                page.submitRawAudioFrame(raw, 1, (batch * 24 + i) * 4167, reference);
+            }
+            QTRY_COMPARE(page.pendingAudioFrames(), 0);
+        }
+        QTRY_VERIFY(status->text().contains(QStringLiteral("dBFS")));
+        page.setDeveloperMode(false);
+        QVERIFY(!status->text().contains(QStringLiteral("dBFS")));
+        QVERIFY(status->text().contains(QStringLiteral("实录")));
+        page.setActive(false);
+        page.setSessionPlayback(false, false, false);
+        QVERIFY(!external->isChecked());
+        QVERIFY(external->isEnabled());
+    }
+
+    void independentReferenceOnlyUsesTheSelectedEndpoint()
+    {
+        const QStringList names{"Local", "Receiver", "Receiver"};
+        const QList<QByteArray> ids{"local", "first", "second"};
+        QCOMPARE(externalReferenceDeviceIndex(names, {}, ids, {}, true), -1);
+        QCOMPARE(externalReferenceDeviceIndex(names, "Receiver", ids, {}, true), -1);
+        QCOMPARE(externalReferenceDeviceIndex(names, "Receiver", ids, "second", true), 2);
+        QCOMPARE(externalReferenceDeviceIndex(names, "Receiver", ids, "unplugged", true), -1);
+        QCOMPARE(externalReferenceDeviceIndex({"Local", "Receiver"}, "Receiver", {"local", "first"}, {}, true), 1);
+        QCOMPARE(externalReferenceDeviceIndex({"Local", "Receiver"}, "Receiver", {"local", "first"}, "second", true), -1);
+        QCOMPARE(externalReferenceDeviceIndex({"Receiver", "Local"}, {}, {"second", "local"}, "second", true), 0);
+        QCOMPARE(externalReferenceDeviceIndex(names, "unplugged", ids, {}, false), 0);
+    }
+
+    void independentReferencePinsSameNameInputsAndRemainsOfflineWhenMissing()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        AppSettings settings(directory.filePath(QStringLiteral("usb.ini")));
+        auto saved = settings.noiseReduction();
+        saved.spatialSpeechProfilePath = SpatialSpeechProfile::clarityKey();
+        saved.monitorSource = NoiseSignalSource::Denoised;
+        saved.externalReferenceEnabled = true;
+        settings.saveNoiseReduction(saved);
+        NoiseReductionPage page(&settings);
+        auto *device = page.findChild<QComboBox *>(QStringLiteral("externalReferenceDevice"));
+        auto *status = page.findChild<QLabel *>(QStringLiteral("externalReferenceStatus"));
+        auto *mode = page.findChild<QLabel *>(QStringLiteral("spatialSpeechStatus"));
+        auto *external = page.findChild<QCheckBox *>(QStringLiteral("externalReferenceEnabled"));
+        QVERIFY(device && status && mode && external);
+        QCoreApplication::processEvents();
+        QVERIFY(mode->isHidden());
+        QCOMPARE(device->currentIndex(), -1);
+        QVERIFY(status->text().contains(QStringLiteral("请选择")));
+
+        // The page is inactive. Drive only the selection signal with fake IDs.
+        device->clear();
+        for (const auto &id : {QByteArray("fake-receiver-a"), QByteArray("fake-receiver-b")}) {
+            device->addItem(QStringLiteral("Receiver"), id);
+            const int index = device->count() - 1;
+            device->setItemData(index, QStringLiteral("Receiver"), Qt::UserRole + 1);
+            device->setCurrentIndex(index);
+            device->activated(index);
+            QCOMPARE(page.currentSettings().externalReferenceDeviceId, id);
+            QCOMPARE(settings.noiseReduction().externalReferenceDeviceId, id);
+        }
+        external->setChecked(false);
+        external->setChecked(true);
+        QCOMPARE(device->currentIndex(), -1);
+        QVERIFY(status->text().contains(QStringLiteral("未连接")));
+        QCOMPARE(settings.noiseReduction().externalReferenceDeviceId, QByteArray("fake-receiver-b"));
+        QCOMPARE(page.currentSettings().monitorSource, NoiseSignalSource::Denoised);
+    }
+
+    void independentReferenceLeavesBothMarkersAndRemembersInputSettings()
     {
         QTemporaryDir directory;
         AppSettings settings(directory.filePath(QStringLiteral("reference.ini")));
@@ -827,10 +1083,12 @@ private slots:
             monitor->setCurrentIndex(monitor->findData(monitorB2));
             const auto savedDirection = page.currentSettings().suppressionB2;
             enable->click();
-            QCOMPARE(marker->findData(b2), -1);
-            QCOMPARE(marker->currentData().toInt(), static_cast<int>(NoiseDirectionSelection::EnhancedA));
+            QVERIFY(marker->findData(b2) >= 0);
+            QCOMPARE(marker->currentData().toInt(), b2);
             QCOMPARE(monitor->currentData().toInt(), monitorB2);
-            QCOMPARE(monitor->currentText(), QStringLiteral("外置参考 B2"));
+            QCOMPARE(monitor->currentText(), QStringLiteral("抑制方向 B2"));
+            QVERIFY(device->isVisible() && !gain->isVisible());
+            QCOMPARE(page.currentSettings().suppressionB2, savedDirection);
             page.setDeveloperMode(true);
             QVERIFY(gain->isVisible() && device->isVisible());
             QCOMPARE(settings.noiseReduction().externalReferenceDeviceName, saved.externalReferenceDeviceName);
@@ -848,6 +1106,7 @@ private slots:
             QCOMPARE(settings.noiseReduction().externalReferenceGainDb, -2.5);
             page.setDeveloperMode(false);
             enable->click();
+            QVERIFY(!device->isVisible() && !gain->isVisible());
             QVERIFY(marker->findData(b2) >= 0);
             QCOMPARE(monitor->currentText(), QStringLiteral("抑制方向 B2"));
             QCOMPARE(page.currentSettings().suppressionB2, savedDirection);
@@ -857,10 +1116,11 @@ private slots:
         QVERIFY(reopened.currentSettings().externalReferenceEnabled);
         QCOMPARE(reopened.currentSettings().externalReferenceDeviceName, saved.externalReferenceDeviceName);
         QCOMPARE(reopened.currentSettings().externalReferenceGainDb, -2.5);
-        QCOMPARE(reopened.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"))->findData(b2), -1);
+        auto *marker = reopened.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
+        QVERIFY(marker && marker->findData(b2) >= 0);
     }
 
-    void suppressionNodeSharesTheOperatorEditorAcrossPermissionChanges()
+    void suppressionSlidersAndMarkerPersistAcrossPermissionChanges()
     {
         QTemporaryDir temp;
         const QString ini = temp.filePath(QStringLiteral("settings.ini"));
@@ -871,51 +1131,42 @@ private slots:
         const auto pads = workspace.findChildren<CoefficientPad *>();
         QCOMPARE(pads.size(), 1);
         auto *pad = pads.first();
+        auto *b1 = pad->findChild<QSlider *>(QStringLiteral("b1SuppressionSlider"));
+        auto *b2 = pad->findChild<QSlider *>(QStringLiteral("b2SuppressionSlider"));
+        QVERIFY(b1 && b2);
         auto *tabs = workspace.functionTabs();
-        auto *list = workspace.findChild<ProcessingNodeListWidget *>();
-        auto *selector = workspace.findChild<QComboBox *>(QStringLiteral("processingNodeSelector"));
-        auto *order = workspace.findChild<QPushButton *>(QStringLiteral("editProcessingOrderButton"));
+        auto *treble = workspace.findChild<QSlider *>(QStringLiteral("trebleSofteningSlider"));
         auto *marker = workspace.findChild<QComboBox *>(QStringLiteral("directionTargetCombo"));
         auto *video = workspace.findChild<NoiseReductionVideoWidget *>();
-        QVERIFY(list && marker && video && selector && order);
+        QVERIFY(treble && marker && video);
         QCOMPARE(tabs->count(), 3);
         QWidget *noise = tabs->currentWidget();
-        QVERIFY(noise->isAncestorOf(list) && noise->isAncestorOf(pad));
+        QVERIFY(noise->isAncestorOf(treble) && noise->isAncestorOf(pad));
         QVERIFY(pad->isVisible() && marker->isVisible());
-        QVERIFY(!list->isVisible() && !selector->isVisible() && !order->isVisible());
+        QVERIFY(!treble->isVisible());
         marker->setCurrentIndex(marker->findData(static_cast<int>(NoiseDirectionSelection::SuppressionB2)));
-        QTest::keyClick(pad, Qt::Key_Right);
+        QTest::keyClick(b1, Qt::Key_Right);
         workspace.setDeveloperMode(true);
         QCOMPARE(tabs->count(), 3);
         QCOMPARE(tabs->currentWidget(), noise);
-        QVERIFY(selector->isVisible() && !list->isVisible() && pad->isVisible());
-        QCOMPARE(list->nodeIdAtRow(list->currentRow()), ProcessingNodeListWidget::SuppressionNodeId);
-        selector->setFocus();
-        QTest::keyClick(selector, Qt::Key_Down);
-        QVERIFY(!pad->isVisible());
+        QVERIFY(treble->isVisible() && pad->isVisible());
         QVERIFY(marker->isVisible() && video->markersVisible());
-        QTest::keyClick(selector, Qt::Key_Up);
-        QVERIFY(pad->isVisible());
-        QTest::keyClick(pad, Qt::Key_Up);
-        QCOMPARE(pad->coefficients(), QPointF(5.25, 5.25));
-        QTest::mouseClick(order, Qt::LeftButton);
-        QVERIFY(list->isVisible());
-        list->setCurrentRow(2);
+        QTest::keyClick(b2, Qt::Key_Up);
+        QCOMPARE(pad->coefficients(), QPointF(5.1, 5.1));
+        treble->setValue(60);
         workspace.setDeveloperMode(false);
         QCOMPARE(tabs->currentWidget(), noise);
-        QVERIFY(!list->isVisible() && pad->isVisible());
+        QVERIFY(!treble->isVisible() && pad->isVisible());
         QVERIFY(marker->isVisible() && video->markersVisible());
         QCOMPARE(marker->currentData().toInt(), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
-        QCOMPARE(pad->coefficients(), QPointF(5.25, 5.25));
-        QTest::keyClick(pad, Qt::Key_Down);
+        QCOMPARE(pad->coefficients(), QPointF(5.1, 5.1));
+        QTest::keyClick(b2, Qt::Key_Down);
         workspace.setDeveloperMode(true);
-        QCOMPARE(list->currentRow(), 2);
-        QCOMPARE(selector->currentIndex(), 2);
-        QVERIFY(!order->isChecked() && !list->isVisible() && !pad->isVisible());
-        list->setCurrentRow(0);
-        QCOMPARE(pad->coefficients(), QPointF(5.25, 5.0));
+        QVERIFY(treble->isVisible() && pad->isVisible());
+        QCOMPARE(treble->value(), 60);
+        QCOMPARE(pad->coefficients(), QPointF(5.1, 5.0));
         const auto saved = AppSettings(ini).noiseReduction();
-        QCOMPARE(saved.dualB1SuppressionCoefficient, 5.25);
+        QCOMPARE(saved.dualB1SuppressionCoefficient, 5.1);
         QCOMPARE(saved.dualB2SuppressionCoefficient, 5.0);
     }
 
@@ -965,13 +1216,9 @@ private slots:
             auto *label = workspace.findChild<QLabel *>(QStringLiteral("beamOutlineScaleValue"));
             auto *view = workspace.findChild<NoiseReductionVideoWidget *>();
             auto *localization = workspace.findChild<LiveLocalizationPage *>();
-            auto *nodes = workspace.findChild<ProcessingNodeListWidget *>();
-            QVERIFY(slider && label && view && localization && nodes);
+            QVERIFY(slider && label && view && localization);
             QVERIFY(!slider->isVisible() && !label->isVisible());
             workspace.setDeveloperMode(true);
-            nodes->setCurrentRow(1);
-            QVERIFY(!slider->isVisible());
-            nodes->setCurrentRow(0);
             QCoreApplication::processEvents();
             QVERIFY(slider->isVisible() && label->isVisible());
             QCOMPARE(slider->orientation(), Qt::Horizontal);
@@ -1278,10 +1525,12 @@ private slots:
             QSignalSpy locationFrames(loc, &LiveLocalizationPage::audioFrameRequested);
             workspace.setActive(true);
             const QByteArray raw(AudioFrameDecoder::FramePayloadBytes, '\0');
-            for (int i = 0; i < 16; ++i) {
+            // The first spatial output needs a full 4096-sample analysis window.
+            constexpr int warmupFrames = 24;
+            for (int i = 0; i < warmupFrames; ++i) {
                 workspace.submitRawAudioFrame(raw, 1, i * 4167);
             }
-            QCOMPARE(noiseFrames.size(), 16);
+            QCOMPARE(noiseFrames.size(), warmupFrames);
             QVERIFY(locationFrames.isEmpty());
             QTRY_VERIFY_WITH_TIMEOUT(!spectrum->spectrum().isEmpty(), 5000);
             QCOMPARE(spectrum->sourceName(), noiseSignalSourceName(NoiseSignalSource::Denoised));
@@ -1295,7 +1544,7 @@ private slots:
                 workspace.submitRawAudioFrame(raw, 2, tab * 4167);
             }
             QCOMPARE(locationFrames.size(), tabs->count());
-            QCOMPARE(noiseFrames.size(), 16 + tabs->count());
+            QCOMPARE(noiseFrames.size(), warmupFrames + tabs->count());
             QTRY_COMPARE_WITH_TIMEOUT(workspace.pendingAudioFrames(), 0, 5000);
 
             // Fill only the localization input queue before its queued acknowledgements arrive.
@@ -1306,14 +1555,14 @@ private slots:
             QVERIFY(workspace.canAcceptAudioFrame());
             workspace.submitRawAudioFrame(raw, 3, 150000);
             QCOMPARE(locationFrames.size(), localized);
-            QCOMPARE(noiseFrames.size(), 17 + tabs->count());
+            QCOMPARE(noiseFrames.size(), warmupFrames + 1 + tabs->count());
             tabs->setCurrentWidget(loc);
             toggle->click();
             QVERIFY(!settings.liveLocalization().enabled);
             QVERIFY(workspace.canAcceptAudioFrame());
             workspace.submitRawAudioFrame(raw, 4, 0);
             QCOMPARE(locationFrames.size(), localized);
-            QCOMPARE(noiseFrames.size(), 18 + tabs->count());
+            QCOMPARE(noiseFrames.size(), warmupFrames + 2 + tabs->count());
             QVERIFY(!spectrum->spectrum().isEmpty());
             QCOMPARE(noiseState.size(), 1);
             QCOMPARE(noiseState.first().first().toBool(), true);
@@ -1481,10 +1730,11 @@ private slots:
         QImage video(128, 72, QImage::Format_RGB32);
         video.fill(Qt::black);
         workspace.setVideoFrame(video, 1, 0);
-        for (int i = 0; i < 12; ++i) {
+        constexpr int warmupFrames = 24;
+        for (int i = 0; i < warmupFrames; ++i) {
             workspace.submitRawAudioFrame(raw, 1, i * 4167);
         }
-        QCOMPARE(localizationFrames.size(), 12);
+        QCOMPARE(localizationFrames.size(), warmupFrames);
         QTRY_VERIFY_WITH_TIMEOUT(!spectrum->spectrum().isEmpty(), 10000);
         QCOMPARE(spectrum->sourceName(), noiseSignalSourceName(NoiseSignalSource::FirstElement));
         QTRY_COMPARE_WITH_TIMEOUT(workspace.pendingAudioFrames(), 0, 10000);

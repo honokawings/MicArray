@@ -10,7 +10,7 @@ public:
     void configure(int sampleRate, int targetMilliseconds);
 
     qsizetype append(const QByteArray &samples);
-    bool readyToStart() const;
+    bool readyToStart(qsizetype maxPrefillSamples = 0) const;
     qsizetype availableBytes() const;
     QByteArray peek(qsizetype bytes) const;
     void discard(qsizetype bytes);

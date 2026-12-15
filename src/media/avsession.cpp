@@ -18,11 +18,14 @@
 namespace MicArray {
 namespace {
 
-// MAV v1: fixed format header, frame payloads in arrival order, timestamp-sorted
+// MAV: fixed format header, frame payloads in arrival order, timestamp-sorted
 // fixed-width index, then index offset, end timestamp, SHA-256 and footer magic.
+// A v3 audio entry can append a 200-sample B3 block after the original audio.
+// Keeping it inside the same checksummed entry makes seeking and gaps atomic.
 constexpr int HeaderSize = 16;
 constexpr int EntrySize = 24;
 constexpr int FooterSize = 56;
+constexpr quint32 ReferenceBytes = AudioFrameDecoder::SamplesPerFrame * sizeof(qint16);
 constexpr qint64 AudioDurationUs = (1000000LL * AudioFrameDecoder::SamplesPerFrame
                                     + AudioFrameDecoder::DefaultSampleRate - 1)
     / AudioFrameDecoder::DefaultSampleRate;
@@ -30,7 +33,15 @@ constexpr qint64 MaxTimestamp = 1000000LL * std::numeric_limits<quint32>::max() 
 constexpr qint64 MaxPendingBytes = 64 * 1024 * 1024;
 constexpr auto FooterMagic = "MAVEND01";
 
-enum class Encoding : quint16 { AudioDeflate = 1, AudioRaw = 2, VideoJpeg = 3 };
+enum class Encoding : quint16 {
+    AudioDeflate = 1, AudioRaw = 2, VideoJpeg = 3,
+    AudioDeflateWithReference = 4, AudioRawWithReference = 5
+};
+
+bool includesReference(Encoding encoding)
+{
+    return encoding == Encoding::AudioDeflateWithReference || encoding == Encoding::AudioRawWithReference;
+}
 
 struct Entry {
     qint64 timestamp;
@@ -66,7 +77,7 @@ Entry decodeEntry(const char *in)
             qFromLittleEndian<quint16>(in + 22)};
 }
 
-bool validEntry(const Entry &entry, qint64 indexOffset)
+bool validEntry(const Entry &entry, qint64 indexOffset, bool allowReference)
 {
     if (entry.offset < HeaderSize || entry.offset > indexOffset - entry.bytes
         || entry.timestamp < 0 || entry.timestamp > MaxTimestamp) {
@@ -79,6 +90,11 @@ bool validEntry(const Entry &entry, qint64 indexOffset)
         return entry.bytes == AudioFrameDecoder::FramePayloadBytes;
     case Encoding::VideoJpeg:
         return entry.bytes >= 4 && entry.bytes <= ProtocolCodec::MaxPayloadSize;
+    case Encoding::AudioDeflateWithReference:
+        return allowReference && entry.bytes > 4 + ReferenceBytes
+            && entry.bytes < AudioFrameDecoder::FramePayloadBytes + ReferenceBytes;
+    case Encoding::AudioRawWithReference:
+        return allowReference && entry.bytes == AudioFrameDecoder::FramePayloadBytes + ReferenceBytes;
     }
     return false;
 }
@@ -136,7 +152,7 @@ public:
         m_error.clear();
         m_entries.clear();
         m_endUs = 0;
-        m_audioSeen = m_videoSeen = false;
+        m_audioSeen = m_videoSeen = m_referenceSeen = false;
         m_file = std::make_unique<QSaveFile>(path);
         if (!m_file->open(QIODevice::WriteOnly) || m_file->write(fileHeader()) != HeaderSize) {
             return abort(QStringLiteral("无法创建录制文件：%1").arg(m_file->errorString()));
@@ -144,13 +160,16 @@ public:
         return {};
     }
 
-    QString append(FrameType type, quint32 sec, quint32 us, const QByteArray &payload)
+    QString append(FrameType type, quint32 sec, quint32 us, const QByteArray &payload, const QByteArray &reference)
     {
         if (!m_file) {
             return {}; // A previous frame already reported the failure.
         }
         if (us >= 1000000) {
             return abort(QStringLiteral("设备帧的微秒时间戳无效"));
+        }
+        if (!reference.isEmpty() && (type != FrameType::Audio || reference.size() != ReferenceBytes)) {
+            return abort(QStringLiteral("B3 参考音频需要与阵列帧对应的 200 个单声道 PCM16 采样点"));
         }
         const qint64 stamp = 1000000LL * sec + us;
         Encoding encoding = Encoding::VideoJpeg;
@@ -165,6 +184,12 @@ public:
                 encoding = Encoding::AudioDeflate;
             } else {
                 encoding = Encoding::AudioRaw;
+            }
+            if (!reference.isEmpty()) {
+                stored.append(reference);
+                encoding = encoding == Encoding::AudioDeflate
+                    ? Encoding::AudioDeflateWithReference : Encoding::AudioRawWithReference;
+                m_referenceSeen = true;
             }
             m_audioSeen = true;
             m_endUs = std::max(m_endUs, stamp + AudioDurationUs);
@@ -196,6 +221,9 @@ public:
             return a.timestamp < b.timestamp;
         });
         const qint64 indexOffset = m_file->pos();
+        if (m_referenceSeen && (!m_file->seek(0) || m_file->write("MAVRAW03", 8) != 8 || !m_file->seek(indexOffset))) {
+            return abort(QStringLiteral("写入 B3 录制文件头失败：%1").arg(m_file->errorString()));
+        }
         QCryptographicHash hash(QCryptographicHash::Sha256);
         QByteArray block(EntrySize * 1024, Qt::Uninitialized);
         for (qsizetype i = 0; i < m_entries.size();) {
@@ -238,6 +266,7 @@ private:
     qint64 m_endUs = 0;
     bool m_audioSeen = false;
     bool m_videoSeen = false;
+    bool m_referenceSeen = false;
     QString m_error;
 };
 
@@ -282,7 +311,8 @@ void AvSessionRecorder::append(const HostFrame &frame)
     }
     // Do not retain rawFrame/debug buffers in the bounded writer queue.
     const QByteArray payload = frame.payload;
-    const qint64 cost = payload.size() + EntrySize;
+    const QByteArray reference = frame.recordedReference;
+    const qint64 cost = payload.size() + reference.size() + EntrySize;
     if (m_pendingBytes.load() + cost > MaxPendingBytes) {
         const QString message = QStringLiteral("写入速度不足，录制缓存已满，文件未保存");
         m_cancelled = true;
@@ -291,10 +321,10 @@ void AvSessionRecorder::append(const HostFrame &frame)
         return;
     }
     m_pendingBytes += cost;
-    QMetaObject::invokeMethod(m_writer, [this, payload, cost, type = frame.type,
+    QMetaObject::invokeMethod(m_writer, [this, payload, reference, cost, type = frame.type,
                                          sec = frame.timestampSeconds, us = frame.timestampMicros,
                                          generation = m_generation] {
-        const QString message = m_cancelled ? QString() : m_writer->append(type, sec, us, payload);
+        const QString message = m_cancelled ? QString() : m_writer->append(type, sec, us, payload, reference);
         m_pendingBytes -= cost;
         if (!message.isEmpty()) {
             m_cancelled = true;
@@ -355,7 +385,13 @@ public:
             return QStringLiteral("无法打开录制：%1").arg(m_file.errorString());
         }
         const qint64 footerAt = m_file.size() - FooterSize;
-        if (m_file.read(HeaderSize) != fileHeader() || footerAt < HeaderSize
+        const QByteArray header = m_file.read(HeaderSize);
+        const QByteArray expected = fileHeader();
+        simulatedReference = header.startsWith("MAVSIM03");
+        const bool version3 = header.startsWith("MAVRAW03") || simulatedReference;
+        const bool compatible = header == expected
+            || ((header.startsWith("MAVRAW02") || version3) && header.sliced(8) == expected.sliced(8));
+        if (!compatible || footerAt < HeaderSize
             || !m_file.seek(footerAt)) {
             return QStringLiteral("文件不是受支持的 MicArray 录制");
         }
@@ -388,9 +424,10 @@ public:
             hash.addData(block);
             for (qint64 j = 0; j < count; ++j) {
                 const Entry entry = decodeEntry(block.constData() + j * EntrySize);
-                if (!validEntry(entry, m_indexOffset) || entry.timestamp < previous) {
+                if (!validEntry(entry, m_indexOffset, version3) || entry.timestamp < previous) {
                     return QStringLiteral("录制索引包含无效的帧");
                 }
+                hasReference |= includesReference(entry.encoding);
                 if (previous < 0) {
                     m_startUs = entry.timestamp;
                 }
@@ -410,7 +447,7 @@ public:
         }
         hash.addData(QByteArrayView(footer).first(16));
         if (hash.result() != footer.mid(16, 32) || !hasAudio || !hasVideo
-            || endUs != expectedEndUs) {
+            || hasReference != version3 || endUs != expectedEndUs) {
             return QStringLiteral("音视频索引不完整或校验失败");
         }
         durationUs = endUs - m_startUs;
@@ -475,6 +512,8 @@ public:
 
     qint64 relativeUs(const Entry &entry) const { return entry.timestamp - m_startUs; }
     qint64 durationUs = 0;
+    bool hasReference = false;
+    bool simulatedReference = false;
 
 private:
     static constexpr int IndexBlockSize = 256;
@@ -499,7 +538,7 @@ private:
             m_cachedBlock = block;
         }
         entry = decodeEntry(m_indexBlock.constData() + (index % IndexBlockSize) * EntrySize);
-        return validEntry(entry, m_indexOffset);
+        return validEntry(entry, m_indexOffset, hasReference);
     }
 
     bool readFrame(const Entry &entry, HostFrame &frame)
@@ -511,7 +550,12 @@ private:
         if (data.size() != entry.bytes || qChecksum(data) != entry.checksum) {
             return false;
         }
-        if (entry.encoding == Encoding::AudioDeflate) {
+        frame.recordedReference.clear();
+        if (includesReference(entry.encoding)) {
+            frame.recordedReference = data.right(ReferenceBytes);
+            data.chop(ReferenceBytes);
+        }
+        if (entry.encoding == Encoding::AudioDeflate || entry.encoding == Encoding::AudioDeflateWithReference) {
             if (qFromBigEndian<quint32>(data.constData()) != AudioFrameDecoder::FramePayloadBytes) {
                 return false;
             }
@@ -616,7 +660,7 @@ public:
     void consume()
     {
         QMutexLocker lock(&m_mutex);
-        m_bytes -= m_queue.head().frame.payload.size();
+        m_bytes -= m_queue.head().frame.payload.size() + m_queue.head().frame.recordedReference.size();
         m_queue.dequeue();
         m_space.wakeOne();
     }
@@ -670,7 +714,7 @@ private:
                 m_error = true;
                 break;
             }
-            m_bytes += frame.payload.size();
+            m_bytes += frame.payload.size() + frame.recordedReference.size();
             m_queue.enqueue({m_reader->relativeUs(entry), std::move(frame)});
             notifyIfWaiting();
         }
@@ -831,6 +875,16 @@ void AvSessionPlayer::close()
     cancelOpen();
     stop();
     m_reader.reset();
+}
+
+bool AvSessionPlayer::hasRecordedReference() const
+{
+    return m_reader && m_reader->hasReference;
+}
+
+bool AvSessionPlayer::isSimulatedReference() const
+{
+    return m_reader && m_reader->simulatedReference;
 }
 
 qint64 AvSessionPlayer::durationMs() const

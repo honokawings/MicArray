@@ -51,6 +51,11 @@ set(MICARRAY_SOURCES
     src/media/noisereductionframedecoder.cpp
     src/media/noisereductiontypes.cpp
     src/media/noisereductionworker.cpp
+    src/media/livedirectionalbeamformer.cpp
+    src/media/liveresidualreferences.cpp
+    src/media/livebackgroundsuppressor.cpp
+    src/media/livespeechpostfilter.cpp
+    src/media/spatialspeechfilter.cpp
     src/media/wienernoisereducer.cpp
     src/media/videodecoder.cpp
     src/monitoring/healthmonitor.cpp
@@ -67,7 +72,6 @@ set(MICARRAY_SOURCES
     src/ui/monitoroutputpanel.cpp
     src/ui/parameterslider.cpp
     src/ui/workspacesplitter.cpp
-    src/ui/processingnodelistwidget.cpp
     src/ui/displayformat.cpp
     src/ui/mainwindow.cpp
     src/ui/uitheme.cpp
@@ -116,6 +120,11 @@ set(MICARRAY_HEADERS
     src/media/noisereductionframedecoder.h
     src/media/noisereductiontypes.h
     src/media/noisereductionworker.h
+    src/media/livedirectionalbeamformer.h
+    src/media/liveresidualreferences.h
+    src/media/livebackgroundsuppressor.h
+    src/media/livespeechpostfilter.h
+    src/media/spatialspeechfilter.h
     src/media/wienernoisereducer.h
     src/media/videodecoder.h
     src/monitoring/healthmonitor.h
@@ -132,7 +141,6 @@ set(MICARRAY_HEADERS
     src/ui/monitoroutputpanel.h
     src/ui/parameterslider.h
     src/ui/workspacesplitter.h
-    src/ui/processingnodelistwidget.h
     src/ui/displayformat.h
     src/ui/mainwindow.h
     src/ui/uitheme.h

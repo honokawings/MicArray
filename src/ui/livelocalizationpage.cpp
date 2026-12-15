@@ -239,7 +239,7 @@ bool LiveLocalizationPage::loadCalibrationProfile(
 void LiveLocalizationPage::buildUi()
 {
     // Match the Window surface painted by the neighbouring scrollable tabs.
-    setBackgroundRole(QPalette::Window);
+    setBackgroundRole(QPalette::Base);
     setAutoFillBackground(true);
     auto *root = new QVBoxLayout(this);
     root->setSpacing(12);

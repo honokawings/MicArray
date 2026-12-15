@@ -8,12 +8,32 @@
 
 namespace MicArray {
 
-int externalReferenceDeviceIndex(const QStringList &deviceNames, const QString &preferredName)
+int externalReferenceDeviceIndex(const QStringList &deviceNames, const QString &preferredName,
+                                 const QList<QByteArray> &deviceIds, const QByteArray &preferredId,
+                                 bool independent)
 {
     if (deviceNames.isEmpty()) {
         return -1;
     }
+    if (!preferredId.isEmpty() && (independent || !preferredName.isEmpty())) {
+        const int index = static_cast<int>(deviceIds.indexOf(preferredId));
+        if (index >= 0 && index < deviceNames.size()) {
+            return index;
+        }
+        if (independent) {
+            return -1;
+        }
+    }
     const auto found = deviceNames.indexOf(preferredName);
+    if (independent) {
+        // Upgrade an explicit, unambiguous name once. Never substitute the
+        // default input (often the built-in array) for an absent B3 receiver.
+        if (preferredName.isEmpty() || deviceNames.count(preferredName) != 1
+            || deviceIds.value(found).isEmpty()) {
+            return -1;
+        }
+        return static_cast<int>(found);
+    }
     return preferredName.isEmpty() || found < 0 ? 0 : static_cast<int>(found);
 }
 
@@ -27,7 +47,8 @@ ExternalReferenceInput::ExternalReferenceInput(NoiseReductionWorker *worker)
     connect(this, &ExternalReferenceInput::statusChanged, worker, &NoiseReductionWorker::externalReferenceStatusChanged);
 }
 
-void ExternalReferenceInput::setCapture(bool enabled, const QString &preferredName, int sampleRate)
+void ExternalReferenceInput::setCapture(bool enabled, const QString &preferredName, int sampleRate,
+                                        const QByteArray &preferredId, bool independent)
 {
     if (!enabled) {
         closeDevice();
@@ -46,6 +67,8 @@ void ExternalReferenceInput::setCapture(bool enabled, const QString &preferredNa
     }
     m_sampleRate = sampleRate;
     m_preferredName = preferredName;
+    m_preferredId = preferredId;
+    m_independent = independent;
     refreshDevice();
 }
 
@@ -53,10 +76,15 @@ void ExternalReferenceInput::refreshDevice()
 {
     const auto inputs = QMediaDevices::audioInputs();
     QStringList names;
+    QList<QByteArray> ids;
     for (const auto &device : inputs) {
         names.append(device.description());
+        ids.append(device.id());
     }
-    const int index = externalReferenceDeviceIndex(names, m_preferredName);
+    const int index = externalReferenceDeviceIndex(names, m_preferredName, ids, m_preferredId, m_independent);
+    if (m_independent && index >= 0) {
+        m_preferredId = ids.at(index);
+    }
     if (index >= 0 && m_source && inputs.at(index).id() == m_deviceId && m_source->state() != QAudio::StoppedState) {
         return;
     }
@@ -68,7 +96,13 @@ void ExternalReferenceInput::refreshDevice()
         emit inputChanged();
     }
     if (index < 0) {
-        emit statusChanged(tr("未检测到麦克风，B2 暂时静音"));
+        if (m_independent) {
+            emit statusChanged(m_preferredId.isEmpty()
+                ? tr("请选择 B3 参考输入，B1、B2 继续工作")
+                : tr("已选 B3 未连接，B1、B2 继续工作"));
+        } else {
+            emit statusChanged(tr("未检测到麦克风，参考输入暂无数据"));
+        }
         return;
     }
     const auto &device = inputs.at(index);
@@ -85,7 +119,7 @@ void ExternalReferenceInput::refreshDevice()
         }
     }
     if (!format.isValid()) {
-        emit statusChanged(tr("麦克风“%1”未提供有效的音频格式，B2 暂时静音").arg(device.description()));
+        emit statusChanged(tr("麦克风“%1”未提供有效的音频格式，参考输入暂无数据").arg(device.description()));
         return;
     }
     m_source = new QAudioSource(device, format, this);
@@ -93,7 +127,7 @@ void ExternalReferenceInput::refreshDevice()
     QIODevice *stream = m_source->start();
     if (!stream || m_source->error() != QAudio::NoError) {
         closeDevice();
-        emit statusChanged(tr("无法打开麦克风“%1”，B2 暂时静音").arg(device.description()));
+        emit statusChanged(tr("无法打开麦克风“%1”，参考输入暂无数据").arg(device.description()));
         return;
     }
     emit statusChanged({});
@@ -103,7 +137,7 @@ void ExternalReferenceInput::refreshDevice()
     connect(m_source, &QAudioSource::stateChanged, m_source, [this, name = device.description()](QAudio::State state) {
         if (state == QAudio::StoppedState && m_source->error() != QAudio::NoError) {
             emit inputChanged();
-            emit statusChanged(tr("麦克风“%1”采集已中断，B2 暂时静音").arg(name));
+            emit statusChanged(tr("麦克风“%1”采集已中断，参考输入暂无数据").arg(name));
         }
     });
 }

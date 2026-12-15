@@ -75,6 +75,11 @@ double bandTaper(double frequencyHz)
 
 int wrappedIndex(int index, int size)
 {
+    // The heatmap reads three wrapped neighbours per direction and baseline.
+    // FFT lengths are normally powers of two. Unsigned masking also wraps negative delays.
+    if ((size & (size - 1)) == 0) {
+        return static_cast<unsigned>(index) & static_cast<unsigned>(size - 1);
+    }
     const int wrapped = index % size;
     return wrapped >= 0 ? wrapped : wrapped + size;
 }

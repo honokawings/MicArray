@@ -11,6 +11,7 @@
 #include <QtEndian>
 
 #include <complex>
+#include <bit>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -334,10 +335,34 @@ private slots:
     void automaticGainControlConvergesAndLimitsOutput();
     void automaticGainControlRejectsInvalidConfiguration();
     void noiseReductionWorkerCapturesRequestedBypassedStages();
+    void spatialSpeechPreservesRawAmplitudeAndLastHop();
+    void speechPostfilterPreservesPhaseAndProtectsTargetDirection_data();
+    void speechPostfilterPreservesPhaseAndProtectsTargetDirection();
+    void switchingLiveSpeechModesPreservesPendingSamples();
+    void liveReferencesProtectAAndRecoverWithoutUsb_data();
+    void broadbandReferenceSelectsSpatialRejectionWithoutPointMarkers();
+    void liveReferencesProtectAAndRecoverWithoutUsb();
+    void liveSideReferencesPreserveWeakSpeech();
+    void clarityKeepsOnAxisHarmonicsWithLeakedUsb();
+    void clarityLimitsCascadedSpectralTilt();
+    void claritySoftensSustainedEdgeWithoutRetuning();
+    void clarityTunesTrebleAndVowelsIndependently();
+    void clarityKeepsNarrowTargetBesideBroadbandReference();
+    void clarityDistinguishesRumbleFromVoicedBass();
+    void clarityManualMarkerOverridesOnlyItsSelectedDirection();
+    void liveSuppressionFollowsMovedMarker_data();
+    void liveSuppressionFollowsMovedMarker();
+    void unrelatedReferenceDoesNotLockAtStartup();
+    void liveBackgroundProtectsHarmonicsAndLeavesUpperBandUnchanged();
+    void liveSpeechPreservesOnAxisPhaseAfterRetarget_data();
+    void liveSpeechPreservesOnAxisPhaseAfterRetarget();
+    void liveSpeechKeepsInterferenceDownThroughBriefPauses();
     void noiseReductionWorkerCapturesConfiguredPostProcessingOrder();
     void noiseReductionWorkerStopsCapturingWhenStagesAreCleared();
     void noiseReductionWorkerKeepsFpgaLogicalChannelMapping();
     void externalReferenceSelectsTheFirstMatchingInput();
+    void recordedB3IsIsolatedFromLiveCaptureAndClearsOnGap();
+    void b3ArchiveTapRequiresConsentAndIgnoresListeningGain();
     void externalReferenceConvertsPartialStereoPacketsAndClearsStaleAudio();
     void externalReferenceReplacesOnlyB2InTheProcessingChain();
     void noiseReductionWorkerUsesSoftwareBeamformingDirections();
@@ -356,6 +381,8 @@ private slots:
     void filtersDenoisedWorkerOutputWhileMonitoringIsDisabled();
     void noiseReductionWorkerHonorsPostProcessingOrder();
     void computesNoiseReductionSpectrumAndSaturatingMonitorGain();
+    void clarityMonitorLimitsPeaksAcrossBlocksAndRestoresQuietSamples_data();
+    void clarityMonitorLimitsPeaksAcrossBlocksAndRestoresQuietSamples();
 };
 
 void MediaTest::decodesJpegPayload()
@@ -1163,6 +1190,15 @@ void MediaTest::boundsPcm16MonitorBufferAndPreservesUnreadSuffix()
     AudioMonitorBuffer buffer;
     buffer.configure(48000, 250);
 
+    // Interactive marker monitoring starts earlier with the same queue
+    // capacity. The standard monitor keeps its original prefill.
+    constexpr qsizetype interactive = 3840;
+    QCOMPARE(buffer.append(QByteArray(2 * interactive - 2, 'x')), qsizetype(0));
+    QVERIFY(!buffer.readyToStart(interactive));
+    QCOMPARE(buffer.append(QByteArray(2, 'x')), qsizetype(0));
+    QVERIFY(buffer.readyToStart(interactive));
+    QVERIFY(!buffer.readyToStart());
+    buffer.clear();
     QCOMPARE(buffer.append(QByteArray(23998, 'a')), qsizetype(0));
     QCOMPARE(buffer.availableBytes(), qsizetype(23998));
     QVERIFY(!buffer.readyToStart());
@@ -3108,6 +3144,749 @@ void MediaTest::automaticGainControlRejectsInvalidConfiguration()
     QVERIFY(!control.configure(48000, settings));
 }
 
+void MediaTest::liveSpeechPreservesOnAxisPhaseAfterRetarget_data()
+{
+    QTest::addColumn<bool>("clarity");
+    QTest::newRow("original") << false;
+    QTest::newRow("clarity") << true;
+}
+
+void MediaTest::liveSpeechPreservesOnAxisPhaseAfterRetarget()
+{
+    QFETCH(bool, clarity);
+    LiveDirectionalBeamformer filter;
+    constexpr int bin = 139;
+    filter.configure(bin, bin);
+    filter.setClarity(clarity);
+    filter.focusSide(0, -33, -12, 1.f);
+    filter.focusSide(1, 20, 15, 1.f);
+    const auto geometry = createDefaultArrayGeometry();
+    const double omega = 2 * std::numbers::pi * bin * 48000.0 / 4096.0;
+    for (const auto azimuth : {-23.0, 36.0}) {
+        filter.setDirection(azimuth, 19.0);
+        const auto direction = directionFromAngles(azimuth, 19.0);
+        std::array<std::complex<float>, 48> input;
+        for (int h = 0; h < 90; ++h) {
+            const auto speech = std::polar(0.55f, float(h * 1.24));
+            const auto interferer = std::polar(2.0f, float(h * 0.78));
+            for (int i = 0; i < 48; ++i) {
+                const auto &mic = geometry[i];
+                const double delay = (direction.x() * mic.xMeters + direction.y() * mic.yMeters)
+                    / BeamSoundSpeedMetresPerSecond;
+                input[i] = speech * std::polar(1.0f, float(-omega * delay));
+                if (h < 70) input[i] += interferer * std::polar(1.0f, float(i * 1.17));
+            }
+            if (h == 75) filter.focusSide(1, azimuth, 19., 1.f);
+            if (h == 82) filter.focusSide(0, azimuth, 19., 0.f);
+            const auto result = filter.process(bin, input.data(), h % 6);
+            QVERIFY(std::isfinite(std::abs(result)));
+            if (h > 80) QVERIFY(std::abs(result - speech) < 2.e-4f);
+        }
+    }
+}
+
+void MediaTest::liveSpeechKeepsInterferenceDownThroughBriefPauses()
+{
+    // Broadcast bass continues through brief pauses in the higher speech bands.
+    // Reopening unfiltered A across all bins would make the bass leap back up.
+    using C = std::complex<float>;
+    constexpr int first = 10, last = 223, bass = 29;
+    LiveDirectionalBeamformer filter;
+    filter.configure(first, last);
+    const auto geometry = createDefaultArrayGeometry();
+    const auto other = directionFromAngles(-42.0, -18.0);
+    std::array<std::array<C, 48>, last + 1> phase;
+    std::vector<C> spectra((last + 1) * 48);
+    for (int bin = first; bin <= last; ++bin) {
+        for (int ch = 0; ch < 48; ++ch) {
+            const auto &mic = geometry[ch];
+            const double dt = (mic.xMeters * other.x() + mic.yMeters * other.y())
+                / BeamSoundSpeedMetresPerSecond;
+            phase[bin][ch] = std::polar(1.f, float(-2 * std::numbers::pi * bin * 48000 / 4096 * dt));
+        }
+    }
+    float worst = 0.f;
+    for (int hop = 0; hop < 160; ++hop) {
+        const bool pause = hop >= 100 && hop % 17 < 3;
+        const C broadcast = std::polar(1.f, 0.51f * hop);
+        for (int bin = first; bin <= last; ++bin) {
+            for (int ch = 0; ch < 48; ++ch) {
+                spectra[48 * bin + ch] = pause && bin != bass ? C(1.f, 0.f)
+                    : broadcast * phase[bin][ch];
+            }
+        }
+        filter.updateTargetPresence(spectra.data());
+        const C output = filter.process(bass, spectra.data() + bass * 48, hop % 6);
+        if (hop >= 100) worst = std::max(worst, std::abs(output));
+    }
+    QVERIFY2(worst < 0.12f, qPrintable(QString::number(worst)));
+}
+
+void MediaTest::liveSuppressionFollowsMovedMarker_data()
+{
+    QTest::addColumn<bool>("enhanced");
+    QTest::newRow("original") << false;
+    QTest::newRow("dual-marker") << true;
+}
+
+void MediaTest::liveSuppressionFollowsMovedMarker()
+{
+    QFETCH(bool, enhanced);
+    using C = std::complex<float>;
+    const auto geometry = createDefaultArrayGeometry();
+    const ContinuousDirectionTarget noise{-36,-26}, away{49,28}, other{58,39}, target{8,-24};
+    const auto direction = directionFromAngles(noise.azimuthDegrees,noise.elevationDegrees);
+    constexpr int first = 76, last = 105;
+    std::array<std::array<C,48>,last-first+1> manifold{};
+    for (int k=first; k<=last; ++k) {
+        for (int ch=0; ch<48; ++ch) {
+            const auto &mic=geometry[ch];
+            const double seconds=(direction.x()*mic.xMeters+direction.y()*mic.yMeters)/BeamSoundSpeedMetresPerSecond;
+            manifold[k-first][ch]=std::polar(1.f,float(-2*std::numbers::pi*k*(48000./4096)*seconds));
+        }
+    }
+    for (bool moveB2 : {false,true}) {
+        LiveResidualReferences filter;
+        filter.setEnhancedUsb(enhanced);
+        std::array<C,LiveResidualReferences::Bins> out{};
+        std::array<C,48> channels{};
+        auto point = [&](ContinuousDirectionTarget d) {
+            const double coefficient = enhanced ? 10.0 : 5.0;
+            filter.configure(target, moveB2 ? other : d, moveB2 ? d : other, coefficient, coefficient);
+        };
+        point(away);
+        std::array<double,3> outputEnergy{};
+        std::array<double,3> coverage{};
+        std::mt19937 rng(116);
+        std::uniform_real_distribution<float> uniform(-1,1);
+        for (int frame=0; frame<180; ++frame) {
+            if (frame==60) point(noise);
+            if (frame==120) point(away);
+            filter.beginFrame();
+            for (int k=first; k<=last; ++k) {
+                const C n=std::polar(1.f, uniform(rng)*3.f);
+                for (int ch=0; ch<48; ++ch) channels[ch]=manifold[k-first][ch]*n;
+                out[k]=.18f*n;
+                filter.observe(k,channels.data(),out[k]);
+            }
+            filter.apply(out);
+            if (enhanced && frame == 62)
+                QVERIFY(filter.selectedFraction(90, true) > .94f);
+            if (enhanced && frame == 130)
+                QVERIFY(filter.selectedFraction(90, true) < .35f);
+            if (frame%60>=35) coverage[frame/60] += filter.selectedFraction((first+last)/2);
+            if (frame%60>=35)
+                for (int k=first; k<=last; ++k) outputEnergy[frame/60]+=std::norm(out[k]);
+        }
+        QVERIFY(coverage[1] > coverage[0] + 3.0);
+        QVERIFY(coverage[1] > coverage[2] + 3.0);
+        QVERIFY(outputEnergy[1] < .4*outputEnergy[0]);
+        QVERIFY(outputEnergy[1] < .4*outputEnergy[2]);
+    }
+}
+
+void MediaTest::clarityKeepsOnAxisHarmonicsWithLeakedUsb()
+{
+    using C = std::complex<float>;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(true);
+    filter.configure({}, {40, 5}, {-35, -7}, 5, 5);
+    std::array<C, LiveResidualReferences::Bins> reference{}, output{};
+    std::array<C, 48> input{};
+    // A sustained voiced chord leaking into the USB microphone has no blocked component.
+    constexpr std::array<int, 8> tones{26, 39, 52, 65, 78, 91, 104, 117};
+    for (int frame = 0; frame < 180; ++frame) {
+        for (int k : tones) reference[k] = std::polar(.12f, float(k * frame * .013));
+        filter.externalFrame(reference, .12f);
+        filter.beginFrame();
+        for (int k : tones) {
+            output[k] = .04f * reference[k];
+            input.fill(output[k]);
+            filter.observe(k, input.data(), output[k]);
+        }
+        filter.apply(output);
+        for (int k : tones) QVERIFY(std::abs(output[k] - .04f * reference[k]) < 1.e-5f);
+    }
+}
+
+void MediaTest::liveSideReferencesPreserveWeakSpeech()
+{
+    using C = std::complex<float>;
+    constexpr int bin = 144;
+    const auto geometry = createDefaultArrayGeometry();
+    const std::array<ContinuousDirectionTarget, 2> sides{{{-35, 6}, {42, -12}}};
+    for (int side = 0; side < 2; ++side) {
+        LiveResidualReferences filter;
+        filter.configure({}, sides[0], sides[1], side == 0 ? 5 : 0, side == 1 ? 5 : 0);
+        const auto u = directionFromAngles(sides[side].azimuthDegrees, sides[side].elevationDegrees);
+        std::array<C, 48> phase{}, snapshot{};
+        std::array<C, LiveResidualReferences::Bins> output{};
+        for (int ch = 0; ch < 48; ++ch) {
+            const auto &mic = geometry[ch];
+            const double delay = (u.x()*mic.xMeters + u.y()*mic.yMeters) / BeamSoundSpeedMetresPerSecond;
+            phase[ch] = std::polar(1.f, float(-2*std::numbers::pi*bin*(48000./4096)*delay));
+        }
+        float residualPower = 0, originalPower = 0;
+        std::mt19937 rng(4181);
+        std::uniform_real_distribution<float> random(-1, 1);
+        for (int hop = 0; hop < 200; ++hop) {
+            const C speech = .035f * C(random(rng), random(rng));
+            const C noise = hop < 140 ? C(random(rng), random(rng)) : C{};
+            for (int ch = 0; ch < 48; ++ch) snapshot[ch] = speech + phase[ch]*noise;
+            output[bin] = speech + .35f*noise;
+            filter.beginFrame();
+            filter.observe(bin, snapshot.data(), output[bin]);
+            filter.apply(output);
+            if (hop >= 70 && hop < 140) {
+                residualPower += std::norm(output[bin] - speech);
+                originalPower += std::norm(.35f*noise);
+            }
+            if (hop >= 185) QVERIFY(std::abs(output[bin] - speech) < 2.e-5f);
+        }
+        QVERIFY(residualPower < .23f*originalPower);
+    }
+}
+
+void MediaTest::broadbandReferenceSelectsSpatialRejectionWithoutPointMarkers()
+{
+    using C = LiveResidualReferences::Complex;
+    LiveResidualReferences ref;
+    ref.setEnhancedUsb(true);
+    ref.configure({}, {50, 20}, {-40, -20}, 0, 0);
+    std::array<C, 48> microphones;
+    std::array<C, LiveResidualReferences::Bins> usb{}, output{};
+    std::mt19937 engine(1207);
+    std::normal_distribution<float> sample(0, .1f);
+    for (int frame = 0; frame < 120; ++frame) {
+        for (int k = 80; k <= 210; ++k) usb[k] = C{sample(engine), sample(engine)};
+        ref.externalFrame(usb, .1f);
+        ref.beginFrame();
+        for (int k = 80; k <= 210; ++k) {
+            // Alternating signs yield an off-axis component with zero average.
+            for (int j = 0; j < 48; ++j) microphones[j] = j % 2 ? -usb[k] : usb[k];
+            output[k] = .18f * usb[k];
+            ref.observe(k, microphones.data(), output[k]);
+        }
+        ref.apply(output);
+    }
+    QVERIFY(ref.selectedFraction(120) > .96f);
+    QVERIFY(ref.coverage()[2] > .70f);
+    QCOMPARE(ref.coverage()[0], 0.f);
+    QCOMPARE(ref.coverage()[1], 0.f);
+    ref.clearExternal();
+    QCOMPARE(ref.coverage()[2], 0.f);
+    QVERIFY(!ref.receiving());
+    // Both modes disengage the reference. Manual keeps more of the original
+    // steered signal when the operator has not selected any interference.
+    QVERIFY(ref.selectedFraction(120, true) < .2f);
+    QVERIFY(ref.selectedFraction(120) > .6f && ref.selectedFraction(120) < .8f);
+}
+
+void MediaTest::unrelatedReferenceDoesNotLockAtStartup()
+{
+    using C = LiveResidualReferences::Complex;
+    LiveResidualReferences ref;
+    ref.setEnhancedUsb(true);
+    ref.configure({}, {55, 15}, {-40, 20}, 0, 0);
+    std::array<C,48> channels;
+    std::array<C,LiveResidualReferences::Bins> usb{}, out{};
+    std::mt19937 rng(109);
+    std::normal_distribution<float> random(0.f, .1f);
+    // At startup there used to be just one valid pair at extreme lags.
+    // Normalizing a single pair gives perfect but meaningless coherence.
+    for (int frame = 0; frame < 72; ++frame) {
+        for (int k = 21; k < 390; ++k) usb[k] = {random(rng), random(rng)};
+        ref.externalFrame(usb, .1f);
+        ref.beginFrame();
+        for (int k = 21; k < 390; ++k) {
+            const C noise{random(rng), random(rng)};
+            for (int ch = 0; ch < 48; ++ch) channels[ch] = ch % 2 ? noise : -noise;
+            out[k] = .2f * noise;
+            ref.observe(k, channels.data(), out[k]);
+        }
+        ref.apply(out);
+        QVERIFY(ref.selectedFraction(120, true) < .25f);
+        QVERIFY(ref.coverage()[2] < .01f);
+    }
+}
+
+void MediaTest::liveReferencesProtectAAndRecoverWithoutUsb_data()
+{
+    QTest::addColumn<bool>("clarity");
+    QTest::newRow("original") << false;
+    QTest::newRow("clarity") << true;
+}
+
+void MediaTest::liveReferencesProtectAAndRecoverWithoutUsb()
+{
+    QFETCH(bool, clarity);
+    using C = std::complex<float>;
+    constexpr int noiseBin = 126, speechBin = 175;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(clarity);
+    // Isolate USB target leakage. In clarity an enabled marker placed on A
+    // is now an explicit suppression request, covered separately below.
+    filter.configure({}, {}, {}, clarity ? 0 : 5, clarity ? 0 : 5);
+    const auto geometry = createDefaultArrayGeometry();
+    const auto u = directionFromAngles(48, 7);
+    std::array<C,48> noisePhase{}, snapshot{};
+    std::array<C,LiveResidualReferences::Bins> usb{}, output{};
+    for (int i = 0; i < 48; ++i) {
+        const auto &m = geometry[i];
+        const double tau = (m.xMeters*u.x() + m.yMeters*u.y()) / BeamSoundSpeedMetresPerSecond;
+        noisePhase[i] = std::polar(1.f, float(-2*std::numbers::pi*noiseBin*(48000.0/4096)*tau));
+    }
+    std::mt19937 rng(784);
+    std::uniform_real_distribution<float> random(-1,1);
+    for (int frame = 0; frame < 240; ++frame) {
+        const C n{random(rng),random(rng)}, s{random(rng),random(rng)};
+        usb[noiseBin] = n;
+        usb[speechBin] = s*.1f; // leakage of on-axis speech into USB
+        if (frame < 170) filter.externalFrame(usb, .06f);
+        filter.beginFrame();
+        for (int ch = 0; ch < 48; ++ch) snapshot[ch] = noisePhase[ch]*n;
+        filter.observe(noiseBin, snapshot.data(), n*.2f);
+        snapshot.fill(s);
+        filter.observe(speechBin, snapshot.data(), s);
+        output[noiseBin] = n*.2f;
+        output[speechBin] = s;
+        filter.apply(output);
+        QVERIFY(std::abs(output[speechBin]-s) < 1.e-5f);
+        if (frame == 160) {
+            QVERIFY(filter.receiving());
+            QVERIFY(filter.marginalDb() > 0);
+            QVERIFY(std::abs(output[noiseBin]) < .65f*std::abs(n*.2f));
+        }
+        if (frame == 239) {
+            QVERIFY(!filter.receiving());
+            QVERIFY(std::abs(output[noiseBin]-n*.2f) < 1.e-4f);
+        }
+    }
+}
+
+void MediaTest::clarityLimitsCascadedSpectralTilt()
+{
+    using C = LiveResidualReferences::Complex;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(true);
+    filter.configure({}, {40, 5}, {-35, -7}, 0, 0);
+    std::array<C, 48> input{};
+    std::array<C, LiveResidualReferences::Bins> output{};
+    // A plus a stronger, spatially distinct signal. Impose a 22 dB tilt
+    // and a moving narrow notch downstream of a partially cleaned beam.
+    for (int pass = 0; pass < 2; ++pass) {
+        filter.reset();
+        QCOMPARE(filter.deepRejection(), 0.f);
+        for (int frame = 0; frame < 140; ++frame) {
+            const C phase = std::polar(1.f, .3f * frame);
+            for (int ch = 0; ch < 48; ++ch)
+                input[ch] = phase * (ch % 2 ? 1.f : -.2f);
+            filter.beginFrame();
+            for (int k = 9; k < 300; ++k) {
+                const C beam = .105f * phase;
+                filter.observe(k, input.data(), beam);
+                output[k] = beam * (k < 80 ? .21f : 2.7f);
+            }
+            const int notch = 150 + (frame % 2);
+            output[notch] *= .12f;
+            filter.apply(output);
+            if (frame < 100) continue;
+            const float lower = std::abs(output[40]);
+            const float higher = std::abs(output[200]);
+            QVERIFY(lower > 0.f && higher > 0.f);
+            QVERIFY(higher < 5.f * lower);
+            QVERIFY(std::abs(output[notch]) > .4f * std::abs(output[155]));
+            QVERIFY(std::abs(std::arg(output[40] * std::conj(phase))) < 1.e-4f);
+        }
+    }
+}
+
+void MediaTest::claritySoftensSustainedEdgeWithoutRetuning()
+{
+    using C = LiveResidualReferences::Complex;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(true);
+    filter.configure({}, {40, 5}, {-35, -7}, 0, 0);
+    std::array<C, 48> input{};
+    std::array<C, LiveResidualReferences::Bins> output{};
+    const C phase = std::polar(1.f, .63f);
+    for (int ch = 0; ch < 48; ++ch)
+        input[ch] = phase * (ch % 2 ? 1.f : -.2f);
+
+    // Leave identical probes near 1.8 and 3.7 kHz in every scene. Change
+    // only their surroundings, well outside the local timbre smoother.
+    const auto run = [&](bool bright, int hops) {
+        for (int frame = 0; frame < hops; ++frame) {
+            filter.beginFrame();
+            output.fill({});
+            for (int k = 9; k < 600; ++k) {
+                const bool resonance = std::abs(k - 158) <= 1;
+                const C beam = (resonance ? .84f : .105f) * phase;
+                filter.observe(k, input.data(), beam);
+                const bool upper = bright && k >= 270 && k < 380 && std::abs(k - 315) > 14;
+                output[k] = beam * (resonance ? .75f : (k < 146 || upper ? 1.f : .015f));
+            }
+            output[315] = .04f * phase;
+            filter.apply(output);
+        }
+        return output;
+    };
+    const auto balanced = run(false, 130);
+    const auto sharp = run(true, 130);
+    for (int k : {158, 315}) {
+        QVERIFY(std::abs(sharp[k]) > .1f * std::abs(balanced[k]));
+        QVERIFY(std::abs(sharp[k]) < .80f * std::abs(balanced[k]));
+        QVERIFY(std::abs(std::arg(sharp[k] * std::conj(phase))) < 1.e-4f);
+    }
+    const auto released = run(false, 240);
+    QVERIFY(std::abs(released[315] - balanced[315]) < .02f * std::abs(balanced[315]));
+    filter.reset();
+    const auto first = run(false, 1);
+    run(true, 130);
+    filter.reset();
+    const auto restarted = run(false, 1);
+    QCOMPARE(restarted[315], first[315]);
+}
+
+void MediaTest::clarityTunesTrebleAndVowelsIndependently()
+{
+    using C = LiveResidualReferences::Complex;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(true);
+    filter.configure({}, {40, 5}, {-35, -7}, 0, 0);
+    const C phase = std::polar(1.f, .63f);
+    const auto process = [&](LiveResidualReferences &state, int frame) {
+        // The alternating side component is independent of the coherent voice.
+        std::array<C, 48> input{};
+        for (int ch = 0; ch < 48; ++ch)
+            input[ch] = phase * ((ch + frame) % 2 ? 1.f : -.2f);
+        state.beginFrame();
+        std::array<C, LiveResidualReferences::Bins> output{};
+        for (int k = 9; k < 600; ++k) {
+            const C beam = .105f * phase;
+            state.observe(k, input.data(), beam);
+            output[k] = (k < 146 || (k >= 270 && k < 380)) ? beam : .015f * beam;
+        }
+        state.apply(output);
+        return output;
+    };
+    for (int frame = 0; frame < 130; ++frame)
+        process(filter, frame);
+
+    // Start all comparisons at exactly the same hop with identical history.
+    const auto adjusted = [&](int treble, int vowels) {
+        auto copy = filter;
+        copy.setVoiceBalance(treble, vowels);
+        return process(copy, 130);
+    };
+    const auto both = adjusted(100, 100);
+    const auto bypass = adjusted(0, 0);
+    const auto trebleOnly = adjusted(100, 0);
+    const auto vowelsOnly = adjusted(0, 100);
+    const auto half = adjusted(50, 50);
+    const auto defaults = process(filter, 130);
+    QCOMPARE(trebleOnly[60], bypass[60]);
+    QCOMPARE(vowelsOnly[315], bypass[315]);
+    QCOMPARE(vowelsOnly[60], both[60]);
+    QCOMPARE(trebleOnly[315], both[315]);
+    QVERIFY(std::abs(both[60]) > 1.05f * std::abs(bypass[60]));
+    QVERIFY(std::abs(both[315]) < .85f * std::abs(bypass[315]));
+    for (int k : {60, 315}) {
+        QCOMPARE(defaults[k], both[k]);
+        QVERIFY(std::abs(std::arg(half[k] * std::conj(phase))) < 1.e-4f);
+        const float midpoint = std::abs(both[k]) * std::abs(bypass[k]);
+        QVERIFY(std::abs(std::norm(half[k]) - midpoint) < 1.e-5f * midpoint);
+    }
+}
+
+void MediaTest::clarityKeepsNarrowTargetBesideBroadbandReference()
+{
+    using C = LiveResidualReferences::Complex;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(true);
+    filter.configure({}, {52, 15}, {-45, 31}, 0, 0);
+    std::array<C, 48> x;
+    std::array<C, LiveResidualReferences::Bins> ref{}, out{};
+    std::mt19937 engine(15217);
+    std::normal_distribution<float> noise(0, .09f);
+    constexpr int center = 155;
+    float targetEnergy = 0.f, recovered = 0.f, leakage = 0.f, nuisance = 0.f;
+    for (int hop = 0; hop < 180; ++hop) {
+        for (int k = 75; k < 252; ++k)
+            ref[k] = {noise(engine), noise(engine)};
+        filter.externalFrame(ref, .1f);
+        filter.beginFrame();
+        const bool syllable = hop >= 100 && hop % 12 < 4;
+        const C voice = std::polar(.065f, .37f * hop);
+        for (int k = 75; k < 252; ++k) {
+            for (int ch = 0; ch < 48; ++ch)
+                x[ch] = ch % 2 ? ref[k] : -ref[k];
+            out[k] = .15f * ref[k];
+            // A short voiced component occupies one bin while its neighbours
+            // continue to report a strong interferer on the independent mic.
+            if (k == center && syllable) {
+                x.fill(voice);
+                out[k] = voice;
+            }
+            filter.observe(k, x.data(), out[k]);
+        }
+        filter.apply(out);
+        if (hop >= 100 && syllable) {
+            targetEnergy += std::norm(voice);
+            recovered += std::norm(out[center]);
+            leakage += std::norm(out[center + 4]);
+            nuisance += std::norm(.15f * ref[center + 4]);
+        }
+    }
+    QVERIFY(targetEnergy > 0.f && nuisance > 0.f);
+    QVERIFY2(recovered > .65f * targetEnergy, qPrintable(QString::number(recovered / targetEnergy)));
+    QVERIFY(leakage < .15f * nuisance);
+}
+
+void MediaTest::clarityDistinguishesRumbleFromVoicedBass()
+{
+    using C = LiveResidualReferences::Complex;
+    const auto measure = [](bool voiced) {
+        LiveResidualReferences filter;
+        filter.setEnhancedUsb(true);
+        filter.configure({}, {}, {}, 0., 0.);
+        std::array<C, 48> x{};
+        std::array<C, LiveResidualReferences::Bins> out{};
+        for (int hop = 0; hop < 105; ++hop) {
+            filter.beginFrame();
+            out.fill({});
+            for (int k = 9; k < 210; ++k) {
+                // Both have the same fundamental. Only the voiced input has
+                // a harmonic series and mid-band support at A.
+                if (k == 10 || (voiced && k % 10 == 0)) {
+                    out[k] = std::polar(1.f / (k/10), .2f * hop);
+                    x.fill(out[k]);
+                } else {
+                    for (int ch = 0; ch < 48; ++ch)
+                        x[ch] = C(ch % 2 ? .04f : -.04f, 0.f);
+                    out[k] = C(.004f, 0.f);
+                }
+                filter.observe(k, x.data(), out[k]);
+            }
+            filter.apply(out);
+        }
+        return std::abs(out[10]);
+    };
+    const float rumble = measure(false);
+    const float voice = measure(true);
+    QVERIFY(rumble < .5f);
+    QVERIFY2(voice > .75f, qPrintable(QString::number(voice)));
+    QVERIFY(voice > rumble * 1.6f);
+}
+
+
+void MediaTest::clarityManualMarkerOverridesOnlyItsSelectedDirection()
+{
+    using C = std::complex<float>;
+    LiveResidualReferences filter;
+    filter.setEnhancedUsb(true);
+    std::array<C,48> input;
+    std::array<C,LiveResidualReferences::Bins> output;
+    const C signal(.2f, -.15f);
+    input.fill(signal);
+    const auto measure = [&](double b1, double b2) {
+        filter.configure({}, {.4, -.2}, {-.6, .3}, b1, b2);
+        for (int hop = 0; hop < 45; ++hop) {
+            filter.beginFrame();
+            output.fill({});
+            for (int bin = 60; bin < 300; ++bin) {
+                output[bin] = signal;
+                filter.observe(bin, input.data(), signal);
+            }
+            filter.apply(output);
+        }
+        return std::abs(output[153]);
+    };
+    // Let the clarity mode's syllable recovery settle before comparing levels.
+    measure(0, 0);
+    const float normal = measure(0, 0);
+    QVERIFY(std::abs(normal - std::abs(signal)) < .001f);
+    const float first = measure(10, 0);
+    QVERIFY(first < .15f * normal);
+    QVERIFY(filter.coverage()[0] > .8f && filter.coverage()[1] < .01f);
+    const float second = measure(0, 10);
+    QVERIFY(std::abs(first - second) < .001f);
+    QVERIFY(filter.coverage()[1] > .8f && filter.coverage()[0] < .01f);
+    const float both = measure(10, 10);
+    QVERIFY(std::abs(first - both) < .001f);
+    QVERIFY(std::abs(normal - measure(0, 0)) < .001f);
+    QCOMPARE(LiveResidualReferences::overlap({179, 10}, {-179, 10}), 1.f);
+    QCOMPARE(LiveResidualReferences::overlap({0, 10}, {0, 20}), 0.f);
+}
+
+void MediaTest::liveBackgroundProtectsHarmonicsAndLeavesUpperBandUnchanged()
+{
+    using Spectrum = std::array<std::complex<float>, 400>;
+    auto run = [](Spectrum input, float presence = 0) {
+        LiveBackgroundSuppressor filter;
+        Spectrum output;
+        for (int hop = 0; hop < 120; ++hop) {
+            output = input;
+            filter.process(output, presence);
+            if (hop < 23 && output != input) return Spectrum{};
+        }
+        filter.reset();
+        auto restart = input;
+        filter.process(restart);
+        return restart == input ? output : Spectrum{};
+    };
+    Spectrum flat;
+    flat.fill({1, 0});
+    auto noise = run(flat);
+    QVERIFY(std::abs(noise[30]) < 0.5f);
+    QCOMPARE(noise[65], flat[65]);
+    QCOMPARE(noise[150], flat[150]);
+    auto onAxis = run(flat, 1);
+    QVERIFY(std::abs(onAxis[30]) > std::abs(noise[30]) + 0.22f);
+    Spectrum voiced{};
+    for (int k = 1; k <= 10; ++k) voiced[14 * k] = {0, 1.0f / k};
+    auto protectedVoice = run(voiced);
+    for (int k = 1; k <= 6; ++k)
+        QVERIFY(std::abs(protectedVoice[14 * k]) > 0.85f * std::abs(voiced[14 * k]));
+}
+
+void MediaTest::switchingLiveSpeechModesPreservesPendingSamples()
+{
+    SpatialSpeechFilter filter;
+    filter.setProfile(SpatialSpeechProfile::live());
+    const QByteArray audio(200 * AudioFrameDecoder::BytesPerSamplePoint, 0);
+    qsizetype emitted = 0;
+    for (int packet = 0; packet < 80; ++packet) {
+        if (packet == 27 || packet == 53 || packet == 67)
+            filter.setProfile(SpatialSpeechProfile::live(packet != 67, packet == 53));
+        if (packet == 31 || packet == 57) {
+            filter.setProfile(SpatialSpeechProfile::live(true, true, true));
+            filter.setDirection(8, -24);
+            filter.setReferences({8, -24}, {-36, -26}, {8, -24}, 5., 5.);
+        }
+        if (packet == 40) filter.setReferences({8, -24}, {8, -24}, {36, 10}, 5., 5.);
+        if (packet == 43) filter.clearExternalReference();
+        const auto out = filter.process(audio);
+        for (float sample : out) QCOMPARE(sample, 0.f);
+        emitted += out.size();
+    }
+    emitted += filter.flush().size();
+    QCOMPARE(emitted, qsizetype(80 * 200));
+}
+
+void MediaTest::speechPostfilterPreservesPhaseAndProtectsTargetDirection_data()
+{
+    QTest::addColumn<bool>("clarity");
+    QTest::newRow("original") << false;
+    QTest::newRow("clarity") << true;
+}
+
+void MediaTest::speechPostfilterPreservesPhaseAndProtectsTargetDirection()
+{
+    QFETCH(bool, clarity);
+    LiveSpeechPostfilter filter;
+    filter.setEnhanced(clarity);
+    auto render = [&](bool onAxis) {
+        std::array<std::complex<float>, 701> spectrum{};
+        for (int hop = 0; hop < 150; ++hop) {
+            spectrum.fill({0, 1});
+            for (int b = 0; b < 701; ++b)
+                filter.observe(b, onAxis ? 1.f : .003f, onAxis ? .01f : 15.f, onAxis ? 1.f : 100.f);
+            filter.apply(spectrum);
+        }
+        return spectrum;
+    };
+    const auto off = render(false);
+    filter.reset();
+    const auto on = render(true);
+    QVERIFY(std::abs(on[100]) > std::abs(off[100]) + .12f);
+    QVERIFY(std::abs(off[100]) >= (clarity ? .29f : .59f));
+    QVERIFY(std::abs(off[500]) < .5f);
+    for (auto value : on) {
+        QVERIFY(std::isfinite(value.imag()) && value.imag() > 0);
+        QCOMPARE(value.real(), 0.f);
+    }
+    filter.reset();
+    const auto repeated = render(false);
+    QCOMPARE(repeated[100], off[100]);
+}
+
+void MediaTest::spatialSpeechPreservesRawAmplitudeAndLastHop()
+{
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const QString path = folder.filePath(QStringLiteral("identity.mspf"));
+    constexpr int fftSize = 512;
+    constexpr int channelCount = AudioFrameDecoder::ChannelCount;
+    constexpr int samplesPerFrame = AudioFrameDecoder::SamplesPerFrame;
+    QByteArray profile("MSPF0001");
+    for (quint32 value : {48000, channelCount, fftSize, fftSize / 4, 1, 0}) {
+        char bytes[4];
+        qToLittleEndian(value, bytes);
+        profile.append(bytes, 4);
+    }
+    const qsizetype weightsOffset = profile.size();
+    profile.append(QByteArray((fftSize / 2 + 1) * channelCount * 8, char(0)));
+    constexpr int chosenChannel = 35;
+    for (int bin = 0; bin <= fftSize / 2; ++bin) {
+        qToLittleEndian(std::bit_cast<quint32>(1.0f),
+                        profile.data() + weightsOffset + (bin * channelCount + chosenChannel) * 8);
+    }
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(profile), profile.size());
+    file.close();
+
+    NoiseReductionWorker worker;
+    QSignalSpy status(&worker, &NoiseReductionWorker::spatialSpeechProfileStatusChanged);
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.spatialSpeechProfilePath = path;
+    settings.bandPass.enabled = true;
+    settings.bandPass.lowCutoffHz = 1700;
+    worker.configure(settings, 48000);
+    QCOMPARE(status.size(), 1);
+    QVERIFY(status.first().at(1).toBool());
+    worker.setRecordingStages({NoiseReductionDataFlowStage::Suppression,
+                               NoiseReductionDataFlowStage::BandPass});
+    worker.setActive(true);
+
+    QVector<float> actual;
+    connect(&worker, &NoiseReductionWorker::recordingFrameReady, this,
+        [&](const NoiseReductionRecordingFrame &frame) {
+            QCOMPARE(frame.stages.at(1).samples, frame.stages.at(0).samples);
+            actual += frame.stages.at(0).samples;
+        });
+    QByteArray payload(AudioFrameDecoder::FramePayloadBytes, char(0));
+    QVector<float> expected;
+    for (int frame = 0; frame < 7; ++frame) {
+        for (int sample = 0; sample < samplesPerFrame; ++sample) {
+            const int index = frame * samplesPerFrame + sample;
+            const auto value = static_cast<qint32>(1025 * std::sin(2 * std::numbers::pi * index / 96));
+            putSample(payload, sample, chosenChannel, value);
+            putSample(payload, sample, chosenChannel - 1, 0x765432);
+            expected.append(static_cast<float>(value) / 8388608.0f);
+        }
+        worker.processRawFrame(payload, 2, frame * samplesPerFrame * 1000000LL / 48000);
+    }
+    QVERIFY(actual.size() < expected.size());
+    worker.finishMonitorStream();
+    QCOMPARE(actual.size(), expected.size());
+    for (qsizetype sample = 0; sample < actual.size(); ++sample) {
+        // Two real inputs share one float FFT. Allow round-off from the
+        // more than 70 dB louder adjacent channel in that FFT.
+        QVERIFY(std::abs(actual.at(sample) - expected.at(sample)) < 3e-7f);
+    }
+    worker.setActive(false);
+    settings.spatialSpeechProfilePath = folder.filePath(QStringLiteral("missing.mspf"));
+    worker.configure(settings, 48000);
+    QCOMPARE(status.size(), 2);
+    QVERIFY(!status.last().at(1).toBool());
+    QVERIFY(!status.last().at(2).toString().isEmpty());
+}
+
 void MediaTest::noiseReductionWorkerCapturesRequestedBypassedStages()
 {
     NoiseReductionWorker worker;
@@ -3397,6 +4176,80 @@ void MediaTest::noiseReductionWorkerKeepsFpgaLogicalChannelMapping()
     for (float sample : secondPlot.second.waveform) {
         QCOMPARE(sample, 1000.0f / 32768.0f);
     }
+}
+
+void MediaTest::recordedB3IsIsolatedFromLiveCaptureAndClearsOnGap()
+{
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.spatialSpeechProfilePath = SpatialSpeechProfile::clarityKey();
+    settings.externalReferenceEnabled = true;
+    NoiseReductionWorker worker;
+    QSignalSpy capture(&worker, &NoiseReductionWorker::externalReferenceCaptureRequested);
+    QSignalSpy meter(&worker, &NoiseReductionWorker::b3MeasurementChanged);
+    worker.setFilePlayback(true);
+    worker.configure(settings, 48000);
+    worker.setActive(true);
+    const QByteArray payload = constantArrayPayload(.01f);
+    QAudioFormat format;
+    format.setSampleRate(48000);
+    format.setSampleFormat(QAudioFormat::Int16);
+    format.setChannelCount(1);
+    QByteArray pcm(400, 0);
+    for (int i = 0; i < 200; ++i) qToLittleEndian<qint16>(4096, pcm.data() + 2*i);
+    for (int i = 0; i < 80; ++i) {
+        worker.appendExternalReferencePcm(pcm, format);
+        worker.processSessionFrame(payload, 1, i * 4167, {});
+    }
+    QVERIFY(!meter.isEmpty());
+    for (const auto &event : meter) QVERIFY(!event.at(0).toBool());
+    for (int i = 80; i < 160; ++i) worker.processSessionFrame(payload, 1, i * 4167, pcm);
+    QVERIFY(meter.last().at(0).toBool());
+    QVERIFY(std::abs(meter.last().at(1).toFloat() + 18.06f) < .1f);
+    worker.processSessionFrame(payload, 1, 700000, {});
+    QVERIFY(!meter.last().at(0).toBool());
+    worker.setMonitorPaused(true);
+    worker.setMonitorPaused(false);
+    settings.externalReferenceEnabled = false;
+    worker.configure(settings, 48000);
+    settings.externalReferenceEnabled = true;
+    worker.configure(settings, 48000);
+    for (const auto &event : capture) QVERIFY(!event.at(0).toBool());
+    worker.setFilePlayback(false);
+    QVERIFY(capture.last().at(0).toBool());
+}
+
+void MediaTest::b3ArchiveTapRequiresConsentAndIgnoresListeningGain()
+{
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.spatialSpeechProfilePath = SpatialSpeechProfile::clarityKey();
+    settings.externalReferenceEnabled = true;
+    settings.externalReferenceGainDb = -20;
+    worker.configure(settings, 48000);
+    worker.setActive(true);
+    QSignalSpy blocks(&worker, &NoiseReductionWorker::referenceBlockReady);
+    QAudioFormat format;
+    format.setSampleRate(48000);
+    format.setSampleFormat(QAudioFormat::Int16);
+    format.setChannelCount(1);
+    QByteArray pcm(400, 0);
+    for (int i = 0; i < 200; ++i) qToLittleEndian<qint16>(i * 97 - 8000, pcm.data() + 2*i);
+    worker.appendExternalReferencePcm(pcm, format);
+    QVERIFY(blocks.isEmpty());
+    worker.setReferenceRecording(19);
+    worker.appendExternalReferencePcm(pcm, format);
+    QCOMPARE(blocks.size(), 1);
+    QCOMPARE(blocks.last().at(0).toULongLong(), 19u);
+    QCOMPARE(blocks.last().at(1).toByteArray(), pcm);
+    worker.setReferenceRecording(0);
+    worker.appendExternalReferencePcm(pcm, format);
+    QCOMPARE(blocks.size(), 1);
 }
 
 void MediaTest::externalReferenceSelectsTheFirstMatchingInput()
@@ -4287,6 +5140,64 @@ void MediaTest::noiseReductionWorkerHonorsPostProcessingOrder()
     QVERIFY(!filterThenAgc.isEmpty());
     QVERIFY(!agcThenFilter.isEmpty());
     QVERIFY(filterThenAgcTone > agcThenFilterTone * 2.0);
+}
+
+void MediaTest::clarityMonitorLimitsPeaksAcrossBlocksAndRestoresQuietSamples_data()
+{
+    QTest::addColumn<QString>("profile");
+    QTest::newRow("manual") << SpatialSpeechProfile::manualKey();
+    QTest::newRow("clarity") << SpatialSpeechProfile::clarityKey();
+}
+
+void MediaTest::clarityMonitorLimitsPeaksAcrossBlocksAndRestoresQuietSamples()
+{
+    QFETCH(QString, profile);
+    NoiseReductionWorker worker;
+    NoiseReductionSettings settings;
+    settings.enabled = true;
+    settings.monitorEnabled = false; // Test the converter without an audio device.
+    settings.monitorSource = NoiseSignalSource::Denoised;
+    settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
+    settings.monitorGainDb = 20.58;
+    settings.spatialSpeechProfilePath = profile;
+    worker.configure(settings, 48000);
+
+    const QVector<float> quiet(45, 0.012f);
+    const auto quietPcm = NoiseReductionWorker::pcm16WithGain(quiet, settings.monitorGainDb);
+    QVERIFY(worker.pcm16ForMonitor(quiet).isEmpty());
+    QCOMPARE(worker.pcm16ForMonitor({}, true), quietPcm);
+    QVERIFY(worker.pcm16ForMonitor({}, true).isEmpty());
+
+    // The first loud sample lands exactly on the next FFT hop boundary.
+    QVector<float> audio(48000, quiet.front());
+    audio[1024] = 0.50f;
+    audio[1025] = -0.25f;
+    const QByteArray whole = worker.pcm16ForMonitor(audio, true);
+    QByteArray split = worker.pcm16ForMonitor(audio.first(1024));
+    QCOMPARE(split.size(), (1024 - 96) * 2);
+    split += worker.pcm16ForMonitor(audio.sliced(1024, 1));
+    split += worker.pcm16ForMonitor(audio.sliced(1025));
+    split += worker.pcm16ForMonitor({}, true);
+    QCOMPARE(split, whole);
+    QCOMPARE(whole.size(), audio.size() * 2);
+    const auto sample = [&whole](int i) { return qFromLittleEndian<qint16>(whole.constData() + i * 2); };
+    QCOMPARE(whole.left(quietPcm.size()), quietPcm);
+    QVERIFY(sample(980) < sample(930));
+    QVERIFY(sample(980) > sample(1023));
+    QVERIFY(sample(1024) > 30000 && sample(1024) < 31000);
+    QVERIFY(std::abs(sample(1024) + 2 * sample(1025)) <= 1);
+    QVERIFY(sample(1500) > sample(1026));
+    QCOMPARE(whole.right(quietPcm.size()), quietPcm);
+
+    const QVector<float> loud{0.5f, -0.5f};
+    const auto original = NoiseReductionWorker::pcm16WithGain(loud, settings.monitorGainDb);
+    settings.monitorSource = NoiseSignalSource::EnhancedA;
+    worker.configure(settings, 48000);
+    QCOMPARE(worker.pcm16ForMonitor(loud), original);
+    settings.monitorSource = NoiseSignalSource::Denoised;
+    settings.spatialSpeechProfilePath = SpatialSpeechProfile::speechKey();
+    worker.configure(settings, 48000);
+    QCOMPARE(worker.pcm16ForMonitor(loud), original);
 }
 
 void MediaTest::computesNoiseReductionSpectrumAndSaturatingMonitorGain()

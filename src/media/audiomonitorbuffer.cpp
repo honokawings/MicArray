@@ -47,9 +47,11 @@ qsizetype AudioMonitorBuffer::append(const QByteArray &samples)
     return dropped;
 }
 
-bool AudioMonitorBuffer::readyToStart() const
+bool AudioMonitorBuffer::readyToStart(qsizetype maxPrefillSamples) const
 {
-    return m_targetBytes > 0 && availableBytes() >= m_targetBytes;
+    const qsizetype target = m_targetBytes / BytesPerSample;
+    const qsizetype prefill = maxPrefillSamples > 0 ? std::min(target, maxPrefillSamples) : target;
+    return prefill > 0 && availableBytes() / BytesPerSample >= prefill;
 }
 
 qsizetype AudioMonitorBuffer::availableBytes() const

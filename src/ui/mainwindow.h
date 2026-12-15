@@ -86,6 +86,14 @@ private:
     QWidget *m_liveActions = nullptr;
     QWidget *m_offlineActions = nullptr;
     QPushButton *m_record = nullptr;
+    QCheckBox *m_recordReference = nullptr;
+    QLabel *m_playReference = nullptr;
+    quint64 m_referenceToken = 0;
+    int m_recordedReferenceFrames = 0;
+    int m_recordedArrayFrames = 0;
+    QByteArray m_referenceQueue;
+    bool m_referencePrimed = false;
+    void stopReferenceRecording();
     QPushButton *m_recordIndicator = nullptr;
     QLabel *m_savedNotice = nullptr;
     QLabel *m_recordMessage = nullptr;

@@ -2,6 +2,7 @@
 
 #include "analysis/localizationtypes.h"
 
+#include <QByteArray>
 #include <QMetaType>
 #include <QString>
 #include <QVector>
@@ -124,6 +125,11 @@ inline constexpr double ExternalReferenceMinimumGainDb = -60.0;
 inline constexpr double ExternalReferenceMaximumGainDb = 48.0;
 inline constexpr double DualSuppressionMaximum = 10.0;
 
+inline constexpr int sanitizedVoiceBalancePercent(int value)
+{
+    return value >= 0 && value <= 100 ? value : 100;
+}
+
 struct NoiseReductionSettings {
     bool enabled = false;
     NoiseReductionInputMode inputMode =
@@ -141,7 +147,11 @@ struct NoiseReductionSettings {
     int rawMonitorChannel = 0;
     double monitorGainDb = 0.0;
     bool externalReferenceEnabled = false;
+    QString spatialSpeechProfilePath;
+    int trebleSofteningPercent = 100;
+    int vowelRecoveryPercent = 100;
     QString externalReferenceDeviceName;
+    QByteArray externalReferenceDeviceId;
     double externalReferenceGainDb = 0.0;
     NoiseSignalSource firstPlotSource = NoiseSignalSource::EnhancedA;
     NoiseSignalSource secondPlotSource = NoiseSignalSource::Denoised;

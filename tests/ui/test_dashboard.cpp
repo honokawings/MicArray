@@ -430,7 +430,11 @@ void DashboardTest::monitorGainPreviewsDragAndPersistsCompletedEdits()
     NoiseReductionPage workspace(&reopened);
     auto *gain = workspace.findChild<QSlider *>(QStringLiteral("monitorGainSlider"));
     auto *buffer = workspace.findChild<QSpinBox *>(QStringLiteral("monitorBufferSpin"));
-    QVERIFY(gain && buffer);
+    auto *source = workspace.findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+    QVERIFY(gain && buffer && source);
+    QCOMPARE(workspace.currentSettings().monitorSource, NoiseSignalSource::Denoised);
+    QCOMPARE(gain->value(), 0);
+    source->setCurrentIndex(source->findData(int(NoiseSignalSource::EnhancedA)));
     QCOMPARE(gain->value(), qRound(savedGain * 100));
     QCOMPARE(buffer->value(), 350);
 }
@@ -457,9 +461,18 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     QVERIFY(!record->isEnabled());
     host->setEditText(QStringLiteral("127.0.0.1"));
     port->setValue(server.serverPort());
+    // This fixture sends one audio/video pair and then intentionally goes silent.
+    // A watchdog reconnect would invalidate the pending decode during a slow file dialog.
+    auto *reconnect = window.findChild<QCheckBox *>(QStringLiteral("autoReconnect"));
+    QVERIFY(reconnect);
+    reconnect->setChecked(false);
     connect->click();
     QTRY_VERIFY(record->isEnabled() && server.hasPendingConnections());
     auto *peer = server.nextPendingConnection();
+    // Drain control/heartbeat traffic like the PS. Closing a socket with unread
+    // data can reset the peer on Windows and discard the last media pair.
+    QObject::connect(peer, &QTcpSocket::readyRead, peer, [peer] { peer->readAll(); });
+    peer->readAll();
     record->click();
     auto *save = window.findChild<QFileDialog *>();
     QVERIFY(save && save->isVisible());
@@ -531,7 +544,9 @@ void DashboardTest::recordsFromDeviceAndReprocessesTheSavedFile()
     lastSave->selectFile(finalPath);
     static_cast<QDialog *>(lastSave)->accept();
     QVERIFY(!source->isEnabled());
-    peer->write(frames);
+    peer->readAll();
+    QCOMPARE(peer->write(frames), qint64(frames.size()));
+    peer->flush();
     peer->disconnectFromHost();
     QTRY_VERIFY(source->isEnabled() && QFileInfo(finalPath).size() > 0);
     AvSessionPlayer recorded;
@@ -1782,6 +1797,12 @@ void DashboardTest::developerSliderDefaultsApplyOnDoubleClickAndSurviveRestart()
         QCOMPARE(store.noiseReduction().beamOutlineScalePercent, 135);
         emit access->unlockedChanged(false);
         QVERIFY(!action->isVisible());
+        auto *source = workspace->findChild<QComboBox *>(QStringLiteral("monitorSourceCombo"));
+        QVERIFY(source);
+        QCOMPARE(workspace->currentSettings().monitorSource, NoiseSignalSource::Denoised);
+        QTest::mouseDClick(gain, Qt::LeftButton);
+        QCOMPARE(gain->value(), 0);
+        source->setCurrentIndex(source->findData(int(NoiseSignalSource::EnhancedA)));
         QTest::mouseDClick(gain, Qt::LeftButton);
         QCOMPARE(gain->value(), -1045);
         QCOMPARE(store.noiseReduction().monitorGainDb, defaults.monitorGainDb);

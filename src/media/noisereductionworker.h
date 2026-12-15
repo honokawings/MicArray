@@ -7,6 +7,7 @@
 #include "media/automaticgaincontrol.h"
 #include "media/bandpassfilter.h"
 #include "media/logmmseprocessor.h"
+#include "media/spatialspeechfilter.h"
 #include "media/wienernoisereducer.h"
 
 #include <QAudioFormat>
@@ -33,6 +34,8 @@ public:
                                             int sampleRate);
     static QByteArray pcm16WithGain(const QVector<float> &samples,
                                     double gainDb);
+    // The clarity monitor holds 2 ms for peak anticipation. Finish drains it.
+    QByteArray pcm16ForMonitor(const QVector<float> &samples, bool finish = false);
 
 public slots:
     void configure(const NoiseReductionSettings &settings, int sampleRate);
@@ -42,6 +45,9 @@ public slots:
     void setExternalReferenceGainDb(double gainDb);
     void appendExternalReferencePcm(const QByteArray &pcm, const QAudioFormat &format);
     void externalReferenceInputChanged();
+    void setFilePlayback(bool playback);
+    void processSessionFrame(const QByteArray &payload, quint32 seconds, quint32 micros, const QByteArray &reference);
+    void setReferenceRecording(quint64 token) { m_recordingToken = token; }
     void finishMonitorStream();
     void setStreamGeneration(quint64 generation) { m_streamGeneration = generation; }
     void setRecordingStages(
@@ -53,12 +59,17 @@ public slots:
 
 signals:
     void frameConsumed();
+    void referenceBlockReady(quint64 token, const QByteArray &pcm);
     void plotFrameReady(const NoiseReductionPlotFrame &frame);
     void elementLevelsReady(quint64 streamGeneration, const QVector<float> &levelsDbfs);
     void recordingFrameReady(const NoiseReductionRecordingFrame &frame);
     void warningRaised(const QString &message);
     void statusChanged(const QString &message);
-    void externalReferenceCaptureRequested(bool enabled, const QString &preferredName, int sampleRate);
+    void spatialSpeechProfileStatusChanged(const QString &path, bool loaded, const QString &error);
+    void externalReferenceCaptureRequested(bool enabled, const QString &preferredName, int sampleRate,
+                                           const QByteArray &preferredId, bool independent);
+    void directionCoverageChanged(float b1, float b2, float b3);
+    void b3MeasurementChanged(bool receiving, float inputDbfs, float marginalDb);
     void externalReferenceStatusChanged(const QString &message);
 
 private:
@@ -79,7 +90,7 @@ private:
         const QVector<float> &denoised);
     void appendHistory(NoiseSignalSource source, const QVector<float> &samples);
     NoiseReductionPlotSeries plotSeries(NoiseSignalSource source) const;
-    void writeMonitorSamples(const QVector<float> &samples);
+    void writeMonitorSamples(const QVector<float> &samples, bool finish = false);
     void pumpMonitorOutput();
     void publishPlot(qint64 timestamp);
     void publishElementLevels();
@@ -90,6 +101,8 @@ private:
     void updateExternalReferenceCapture();
     void clearExternalReferencePcm();
     void resetReducedAudio();
+    bool spatialSpeechActive() const;
+    QVector<float> completeSuppression(QVector<float> samples);
     QVector<float> applyPostProcessing(
         QVector<float> samples,
         std::array<QVector<float>, 4> *capturedStages);
@@ -124,6 +137,8 @@ private:
     std::deque<QByteArray> m_recentRawFrames;
     NoiseReductionFrameDecoder m_decoder;
     FractionalDelayBeamformer m_beamformer;
+    SpatialSpeechFilter m_spatialSpeechFilter;
+    bool m_spatialSpeechLoaded = false;
     WienerNoiseReducer m_reducer;
     BandPassFilter m_bandPassFilter;
     LogMmseProcessor m_logMmseProcessor;
@@ -134,17 +149,31 @@ private:
     std::array<QVector<float>, 4> m_recordingBuffers;
     std::deque<SampleTimestampSegment> m_inputTimeline;
     std::deque<SampleTimestampSegment> m_recordingTimeline;
+    struct MonitorLimiter {
+        static constexpr int Rate = LiveDirectionalBeamformer::SampleRate;
+        static constexpr int LookAhead = Rate / 500;
+        std::array<double, LookAhead> signal{}, reductions{};
+        int cursor = 0;
+        int pending = 0;
+        int hold = 0;
+        double reduction = 0.0;
+    };
+    MonitorLimiter m_monitorLimiter;
     AudioMonitorBuffer m_monitorBuffer;
     QAudioFormat m_audioFormat;
     std::unique_ptr<QAudioSink> m_audioSink;
     QIODevice *m_audioOutput = nullptr;
     bool m_audioOutputAttempted = false;
+    bool m_filePlayback = false;
+    bool m_lastFrameHadReference = false;
+    quint64 m_recordingToken = 0;
     bool m_monitorPaused = false;
     bool m_monitorFinishing = false;
     QTimer *m_monitorDrainTimer = nullptr;
     bool m_monitorOverflowWarningActive = false;
     bool m_raw48InvalidWarningActive = false;
     bool m_streamFinished = false;
+    qint64 m_b3StatusTime = -1;
     QAudioFormat m_referenceFormat;
     QByteArray m_partialReferenceFrame;
     std::deque<float> m_referenceSamples;

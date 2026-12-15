@@ -4,17 +4,15 @@
 #include "media/noisereductionworker.h"
 
 #include <QThread>
+#include <QTimer>
 #include <QWidget>
 
 #include <array>
 
 class QCheckBox;
 class QComboBox;
-class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
-class QPushButton;
-class QSpinBox;
 class QTabWidget;
 
 namespace MicArray {
@@ -26,7 +24,6 @@ class MonitorOutputPanel;
 class NoiseReductionVideoWidget;
 class ParameterSlider;
 class PowerSpectrumWidget;
-class ProcessingNodeListWidget;
 class WorkspaceSplitter;
 
 class NoiseReductionPage : public QWidget
@@ -47,9 +44,13 @@ public:
     void setActive(bool active);
     void setMonitorPaused(bool paused);
     void finishMonitorStream();
+    void setSessionPlayback(bool file, bool hasTrack, bool simulated);
+    void setReferenceRecording(quint64 token);
+    bool canRecordReference() const;
     void setEmptyVideoText(const QString &text);
     void setVideoFrame(const QImage &image, quint32 seconds, quint32 micros);
-    void submitRawAudioFrame(const QByteArray &payload, quint32 seconds, quint32 micros);
+    void submitRawAudioFrame(const QByteArray &payload, quint32 seconds, quint32 micros,
+                             const QByteArray &reference = {});
     NoiseReductionSettings currentSettings() const { return m_settings; }
     bool canAcceptAudioFrame() const;
     int pendingAudioFrames() const { return m_pendingAudioFrames; }
@@ -59,7 +60,9 @@ public:
 signals:
     void configureWorkerRequested(const NoiseReductionSettings &settings, int sampleRate);
     void workerActiveRequested(bool active);
-    void rawAudioFrameRequested(const QByteArray &payload, quint32 seconds, quint32 micros);
+    void referenceBlockReady(quint64 token, const QByteArray &pcm);
+    void rawAudioFrameRequested(const QByteArray &payload, quint32 seconds, quint32 micros,
+                                const QByteArray &reference);
     void externalReferenceGainChanged(double gainDb);
     void warningRaised(const QString &message);
 
@@ -73,25 +76,33 @@ private:
     QWidget *buildNoisePanel();
     void connectUi();
     void restoreSettings();
-    void setBandPassCutoffs(double low, double high);
-    void applyDeveloperSettings();
     void configure(bool persist = true);
+    void saveProcessingSettings();
+    bool usesSpatialSpeechGain() const;
+    void updateMonitorGain();
     void savePendingMonitorGain();
     void saveBeamOutlineScale();
     void advanceStreamGeneration();
     void moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished);
-    void refreshNodeSummaries();
     void refreshDirectionMarkers();
     void refreshExternalReferenceDevices();
     void refreshExternalReferenceStatus();
+    void refreshDirectionStatus();
     void updateExternalReferenceRoute();
-    void updateNodeEditor();
 
     AppSettings *m_settingsStore = nullptr;
     NoiseReductionSettings m_settings;
+    QTimer m_sidePreviewTimer;
+    ContinuousDirectionTarget m_sidePreviewTarget;
+    NoiseDirectionSelection m_sidePreviewSelection = NoiseDirectionSelection::SuppressionB1;
     QThread m_workerThread;
     NoiseReductionWorker *m_worker = nullptr;
     bool m_active = false;
+    bool m_filePlayback = false;
+    bool m_fileReference = false;
+    bool m_simulatedReference = false;
+    bool m_fileReferenceEnabled = true;
+    NoiseReductionSettings routedSettings(NoiseReductionSettings settings) const;
     int m_pendingAudioFrames = 0;
     quint64 m_submittedAudioFrames = 0;
     quint64 m_droppedAudioFrames = 0;
@@ -101,11 +112,19 @@ private:
     WorkspaceSplitter *m_rightPanes = nullptr;
     WorkspaceSplitter *m_monitorPanes = nullptr;
     MonitorOutputPanel *m_monitorPanel = nullptr;
+    double m_defaultMonitorGainDb = 0.0;
+    double m_standardMonitorGainDb = 0.0;
+    double m_spatialSpeechMonitorGainDb = 0.0;
     bool m_monitorGainDirty = false;
     QWidget *m_sourcePage = nullptr;
     QFormLayout *m_noiseForm = nullptr;
-    QWidget *m_nodeControls = nullptr;
-    QPushButton *m_nodeOrderToggle = nullptr;
+    bool m_developerMode = false;
+    bool m_profileFailed = false;
+    QLabel *m_spatialSpeechStatus = nullptr;
+    QWidget *m_trebleRow = nullptr;
+    QWidget *m_vowelRow = nullptr;
+    ParameterSlider *m_trebleSoftening = nullptr;
+    ParameterSlider *m_vowelRecovery = nullptr;
     QTabWidget *m_controlTabs = nullptr;
     LiveLocalizationPage *m_localization = nullptr;
     NoiseReductionVideoWidget *m_videoView = nullptr;
@@ -121,28 +140,12 @@ private:
     ParameterSlider *m_externalGain = nullptr;
     QLabel *m_externalGainValue = nullptr;
     QLabel *m_externalStatus = nullptr;
+    QLabel *m_directionStatus = nullptr;
+    std::array<float, 3> m_coverage{};
     QString m_externalCaptureError;
+    QString m_b3Measurement;
     double m_defaultExternalGainDb = 0.0;
     QComboBox *m_directionSelectionCombo = nullptr;
-    QCheckBox *m_bandPassEnabledCheck = nullptr;
-    QComboBox *m_bandPassPresetCombo = nullptr;
-    QDoubleSpinBox *m_bandPassLowSpin = nullptr;
-    QDoubleSpinBox *m_bandPassHighSpin = nullptr;
-    ProcessingNodeListWidget *m_processingNodeList = nullptr;
-    std::array<QWidget *, 3> m_postProcessingEditors;
-    QCheckBox *m_logMmseEnabledCheck = nullptr;
-    QComboBox *m_logMmseFftSizeCombo = nullptr;
-    QDoubleSpinBox *m_logMmseOverlapSpin = nullptr;
-    QDoubleSpinBox *m_logMmsePriorSnrSpin = nullptr;
-    QDoubleSpinBox *m_logMmseNoiseSmoothingSpin = nullptr;
-    QDoubleSpinBox *m_logMmseMinimumGainSpin = nullptr;
-    QCheckBox *m_agcEnabledCheck = nullptr;
-    QDoubleSpinBox *m_agcTargetSpin = nullptr;
-    QDoubleSpinBox *m_agcMaximumGainSpin = nullptr;
-    QDoubleSpinBox *m_agcMaximumAttenuationSpin = nullptr;
-    QDoubleSpinBox *m_agcAttackSpin = nullptr;
-    QDoubleSpinBox *m_agcReleaseSpin = nullptr;
-    QDoubleSpinBox *m_agcLimiterSpin = nullptr;
 };
 
 } // namespace MicArray

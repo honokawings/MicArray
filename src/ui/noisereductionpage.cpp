@@ -1,7 +1,6 @@
 #include "ui/noisereductionpage.h"
 
 #include "media/audioframedecoder.h"
-#include "media/bandpassfilter.h"
 #include "media/externalreferenceinput.h"
 #include "ui/arraylevelwidget.h"
 #include "ui/coefficientpad.h"
@@ -10,30 +9,24 @@
 #include "ui/noisereductionvideowidget.h"
 #include "ui/parameterslider.h"
 #include "ui/powerspectrumwidget.h"
-#include "ui/processingnodelistwidget.h"
 #include "ui/workspacesplitter.h"
 
 #include <QAudioDevice>
 #include <QCheckBox>
 #include <QComboBox>
-#include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMediaDevices>
-#include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
-#include <QSpinBox>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <cmath>
 
 namespace MicArray {
 namespace {
@@ -65,8 +58,8 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
             m_worker, &NoiseReductionWorker::configure);
     connect(this, &NoiseReductionPage::workerActiveRequested,
             m_worker, &NoiseReductionWorker::setActive);
-    connect(this, &NoiseReductionPage::rawAudioFrameRequested,
-            m_worker, &NoiseReductionWorker::processRawFrame);
+    connect(this, &NoiseReductionPage::rawAudioFrameRequested, m_worker, &NoiseReductionWorker::processSessionFrame);
+    connect(m_worker, &NoiseReductionWorker::referenceBlockReady, this, &NoiseReductionPage::referenceBlockReady);
     connect(m_worker, &NoiseReductionWorker::warningRaised,
             this, &NoiseReductionPage::warningRaised);
     connect(m_worker, &NoiseReductionWorker::frameConsumed, this, [this] {
@@ -78,7 +71,7 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
             && frame.first.source == m_settings.monitorSource
             && (frame.first.source != NoiseSignalSource::FirstElement
                 || frame.rawMonitorChannel == m_settings.rawMonitorChannel)) {
-            m_spectrum->setSpectrum(noiseSignalSourceName(frame.first.source, m_settings.externalReferenceEnabled),
+            m_spectrum->setSpectrum(noiseSignalSourceName(frame.first.source),
                                     frame.first.spectrumDbfs, frame.sampleRate);
         }
     });
@@ -94,7 +87,10 @@ NoiseReductionPage::NoiseReductionPage(AppSettings *settings, QWidget *parent)
 
 NoiseReductionPage::~NoiseReductionPage()
 {
-    m_externalGain->setSliderDown(false);
+    // Losing focus during QWidget teardown can cancel an unfinished marker drag.
+    disconnect(m_videoView, nullptr, this, nullptr);
+    for (auto *slider : {m_trebleSoftening, m_vowelRecovery, m_externalGain})
+        slider->setSliderDown(false);
     savePendingMonitorGain();
     saveBeamOutlineScale();
     QMetaObject::invokeMethod(m_worker, &NoiseReductionWorker::shutdown, Qt::BlockingQueuedConnection);
@@ -120,17 +116,17 @@ void NoiseReductionPage::setActive(bool active)
 
 void NoiseReductionPage::setDeveloperMode(bool enabled)
 {
+    m_developerMode = enabled;
     m_monitorPanel->setDeveloperMode(enabled);
-    m_noiseForm->setRowVisible(m_externalDevice, enabled);
-    m_noiseForm->setRowVisible(m_externalGainRow, enabled);
-    if (!enabled) {
-        m_nodeOrderToggle->setChecked(false);
-        if (m_beamOutlineScale->hasFocus()) {
-            m_pad->setFocus(Qt::OtherFocusReason);
-        }
+    if (!enabled && (m_beamOutlineScale->hasFocus() || m_trebleSoftening->hasFocus()
+                     || m_vowelRecovery->hasFocus() || m_externalGain->hasFocus())) {
+        m_pad->setFocus(Qt::OtherFocusReason);
     }
-    m_noiseForm->setRowVisible(m_nodeControls, enabled);
-    updateNodeEditor();
+    m_noiseForm->setRowVisible(m_externalDevice, !m_filePlayback && (enabled || m_settings.externalReferenceEnabled));
+    for (auto *row : {m_trebleRow, m_vowelRow, m_externalGainRow, m_beamOutlineRow})
+        m_noiseForm->setRowVisible(row, enabled);
+    refreshDirectionStatus();
+    refreshExternalReferenceStatus();
     m_localization->setDeveloperMode(enabled);
 }
 
@@ -143,7 +139,8 @@ void NoiseReductionPage::resetPanelLayout()
 
 void NoiseReductionPage::setSliderDefaults(const SliderDefaults &defaults)
 {
-    m_monitorPanel->setDefaultGainDb(defaults.monitorGainDb);
+    m_defaultMonitorGainDb = defaults.monitorGainDb;
+    m_monitorPanel->setDefaultGainDb(usesSpatialSpeechGain() ? 0.0 : m_defaultMonitorGainDb);
     m_localization->setDefaultGrid(defaults.localizationGrid);
     m_defaultOutlinePercent = defaults.beamOutlineScalePercent;
     m_defaultExternalGainDb = defaults.externalReferenceGainDb;
@@ -173,6 +170,40 @@ void NoiseReductionPage::setMonitorPaused(bool paused)
     }, Qt::QueuedConnection);
 }
 
+NoiseReductionSettings NoiseReductionPage::routedSettings(NoiseReductionSettings settings) const
+{
+    // File controls must never change the saved live microphone preference.
+    if (m_filePlayback) {
+        settings.externalReferenceEnabled = m_fileReference && m_fileReferenceEnabled;
+    }
+    if (m_profileFailed) settings.externalReferenceEnabled = false;
+    return settings;
+}
+
+void NoiseReductionPage::setSessionPlayback(bool file, bool hasTrack, bool simulated)
+{
+    m_b3Measurement.clear();
+    m_coverage = {};
+    m_filePlayback = file;
+    m_fileReference = file && hasTrack;
+    m_simulatedReference = m_fileReference && simulated;
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, file] { worker->setFilePlayback(file); });
+    updateExternalReferenceRoute();
+    configure(false);
+}
+
+bool NoiseReductionPage::canRecordReference() const
+{
+    return !m_filePlayback && !m_profileFailed && m_settings.enabled
+        && m_settings.externalReferenceEnabled && m_externalDevice->currentIndex() >= 0
+        && m_externalCaptureError.isEmpty();
+}
+
+void NoiseReductionPage::setReferenceRecording(quint64 token)
+{
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, token] { worker->setReferenceRecording(token); });
+}
+
 void NoiseReductionPage::finishMonitorStream()
 {
     QMetaObject::invokeMethod(m_worker, &NoiseReductionWorker::finishMonitorStream, Qt::QueuedConnection);
@@ -195,7 +226,8 @@ bool NoiseReductionPage::canAcceptAudioFrame() const
     return m_active && m_pendingAudioFrames < MaximumPendingFrames;
 }
 
-void NoiseReductionPage::submitRawAudioFrame(const QByteArray &payload, quint32 seconds, quint32 micros)
+void NoiseReductionPage::submitRawAudioFrame(const QByteArray &payload, quint32 seconds, quint32 micros,
+                                              const QByteArray &reference)
 {
     if (!m_active) {
         return;
@@ -207,7 +239,8 @@ void NoiseReductionPage::submitRawAudioFrame(const QByteArray &payload, quint32 
     }
     ++m_pendingAudioFrames;
     ++m_submittedAudioFrames;
-    emit rawAudioFrameRequested(payload, seconds, micros);
+    // Queue both pieces in one event, including ordinary frames with no reference.
+    emit rawAudioFrameRequested(payload, seconds, micros, m_filePlayback ? reference : QByteArray{});
 }
 
 void NoiseReductionPage::buildUi()
@@ -301,66 +334,14 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_noiseForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_noiseForm->setVerticalSpacing(layout->spacing());
     layout->addLayout(m_noiseForm);
-    m_nodeControls = new QWidget(panel);
-    auto *selection = new QHBoxLayout(m_nodeControls);
-    selection->setContentsMargins(0, 0, 0, 0);
-    auto *nodeLabel = new QLabel(QStringLiteral("处理节点"), panel);
-    auto *nodeSelector = new QComboBox(m_nodeControls);
-    nodeSelector->setObjectName(QStringLiteral("processingNodeSelector"));
-    nodeSelector->setAccessibleName(nodeLabel->text());
-    nodeSelector->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    nodeLabel->setBuddy(nodeSelector);
-    m_nodeOrderToggle = new QPushButton(QStringLiteral("排序"), m_nodeControls);
-    m_nodeOrderToggle->setObjectName(QStringLiteral("editProcessingOrderButton"));
-    m_nodeOrderToggle->setAccessibleName(QStringLiteral("调整处理节点顺序"));
-    m_nodeOrderToggle->setCheckable(true);
-    selection->addWidget(nodeSelector, 1);
-    selection->addWidget(m_nodeOrderToggle);
-    m_noiseForm->addRow(nodeLabel, m_nodeControls);
-    auto *orderPanel = new QWidget(panel);
-    auto *orderLayout = new QVBoxLayout(orderPanel);
-    orderLayout->setContentsMargins(0, 0, 0, 0);
-    m_processingNodeList = new ProcessingNodeListWidget(orderPanel);
-    m_processingNodeList->setAccessibleName(QStringLiteral("降噪节点顺序"));
-    orderLayout->addWidget(m_processingNodeList);
-    nodeSelector->setModel(m_processingNodeList->model());
-    nodeSelector->setCurrentIndex(m_processingNodeList->currentRow());
-    connect(nodeSelector, &QComboBox::activated, m_processingNodeList,
-            qOverload<int>(&QListWidget::setCurrentRow));
-    connect(m_processingNodeList, &QListWidget::currentRowChanged, nodeSelector, &QComboBox::setCurrentIndex);
-    auto *moveRow = new QHBoxLayout;
-    auto *moveUp = new QPushButton(QStringLiteral("上移"), orderPanel);
-    auto *moveDown = new QPushButton(QStringLiteral("下移"), orderPanel);
-    moveUp->setObjectName(QStringLiteral("moveProcessingNodeUpButton"));
-    moveDown->setObjectName(QStringLiteral("moveProcessingNodeDownButton"));
-    moveRow->addWidget(moveUp);
-    moveRow->addWidget(moveDown);
-    orderLayout->addLayout(moveRow);
-    m_noiseForm->addRow(orderPanel);
-    orderPanel->hide();
-    connect(m_nodeOrderToggle, &QPushButton::toggled, this, [this, orderPanel](bool expanded) {
-        m_nodeOrderToggle->setText(expanded ? QStringLiteral("收起") : QStringLiteral("排序"));
-        orderPanel->setVisible(expanded);
-    });
-    auto setMoveAvailability = [this, moveUp, moveDown] {
-        const int row = m_processingNodeList->currentRow();
-        moveUp->setEnabled(row > 1);
-        moveDown->setEnabled(row > 0 && row < m_processingNodeList->count() - 1);
-    };
-    connect(m_processingNodeList, &QListWidget::currentRowChanged, this, setMoveAvailability);
-    setMoveAvailability();
-    auto moveNode = [this](int offset) {
-        const int from = m_processingNodeList->currentRow() - 1;
-        auto order = m_processingNodeList->postProcessingOrder();
-        if (from < 0 || from + offset < 0 || from + offset >= order.size()) {
-            return;
-        }
-        order.move(from, from + offset);
-        m_processingNodeList->setPostProcessingOrder(order);
-        applyDeveloperSettings();
-    };
-    connect(moveUp, &QPushButton::clicked, this, [moveNode] { moveNode(-1); });
-    connect(moveDown, &QPushButton::clicked, this, [moveNode] { moveNode(1); });
+
+    m_spatialSpeechStatus = new QLabel(panel);
+    m_spatialSpeechStatus->setObjectName(QStringLiteral("spatialSpeechStatus"));
+    m_spatialSpeechStatus->setTextFormat(Qt::PlainText);
+    m_spatialSpeechStatus->setWordWrap(true);
+    m_spatialSpeechStatus->hide();
+    m_noiseForm->addRow(m_spatialSpeechStatus);
+
     m_pad = new CoefficientPad(panel);
     m_beamOutlineRow = new QWidget(panel);
     auto *outlineLayout = new QHBoxLayout(m_beamOutlineRow);
@@ -387,175 +368,27 @@ QWidget *NoiseReductionPage::buildNoisePanel()
         m_videoView->setBeamOutlineScalePercent(percent);
     });
     m_beamOutlineScale->setValue(BeamOutlineDefaultPercent);
-    auto *bandPassGroup = new QGroupBox(panel);
-    bandPassGroup->setAccessibleName(tr("输出带通滤波"));
-    bandPassGroup->setObjectName(
-        QStringLiteral("noiseReductionBandPassParameters"));
-    auto *bandPassLayout = new QFormLayout(bandPassGroup);
-    m_bandPassEnabledCheck =
-        new QCheckBox(QStringLiteral("启用带通滤波"), bandPassGroup);
-    m_bandPassEnabledCheck->setObjectName(
-        QStringLiteral("noiseReductionBandPassEnabledCheck"));
-    m_bandPassPresetCombo = new QComboBox(bandPassGroup);
-    m_bandPassPresetCombo->setObjectName(
-        QStringLiteral("noiseReductionBandPassPresetCombo"));
-    m_bandPassPresetCombo->addItem(
-        QStringLiteral("人声（100–8000 Hz）"),
-        static_cast<int>(BandPassPreset::Voice));
-    m_bandPassPresetCombo->addItem(
-        QStringLiteral("音乐（40–16000 Hz）"),
-        static_cast<int>(BandPassPreset::Music));
-    m_bandPassPresetCombo->addItem(
-        QStringLiteral("自定义"),
-        static_cast<int>(BandPassPreset::Custom));
-    m_bandPassLowSpin = new QDoubleSpinBox(bandPassGroup);
-    m_bandPassLowSpin->setObjectName(
-        QStringLiteral("noiseReductionBandPassLowSpin"));
-    m_bandPassLowSpin->setDecimals(0);
-    m_bandPassLowSpin->setSingleStep(10.0);
-    m_bandPassLowSpin->setSuffix(QStringLiteral(" Hz"));
-    m_bandPassHighSpin = new QDoubleSpinBox(bandPassGroup);
-    m_bandPassHighSpin->setObjectName(
-        QStringLiteral("noiseReductionBandPassHighSpin"));
-    m_bandPassHighSpin->setDecimals(0);
-    m_bandPassHighSpin->setSingleStep(100.0);
-    m_bandPassHighSpin->setSuffix(QStringLiteral(" Hz"));
-    bandPassLayout->addRow(m_bandPassEnabledCheck);
-    bandPassLayout->addRow(QStringLiteral("参数预设"),
-                           m_bandPassPresetCombo);
-    bandPassLayout->addRow(QStringLiteral("下限频率"),
-                           m_bandPassLowSpin);
-    bandPassLayout->addRow(QStringLiteral("上限频率"),
-                           m_bandPassHighSpin);
-
-    auto *logMmseGroup = new QGroupBox(panel);
-    logMmseGroup->setAccessibleName(tr("LogMMSE 降噪"));
-    logMmseGroup->setObjectName(
-        QStringLiteral("noiseReductionLogMmseParameters"));
-    auto *logMmseLayout = new QFormLayout(logMmseGroup);
-    m_logMmseEnabledCheck =
-        new QCheckBox(QStringLiteral("启用 LogMMSE"), logMmseGroup);
-    m_logMmseEnabledCheck->setObjectName(
-        QStringLiteral("noiseReductionLogMmseEnabledCheck"));
-    m_logMmseFftSizeCombo = new QComboBox(logMmseGroup);
-    m_logMmseFftSizeCombo->setObjectName(
-        QStringLiteral("noiseReductionLogMmseFftSizeCombo"));
-    for (int fftSize : {256, 512, 1024, 2048}) {
-        m_logMmseFftSizeCombo->addItem(
-            QString::number(fftSize), fftSize);
-    }
-    m_logMmseOverlapSpin = new QDoubleSpinBox(logMmseGroup);
-    m_logMmseOverlapSpin->setObjectName(
-        QStringLiteral("noiseReductionLogMmseOverlapSpin"));
-    m_logMmseOverlapSpin->setRange(0.0, 0.875);
-    m_logMmseOverlapSpin->setDecimals(3);
-    m_logMmseOverlapSpin->setSingleStep(0.125);
-    m_logMmsePriorSnrSpin = new QDoubleSpinBox(logMmseGroup);
-    m_logMmsePriorSnrSpin->setObjectName(
-        QStringLiteral("noiseReductionLogMmsePriorSnrSpin"));
-    m_logMmsePriorSnrSpin->setRange(0.0, 0.999);
-    m_logMmsePriorSnrSpin->setDecimals(3);
-    m_logMmsePriorSnrSpin->setSingleStep(0.01);
-    m_logMmseNoiseSmoothingSpin =
-        new QDoubleSpinBox(logMmseGroup);
-    m_logMmseNoiseSmoothingSpin->setObjectName(
-        QStringLiteral("noiseReductionLogMmseNoiseSmoothingSpin"));
-    m_logMmseNoiseSmoothingSpin->setRange(0.0, 0.999);
-    m_logMmseNoiseSmoothingSpin->setDecimals(3);
-    m_logMmseNoiseSmoothingSpin->setSingleStep(0.01);
-    m_logMmseMinimumGainSpin =
-        new QDoubleSpinBox(logMmseGroup);
-    m_logMmseMinimumGainSpin->setObjectName(
-        QStringLiteral("noiseReductionLogMmseMinimumGainSpin"));
-    m_logMmseMinimumGainSpin->setRange(-80.0, 0.0);
-    m_logMmseMinimumGainSpin->setDecimals(1);
-    m_logMmseMinimumGainSpin->setSuffix(QStringLiteral(" dB"));
-    logMmseLayout->addRow(m_logMmseEnabledCheck);
-    logMmseLayout->addRow(QStringLiteral("FFT 点数"),
-                          m_logMmseFftSizeCombo);
-    logMmseLayout->addRow(QStringLiteral("重叠比例"),
-                          m_logMmseOverlapSpin);
-    logMmseLayout->addRow(QStringLiteral("先验 SNR 平滑"),
-                          m_logMmsePriorSnrSpin);
-    logMmseLayout->addRow(QStringLiteral("噪声功率平滑"),
-                          m_logMmseNoiseSmoothingSpin);
-    logMmseLayout->addRow(QStringLiteral("最小增益"),
-                          m_logMmseMinimumGainSpin);
-
-    auto *agcGroup = new QGroupBox(panel);
-    agcGroup->setAccessibleName(tr("自动增益控制"));
-    agcGroup->setObjectName(
-        QStringLiteral("noiseReductionAgcParameters"));
-    auto *agcLayout = new QFormLayout(agcGroup);
-    m_agcEnabledCheck =
-        new QCheckBox(QStringLiteral("启用 AGC"), agcGroup);
-    m_agcEnabledCheck->setObjectName(
-        QStringLiteral("noiseReductionAgcEnabledCheck"));
-    auto createAgcSpin = [agcGroup](
-                             const QString &objectName,
-                             double minimum,
-                             double maximum,
-                             const QString &suffix) {
-        auto *spin = new QDoubleSpinBox(agcGroup);
-        spin->setObjectName(objectName);
-        spin->setRange(minimum, maximum);
-        spin->setDecimals(1);
-        spin->setSingleStep(1.0);
-        spin->setSuffix(suffix);
-        return spin;
-    };
-    m_agcTargetSpin = createAgcSpin(
-        QStringLiteral("noiseReductionAgcTargetSpin"),
-        -60.0, 0.0, QStringLiteral(" dBFS"));
-    m_agcMaximumGainSpin = createAgcSpin(
-        QStringLiteral("noiseReductionAgcMaximumGainSpin"),
-        0.0, 60.0, QStringLiteral(" dB"));
-    m_agcMaximumAttenuationSpin = createAgcSpin(
-        QStringLiteral("noiseReductionAgcMaximumAttenuationSpin"),
-        -60.0, 0.0, QStringLiteral(" dB"));
-    m_agcAttackSpin = createAgcSpin(
-        QStringLiteral("noiseReductionAgcAttackSpin"),
-        1.0, 1000.0, QStringLiteral(" ms"));
-    m_agcReleaseSpin = createAgcSpin(
-        QStringLiteral("noiseReductionAgcReleaseSpin"),
-        1.0, 5000.0, QStringLiteral(" ms"));
-    m_agcLimiterSpin = createAgcSpin(
-        QStringLiteral("noiseReductionAgcLimiterSpin"),
-        -20.0, 0.0, QStringLiteral(" dBFS"));
-    agcLayout->addRow(m_agcEnabledCheck);
-    agcLayout->addRow(QStringLiteral("目标电平"), m_agcTargetSpin);
-    agcLayout->addRow(QStringLiteral("最大增益"),
-                      m_agcMaximumGainSpin);
-    agcLayout->addRow(QStringLiteral("最大衰减"),
-                      m_agcMaximumAttenuationSpin);
-    agcLayout->addRow(QStringLiteral("启动时间"), m_agcAttackSpin);
-    agcLayout->addRow(QStringLiteral("释放时间"), m_agcReleaseSpin);
-    agcLayout->addRow(QStringLiteral("限幅电平"), m_agcLimiterSpin);
-    for (auto *form : {bandPassLayout, logMmseLayout, agcLayout}) {
-        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    }
-    m_postProcessingEditors = {bandPassGroup, logMmseGroup, agcGroup};
-    for (auto *editor : m_postProcessingEditors) {
-        m_noiseForm->addRow(editor);
-    }
-
     auto *direction = new QLabel(QStringLiteral("视频标记"), panel);
     m_directionSelectionCombo = new QComboBox(panel);
+    m_directionSelectionCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_directionSelectionCombo->setObjectName(QStringLiteral("directionTargetCombo"));
     m_directionSelectionCombo->addItem(QStringLiteral("A　目标声源"), static_cast<int>(NoiseDirectionSelection::EnhancedA));
     m_directionSelectionCombo->addItem(QStringLiteral("B1　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB1));
     m_directionSelectionCombo->addItem(QStringLiteral("B2　抑制方向"), static_cast<int>(NoiseDirectionSelection::SuppressionB2));
     direction->setBuddy(m_directionSelectionCombo);
-    auto *coefficientLabel = new QLabel(tr("双点抑制"), panel);
-    coefficientLabel->setBuddy(m_pad);
-    m_noiseForm->addRow(coefficientLabel, m_pad);
-    m_noiseForm->setAlignment(coefficientLabel, Qt::AlignLeft | Qt::AlignTop);
-    m_noiseForm->addRow(outlineLabel, m_beamOutlineRow);
+    m_noiseForm->addRow(m_pad);
     m_noiseForm->addRow(direction, m_directionSelectionCombo);
-    auto *referenceLabel = new QLabel(tr("外置参考"), panel);
-    m_externalReference = new QCheckBox(tr("接入 B2"), panel);
+    m_directionStatus = new QLabel(panel);
+    m_directionStatus->setObjectName(QStringLiteral("directionSuppressionStatus"));
+    m_directionStatus->setWordWrap(true);
+    m_directionStatus->setToolTip(tr("约 350–4200 Hz 内，各方向在底噪处理基础上额外请求至少 3 dB 抑制的频点占比。"
+                                     "重叠部分取较强值。占比不等于实际降噪量。将某个系数调到 0 可关闭该点。"));
+    m_noiseForm->addRow(m_directionStatus);
+    m_noiseForm->setRowVisible(m_directionStatus, false);
+    auto *referenceLabel = new QLabel(tr("参考麦克风"), panel);
+    m_externalReference = new QCheckBox(tr("启用 B3"), panel);
     m_externalReference->setObjectName(QStringLiteral("externalReferenceEnabled"));
-    m_externalReference->setAccessibleName(tr("外置参考接入 B2"));
+    m_externalReference->setToolTip(tr("参考麦克风靠近干扰声源，B1 和 B2 仍可独立移动。"));
     referenceLabel->setBuddy(m_externalReference);
     m_noiseForm->addRow(referenceLabel, m_externalReference);
     m_externalDevice = new QComboBox(panel);
@@ -564,6 +397,46 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     m_externalDevice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_externalDevice->setAccessibleName(tr("参考输入"));
     m_noiseForm->addRow(m_externalDevice->accessibleName(), m_externalDevice);
+    m_externalStatus = new QLabel(panel);
+    m_externalStatus->setObjectName(QStringLiteral("externalReferenceStatus"));
+    m_externalStatus->setTextFormat(Qt::PlainText);
+    m_externalStatus->setWordWrap(true);
+    m_noiseForm->addRow(m_externalStatus);
+
+    // Only expose controls used by the live speech path. Keep the
+    // coefficient pad and microphone selection available to operators.
+    const auto addToneControl = [&](const QString &name, const QString &label, const QString &description,
+                                    ParameterSlider *&slider) {
+        auto *row = new QWidget(panel);
+        auto *line = new QHBoxLayout(row);
+        line->setContentsMargins(0, 0, 0, 0);
+        slider = new ParameterSlider(Qt::Horizontal, row);
+        slider->setObjectName(name + QStringLiteral("Slider"));
+        slider->setRange(0, 100);
+        slider->setPageStep(10);
+        slider->setAccessibleName(label);
+        slider->setToolTip(description + tr(" 双击恢复 100%。"));
+        slider->installEventFilter(this);
+        auto *readout = new QLabel(row);
+        readout->setObjectName(name + QStringLiteral("Value"));
+        readout->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        readout->setMinimumWidth(readoutWidth);
+        line->addWidget(slider, 1);
+        line->addWidget(readout);
+        auto *title = new QLabel(label, panel);
+        title->setBuddy(slider);
+        m_noiseForm->addRow(title, row);
+        connect(slider, &QSlider::valueChanged, readout, [readout](int value) {
+            readout->setText(tr("%1%").arg(value));
+        });
+        connect(slider, &ParameterSlider::resetRequested, slider, [slider] { slider->setValue(100); });
+        slider->setValue(100);
+        return row;
+    };
+    m_trebleRow = addToneControl(QStringLiteral("trebleSoftening"), tr("高频柔化"),
+        tr("缓和突出的中高频尖音。调低可保留更多高频细节。"), m_trebleSoftening);
+    m_vowelRow = addToneControl(QStringLiteral("vowelRecovery"), tr("人声厚度"),
+        tr("补偿目标人声受抑制的中低频。调低可减少低频残声。"), m_vowelRecovery);
     m_externalGainRow = new QWidget(panel);
     auto *gainRow = new QHBoxLayout(m_externalGainRow);
     gainRow->setContentsMargins(0, 0, 0, 0);
@@ -583,21 +456,13 @@ QWidget *NoiseReductionPage::buildNoisePanel()
     auto *gainLabel = new QLabel(tr("参考增益"), panel);
     gainLabel->setBuddy(m_externalGain);
     m_noiseForm->addRow(gainLabel, m_externalGainRow);
-    m_externalStatus = new QLabel(panel);
-    m_externalStatus->setObjectName(QStringLiteral("externalReferenceStatus"));
-    m_externalStatus->setTextFormat(Qt::PlainText);
-    m_externalStatus->setWordWrap(true);
-    layout->addWidget(m_externalStatus);
-
-    for (auto *spin : panel->findChildren<QAbstractSpinBox *>()) {
-        spin->setKeyboardTracking(false);
-        spin->installEventFilter(this);
-    }
+    m_noiseForm->addRow(outlineLabel, m_beamOutlineRow);
     for (auto *combo : panel->findChildren<QComboBox *>()) {
         combo->installEventFilter(this);
     }
     layout->addStretch(1);
     scroll->setWidget(panel);
+    panel->setBackgroundRole(QPalette::Base);
     return scroll;
 }
 
@@ -608,10 +473,21 @@ void NoiseReductionPage::restoreSettings()
     }
     setSliderDefaults(m_settingsStore ? m_settingsStore->sliderDefaults() : SliderDefaults{});
     m_settings = m_settingsStore ? m_settingsStore->noiseReduction() : NoiseReductionSettings {};
+    m_standardMonitorGainDb = m_settings.monitorGainDb;
+    m_spatialSpeechMonitorGainDb = m_settingsStore ? m_settingsStore->spatialSpeechMonitorGainDb() : 0.0;
+    // The workspace has one built-in processing chain. A stored profile
+    // path, including a missing scene file, must not select a legacy route.
+    m_settings.spatialSpeechProfilePath = SpatialSpeechProfile::clarityKey();
+    if (!m_settingsStore || !m_settingsStore->hasSavedMonitorSource())
+        m_settings.monitorSource = NoiseSignalSource::Denoised;
+    m_settings.bandPass.enabled = false;
+    m_settings.logMmse.enabled = false;
+    m_settings.automaticGainControl.enabled = false;
+    m_trebleSoftening->setValue(m_settings.trebleSofteningPercent);
+    m_vowelRecovery->setValue(m_settings.vowelRecoveryPercent);
     m_externalReference->setChecked(m_settings.externalReferenceEnabled);
     m_externalGain->setValue(qRound(m_settings.externalReferenceGainDb * 100.0));
     m_externalGainValue->setText(tr("%1 dB").arg(m_settings.externalReferenceGainDb));
-    refreshExternalReferenceDevices();
     updateExternalReferenceRoute();
     m_settings.enabled = true;
     m_settings.inputMode = NoiseReductionInputMode::Raw48SoftwareBeamforming;
@@ -633,79 +509,78 @@ void NoiseReductionPage::restoreSettings()
     m_pad->setCoefficients(m_settings.dualB1SuppressionCoefficient, m_settings.dualB2SuppressionCoefficient);
     m_beamOutlineScale->setValue(m_settings.beamOutlineScalePercent);
     refreshDirectionMarkers();
-    m_monitorPanel->restore(m_settings);
+    updateMonitorGain();
     m_arrayLevels->setSelectedChannel(m_settings.rawMonitorChannel);
-    m_bandPassEnabledCheck->setChecked(m_settings.bandPass.enabled);
-    setBandPassCutoffs(m_settings.bandPass.lowCutoffHz, m_settings.bandPass.highCutoffHz);
-    auto &filter = m_settings.bandPass;
-    filter.lowCutoffHz = m_bandPassLowSpin->value();
-    filter.highCutoffHz = m_bandPassHighSpin->value();
-    if ((filter.preset == BandPassPreset::Voice && (filter.lowCutoffHz != 100 || filter.highCutoffHz != 8000))
-        || (filter.preset == BandPassPreset::Music && (filter.lowCutoffHz != 40 || filter.highCutoffHz != 16000))) {
-        filter.preset = BandPassPreset::Custom;
-    }
-    selectData(m_bandPassPresetCombo, static_cast<int>(filter.preset));
-    m_processingNodeList->setPostProcessingOrder(
-        m_settings.postProcessingOrder);
-    m_logMmseEnabledCheck->setChecked(
-        m_settings.logMmse.enabled);
-    selectData(m_logMmseFftSizeCombo,
-               m_settings.logMmse.fftSize);
-    m_logMmseOverlapSpin->setValue(
-        m_settings.logMmse.overlapRatio);
-    m_settings.logMmse.overlapRatio = m_logMmseOverlapSpin->value();
-    m_logMmsePriorSnrSpin->setValue(
-        m_settings.logMmse.priorSnrSmoothing);
-    m_logMmseNoiseSmoothingSpin->setValue(
-        m_settings.logMmse.noisePowerSmoothing);
-    m_logMmseMinimumGainSpin->setValue(
-        m_settings.logMmse.minimumGainDb);
-    m_agcEnabledCheck->setChecked(
-        m_settings.automaticGainControl.enabled);
-    m_agcTargetSpin->setValue(
-        m_settings.automaticGainControl.targetLevelDbfs);
-    m_agcMaximumGainSpin->setValue(
-        m_settings.automaticGainControl.maximumGainDb);
-    m_agcMaximumAttenuationSpin->setValue(
-        m_settings.automaticGainControl.maximumAttenuationDb);
-    m_agcAttackSpin->setValue(
-        m_settings.automaticGainControl.attackMilliseconds);
-    m_agcReleaseSpin->setValue(
-        m_settings.automaticGainControl.releaseMilliseconds);
-    m_agcLimiterSpin->setValue(
-        m_settings.automaticGainControl.limiterLevelDbfs);
-    refreshNodeSummaries();
 }
 
 void NoiseReductionPage::connectUi()
 {
+    connect(m_worker, &NoiseReductionWorker::spatialSpeechProfileStatusChanged, this,
+            [this](const QString &path, bool loaded, const QString &error) {
+        if (path != m_settings.spatialSpeechProfilePath) {
+            return;
+        }
+        m_profileFailed = !loaded;
+        m_noiseForm->setRowVisible(m_spatialSpeechStatus, !loaded);
+        m_spatialSpeechStatus->setText(loaded ? QString() : tr("人声增强未启动。%1").arg(error));
+        m_pad->setEnabled(loaded);
+        if (!loaded) {
+            updateExternalReferenceRoute();
+            configure(false);
+        }
+    });
+
     auto *devices = new QMediaDevices(this);
-    connect(devices, &QMediaDevices::audioInputsChanged, this, &NoiseReductionPage::refreshExternalReferenceDevices);
+    connect(devices, &QMediaDevices::audioInputsChanged, this, [this] {
+        const QByteArray previous = m_settings.externalReferenceDeviceId;
+        refreshExternalReferenceDevices();
+        if (previous != m_settings.externalReferenceDeviceId) {
+            configure();
+        }
+    });
     connect(m_worker, &NoiseReductionWorker::externalReferenceStatusChanged, this, [this](const QString &message) {
         m_externalCaptureError = message;
         refreshExternalReferenceStatus();
     });
-    const auto referenceSourceChanged = [this](bool routeChanged) {
-        if (routeChanged && (m_settings.monitorSource == NoiseSignalSource::SuppressionB2
-                             || m_settings.monitorSource == NoiseSignalSource::Denoised)) {
-            advanceStreamGeneration();
-            m_spectrum->clear();
-        }
-        configure();
-    };
-    connect(m_externalReference, &QCheckBox::toggled, this, [this, referenceSourceChanged](bool enabled) {
-        m_settings.externalReferenceEnabled = enabled;
-        updateExternalReferenceRoute();
-        refreshExternalReferenceStatus();
-        referenceSourceChanged(true);
+    connect(m_worker, &NoiseReductionWorker::directionCoverageChanged, this,
+            [this](float b1, float b2, float b3) {
+        m_coverage = {b1, b2, b3};
+        if (m_developerMode)
+            refreshDirectionStatus();
     });
-    connect(m_externalDevice, &QComboBox::textActivated, this, [this, referenceSourceChanged](const QString &name) {
-        if (name == m_settings.externalReferenceDeviceName) {
+    connect(m_worker, &NoiseReductionWorker::b3MeasurementChanged, this,
+            [this](bool receiving, float input, float) {
+        if (!m_externalReference->isChecked()) return;
+        m_b3Measurement = receiving ? tr("B3 输入 %1 dBFS").arg(input, 0, 'f', 1) : QString();
+        refreshExternalReferenceStatus();
+    });
+    connect(m_externalReference, &QCheckBox::toggled, this, [this](bool enabled) {
+        m_b3Measurement.clear();
+        m_coverage[2] = 0.f;
+        if (m_filePlayback) {
+            m_fileReferenceEnabled = enabled;
+            updateExternalReferenceRoute();
+            configure(false);
             return;
         }
+        m_settings.externalReferenceEnabled = enabled;
+        updateExternalReferenceRoute();
+        configure();
+    });
+    connect(m_externalDevice, &QComboBox::activated, this, [this](int index) {
+        const auto id = m_externalDevice->itemData(index).toByteArray();
+        const auto name = m_externalDevice->itemData(index, Qt::UserRole + 1).toString();
+        if (index < 0 || id.isEmpty()
+            || (name == m_settings.externalReferenceDeviceName && id == m_settings.externalReferenceDeviceId)) {
+            return;
+        }
+        m_b3Measurement.clear();
+        m_externalCaptureError.clear();
+        m_settings.externalReferenceDeviceId = id;
         m_settings.externalReferenceDeviceName = name;
-        m_externalDevice->setToolTip(name);
-        referenceSourceChanged(m_settings.externalReferenceEnabled);
+        m_externalDevice->setToolTip(m_externalDevice->itemText(index));
+        refreshExternalReferenceStatus();
+        configure();
     });
     const auto saveReferenceGain = [this] {
         if (m_settingsStore) {
@@ -736,9 +611,13 @@ void NoiseReductionPage::connectUi()
         }
     });
     connect(m_beamOutlineScale, &QSlider::sliderReleased, this, &NoiseReductionPage::saveBeamOutlineScale);
-    auto settingsChanged = [this] { applyDeveloperSettings(); };
     connect(m_monitorPanel, &MonitorOutputPanel::gainChanged, this, [this](double gainDb) {
         m_settings.monitorGainDb = gainDb;
+        if (usesSpatialSpeechGain()) {
+            m_spatialSpeechMonitorGainDb = gainDb;
+        } else {
+            m_standardMonitorGainDb = gainDb;
+        }
         m_monitorGainDirty = true;
     });
     connect(m_monitorPanel, &MonitorOutputPanel::gainChanged,
@@ -749,6 +628,8 @@ void NoiseReductionPage::connectUi()
         const auto previous = m_settings.monitorSource;
         const int previousChannel = m_settings.rawMonitorChannel;
         m_monitorPanel->applyTo(m_settings);
+        updateMonitorGain();
+        refreshExternalReferenceStatus();
         const bool channelChanged = previousChannel != m_settings.rawMonitorChannel;
         if (m_settings.monitorSource != previous || channelChanged) {
             advanceStreamGeneration();
@@ -760,73 +641,57 @@ void NoiseReductionPage::connectUi()
             m_settingsStore->saveRawMonitorChannel(m_settings.rawMonitorChannel);
         }
     });
-    connect(m_bandPassEnabledCheck, &QCheckBox::toggled,
-            this, settingsChanged);
-    connect(m_bandPassPresetCombo, &QComboBox::currentIndexChanged,
-            this, [this] {
-                const BandPassPreset preset =
-                    static_cast<BandPassPreset>(
-                        m_bandPassPresetCombo->currentData().toInt());
-                if (preset == BandPassPreset::Voice
-                    || preset == BandPassPreset::Music) {
-                    setBandPassCutoffs(preset == BandPassPreset::Voice ? 100.0 : 40.0,
-                                       preset == BandPassPreset::Voice ? 8000.0 : 16000.0);
-                }
-                applyDeveloperSettings();
-            });
-    auto customBandPassChanged = [this] {
-        setBandPassCutoffs(m_bandPassLowSpin->value(), m_bandPassHighSpin->value());
-        if (static_cast<BandPassPreset>(
-                m_bandPassPresetCombo->currentData().toInt())
-            != BandPassPreset::Custom) {
-            const QSignalBlocker blocker(m_bandPassPresetCombo);
-            selectData(m_bandPassPresetCombo,
-                       static_cast<int>(BandPassPreset::Custom));
-        }
-        applyDeveloperSettings();
+    // Coalesce drag events to roughly one audio hop, then flush the final setting on release.
+    auto *coefficientPreview = new QTimer(this);
+    coefficientPreview->setSingleShot(true);
+    coefficientPreview->setInterval(20);
+    connect(coefficientPreview, &QTimer::timeout, this, [this] { configure(false); });
+    const auto bindTone = [this, coefficientPreview](ParameterSlider *slider, int NoiseReductionSettings::*field) {
+        connect(slider, &QSlider::valueChanged, this, [this, slider, field, coefficientPreview](int value) {
+            m_settings.*field = value;
+            if (!slider->isSliderDown()) {
+                configure();
+            } else if (!coefficientPreview->isActive()) {
+                coefficientPreview->start();
+            }
+        });
+        connect(slider, &QSlider::sliderReleased, this, [this, coefficientPreview] {
+            coefficientPreview->stop();
+            configure();
+        });
     };
-    connect(m_bandPassLowSpin, &QDoubleSpinBox::valueChanged,
-            this, customBandPassChanged);
-    connect(m_bandPassHighSpin, &QDoubleSpinBox::valueChanged,
-            this, customBandPassChanged);
-    connect(m_processingNodeList, &ProcessingNodeListWidget::postProcessingOrderChanged, this, settingsChanged);
-    connect(m_processingNodeList, &ProcessingNodeListWidget::currentNodeChanged, this, &NoiseReductionPage::updateNodeEditor);
-    connect(m_logMmseEnabledCheck, &QCheckBox::toggled,
-            this, settingsChanged);
-    connect(m_logMmseFftSizeCombo,
-            &QComboBox::currentIndexChanged,
-            this, settingsChanged);
-    for (QDoubleSpinBox *spin : {
-             m_logMmseOverlapSpin,
-             m_logMmsePriorSnrSpin,
-             m_logMmseNoiseSmoothingSpin,
-             m_logMmseMinimumGainSpin,
-             m_agcTargetSpin,
-             m_agcMaximumGainSpin,
-             m_agcMaximumAttenuationSpin,
-             m_agcAttackSpin,
-             m_agcReleaseSpin,
-             m_agcLimiterSpin,
-         }) {
-        connect(spin, &QDoubleSpinBox::valueChanged,
-                this, settingsChanged);
-    }
-    connect(m_agcEnabledCheck, &QCheckBox::toggled,
-            this, settingsChanged);
-
-    connect(m_pad, &CoefficientPad::coefficientsChanged, this, [this](double b1, double b2) {
+    bindTone(m_trebleSoftening, &NoiseReductionSettings::trebleSofteningPercent);
+    bindTone(m_vowelRecovery, &NoiseReductionSettings::vowelRecoveryPercent);
+    connect(m_pad, &CoefficientPad::coefficientsChanged, this, [this, coefficientPreview](double b1, double b2) {
         m_settings.dualB1SuppressionCoefficient = b1;
         m_settings.dualB2SuppressionCoefficient = b2;
-        configure(false);
-    });
-    connect(m_pad, &CoefficientPad::editingFinished, this, [this] {
-        if (m_settingsStore) {
-            m_settingsStore->saveNoiseReduction(m_settings);
+        if (!m_pad->isDragging()) {
+            coefficientPreview->stop();
+            configure(false);
+        } else if (!coefficientPreview->isActive()) {
+            coefficientPreview->start();
         }
+    });
+    connect(m_pad, &CoefficientPad::editingFinished, this, [this, coefficientPreview] {
+        if (coefficientPreview->isActive()) {
+            coefficientPreview->stop();
+            configure(false);
+        }
+        saveProcessingSettings();
     });
     connect(m_directionSelectionCombo, &QComboBox::currentIndexChanged, this, [this] {
         m_videoView->setCurrentSelection(static_cast<NoiseDirectionSelection>(
             m_directionSelectionCombo->currentData().toInt()));
+    });
+    m_sidePreviewTimer.setSingleShot(true);
+    m_sidePreviewTimer.setInterval(30);
+    connect(&m_sidePreviewTimer, &QTimer::timeout, this, [this] {
+        auto preview = m_settings;
+        if (m_sidePreviewSelection == NoiseDirectionSelection::SuppressionB1)
+            preview.suppressionB1 = m_sidePreviewTarget;
+        else
+            preview.suppressionB2 = m_sidePreviewTarget;
+        emit configureWorkerRequested(routedSettings(preview), AudioFrameDecoder::DefaultSampleRate);
     });
     connect(m_videoView, &NoiseReductionVideoWidget::directionDragStarted, this, [this](NoiseDirectionSelection selection) {
         selectData(m_directionSelectionCombo, static_cast<int>(selection));
@@ -846,18 +711,6 @@ void NoiseReductionPage::connectUi()
     });
 }
 
-void NoiseReductionPage::updateNodeEditor()
-{
-    const bool developer = !m_nodeControls->isHidden();
-    const int node = m_processingNodeList->nodeIdAtRow(m_processingNodeList->currentRow());
-    const bool suppression = !developer || node == ProcessingNodeListWidget::SuppressionNodeId;
-    m_noiseForm->setRowVisible(m_pad, suppression);
-    m_noiseForm->setRowVisible(m_beamOutlineRow, developer && suppression);
-    for (int index = 0; index < static_cast<int>(m_postProcessingEditors.size()); ++index) {
-        m_postProcessingEditors[index]->setVisible(!suppression && node == index);
-    }
-}
-
 void NoiseReductionPage::refreshDirectionMarkers()
 {
     m_videoView->setControlMapping(m_settings.mapping);
@@ -867,43 +720,109 @@ void NoiseReductionPage::refreshDirectionMarkers()
 void NoiseReductionPage::refreshExternalReferenceDevices()
 {
     QStringList names;
+    QList<QByteArray> ids;
     const auto devices = QMediaDevices::audioInputs();
     for (const auto &device : devices) {
         names.append(device.description());
+        ids.append(device.id());
     }
     const auto &preferred = m_settings.externalReferenceDeviceName;
+    const int index = externalReferenceDeviceIndex(names, preferred, ids, m_settings.externalReferenceDeviceId, true);
+    if (index >= 0 && m_settings.externalReferenceDeviceId.isEmpty()) {
+        // Only a unique, previously selected device name can reach this branch.
+        m_settings.externalReferenceDeviceId = ids.at(index);
+        if (m_settingsStore) {
+            m_settingsStore->saveExternalReferenceDeviceId(m_settings.externalReferenceDeviceId);
+        }
+    }
+    const QSignalBlocker blocker(m_externalDevice);
+    if (m_externalDevice->currentData().toByteArray() != ids.value(index)) {
+        m_b3Measurement.clear();
+    }
     m_externalDevice->clear();
-    m_externalDevice->addItems(names);
-    m_externalDevice->setCurrentIndex(externalReferenceDeviceIndex(names, preferred));
+    for (int i = 0; i < names.size(); ++i) {
+        const QString label = names.count(names.at(i)) > 1
+            ? tr("%1（输入 %2）").arg(names.at(i)).arg(i + 1) : names.at(i);
+        m_externalDevice->addItem(label, ids.at(i));
+        m_externalDevice->setItemData(i, names.at(i), Qt::UserRole + 1);
+    }
+    m_externalDevice->setPlaceholderText(names.isEmpty() ? tr("无可用麦克风")
+        : m_settings.externalReferenceDeviceId.isEmpty() ? tr("请选择 B3 参考输入") : tr("已选 B3 未连接"));
+    m_externalDevice->setCurrentIndex(index);
     m_externalDevice->setEnabled(!names.isEmpty());
-    m_externalDevice->setToolTip(!preferred.isEmpty() && !names.contains(preferred) && !names.isEmpty()
-        ? tr("首选麦克风“%1”未连接，当前使用“%2”。").arg(preferred, m_externalDevice->currentText())
-        : m_externalDevice->currentText());
+    m_externalDevice->setToolTip(index < 0 ? m_externalDevice->placeholderText() : m_externalDevice->currentText());
     refreshExternalReferenceStatus();
+}
+
+void NoiseReductionPage::refreshDirectionStatus()
+{
+    const auto percent = [](float part, bool enabled) {
+        return enabled ? tr("%1%").arg(qRound(100.f * part)) : tr("关");
+    };
+    const bool b1 = m_settings.dualB1SuppressionCoefficient > 0;
+    const bool b2 = m_settings.dualB2SuppressionCoefficient > 0;
+    const auto a = m_settings.enhancedA;
+    QStringList conflict;
+    if (b1 && LiveResidualReferences::overlap(a, m_settings.suppressionB1) > 0.f)
+        conflict << QStringLiteral("B1");
+    if (b2 && LiveResidualReferences::overlap(a, m_settings.suppressionB2) > 0.f)
+        conflict << QStringLiteral("B2");
+    QStringList lines;
+    if (!conflict.isEmpty()) {
+        lines << tr("%1 与 A 靠得太近，手动抑制优先，A 的声音也会减弱。").arg(conflict.join(QStringLiteral("、")));
+    }
+    if (m_settings.monitorSource != NoiseSignalSource::Denoised) {
+        lines << tr("请监听“降噪输出”以听到抑制效果。");
+    }
+    if (m_developerMode) {
+        lines << tr("抑制覆盖　B1 %1　B2 %2　B3 %3")
+            .arg(percent(m_coverage[0], b1), percent(m_coverage[1], b2),
+                 percent(m_coverage[2], m_externalReference->isChecked()));
+    }
+    m_directionStatus->setText(lines.join(QLatin1Char('\n')));
+    if (m_directionStatus->isHidden() != lines.isEmpty())
+        m_noiseForm->setRowVisible(m_directionStatus, !lines.isEmpty());
 }
 
 void NoiseReductionPage::refreshExternalReferenceStatus()
 {
-    const QString issue = m_externalDevice->count() == 0 ? tr("未检测到麦克风，B2 暂无输入。") : m_externalCaptureError;
-    m_externalStatus->setText(issue);
-    m_externalStatus->setVisible(m_externalReference->isChecked() && !issue.isEmpty());
+    QStringList lines;
+    const bool enabled = m_externalReference->isChecked();
+    if (m_filePlayback) {
+        if (!m_fileReference) {
+            lines << tr("文件没有 B3 录音，仅使用阵列。");
+        } else {
+            lines << (m_simulatedReference ? tr("模拟 B3 · 来自阵列") : tr("文件内 B3 · 参考麦克风实录"));
+        }
+    } else if (enabled) {
+        if (m_externalDevice->currentIndex() < 0) {
+            lines << (m_settings.externalReferenceDeviceId.isEmpty() ? tr("请选择 B3 参考输入")
+                                                                      : tr("已选 B3 未连接"));
+        } else if (!m_externalCaptureError.isEmpty()) {
+            lines << m_externalCaptureError;
+        }
+    }
+    if (enabled && (m_filePlayback || lines.isEmpty())) {
+        if (m_b3Measurement.isEmpty())
+            lines << tr("等待 B3 音频");
+        else if (m_developerMode)
+            lines << m_b3Measurement;
+    }
+    m_externalStatus->setText(lines.join(QLatin1Char('\n')));
+    if (m_externalStatus->isHidden() != lines.isEmpty())
+        m_noiseForm->setRowVisible(m_externalStatus, !lines.isEmpty());
 }
 
 void NoiseReductionPage::updateExternalReferenceRoute()
 {
-    const bool external = m_settings.externalReferenceEnabled;
-    m_videoView->setB2MarkerVisible(!external);
-    m_monitorPanel->setExternalReferenceEnabled(external);
-    const int b2 = static_cast<int>(NoiseDirectionSelection::SuppressionB2);
-    const int index = m_directionSelectionCombo->findData(b2);
-    if (external && index >= 0) {
-        if (m_directionSelectionCombo->currentIndex() == index) {
-            m_directionSelectionCombo->setCurrentIndex(0);
-        }
-        m_directionSelectionCombo->removeItem(index);
-    } else if (!external && index < 0) {
-        m_directionSelectionCombo->addItem(tr("B2　抑制方向"), b2);
-    }
+    const QSignalBlocker blocker(m_externalReference);
+    m_externalReference->setChecked(!m_profileFailed && (m_filePlayback
+        ? m_fileReference && m_fileReferenceEnabled : m_settings.externalReferenceEnabled));
+    m_externalReference->setEnabled(!m_profileFailed && (!m_filePlayback || m_fileReference));
+    m_externalReference->setAccessibleName(m_filePlayback ? tr("启用文件内参考麦克风 B3") : tr("启用独立参考麦克风 B3"));
+    m_noiseForm->setRowVisible(m_externalDevice, !m_filePlayback
+        && (m_developerMode || m_settings.externalReferenceEnabled));
+    refreshExternalReferenceDevices();
 }
 
 void NoiseReductionPage::moveDirection(NoiseDirectionSelection selection, const QPointF &point, bool finished)
@@ -918,7 +837,11 @@ void NoiseReductionPage::moveDirection(NoiseDirectionSelection selection, const 
     }
     if (!finished) {
         m_videoView->setDirectionTargets(next.enhancedA, next.suppressionB1, next.suppressionB2);
-        emit configureWorkerRequested(next, AudioFrameDecoder::DefaultSampleRate);
+        if (selection != NoiseDirectionSelection::EnhancedA) {
+            m_sidePreviewSelection = selection;
+            m_sidePreviewTarget = target;
+            if (!m_sidePreviewTimer.isActive()) m_sidePreviewTimer.start();
+        }
         return;
     }
     m_settings = next;
@@ -926,50 +849,24 @@ void NoiseReductionPage::moveDirection(NoiseDirectionSelection selection, const 
     configure();
 }
 
-void NoiseReductionPage::applyDeveloperSettings()
+bool NoiseReductionPage::usesSpatialSpeechGain() const
 {
-    auto &value = m_settings;
-    value.bandPass.enabled = m_bandPassEnabledCheck->isChecked();
-    value.bandPass.preset = static_cast<BandPassPreset>(
-        m_bandPassPresetCombo->currentData().toInt());
-    value.bandPass.lowCutoffHz = m_bandPassLowSpin->value();
-    value.bandPass.highCutoffHz = m_bandPassHighSpin->value();
-    value.postProcessingOrder =
-        m_processingNodeList->postProcessingOrder();
-    value.logMmse.enabled =
-        m_logMmseEnabledCheck->isChecked();
-    value.logMmse.fftSize =
-        m_logMmseFftSizeCombo->currentData().toInt();
-    value.logMmse.overlapRatio =
-        m_logMmseOverlapSpin->value();
-    value.logMmse.priorSnrSmoothing =
-        m_logMmsePriorSnrSpin->value();
-    value.logMmse.noisePowerSmoothing =
-        m_logMmseNoiseSmoothingSpin->value();
-    value.logMmse.minimumGainDb =
-        m_logMmseMinimumGainSpin->value();
-    value.automaticGainControl.enabled =
-        m_agcEnabledCheck->isChecked();
-    value.automaticGainControl.targetLevelDbfs =
-        m_agcTargetSpin->value();
-    value.automaticGainControl.maximumGainDb =
-        m_agcMaximumGainSpin->value();
-    value.automaticGainControl.maximumAttenuationDb =
-        m_agcMaximumAttenuationSpin->value();
-    value.automaticGainControl.attackMilliseconds =
-        m_agcAttackSpin->value();
-    value.automaticGainControl.releaseMilliseconds =
-        m_agcReleaseSpin->value();
-    value.automaticGainControl.limiterLevelDbfs =
-        m_agcLimiterSpin->value();
-    refreshNodeSummaries();
-    configure();
+    return m_settings.monitorSource == NoiseSignalSource::Denoised;
+}
+
+void NoiseReductionPage::updateMonitorGain()
+{
+    const bool spatial = usesSpatialSpeechGain();
+    m_settings.monitorGainDb = spatial ? m_spatialSpeechMonitorGainDb : m_standardMonitorGainDb;
+    m_monitorPanel->setDefaultGainDb(spatial ? 0.0 : m_defaultMonitorGainDb);
+    m_monitorPanel->restore(m_settings);
 }
 
 void NoiseReductionPage::savePendingMonitorGain()
 {
     if (m_monitorGainDirty && m_settingsStore) {
-        m_settingsStore->saveMonitorGainDb(m_settings.monitorGainDb);
+        m_settingsStore->saveMonitorGainDb(m_standardMonitorGainDb);
+        m_settingsStore->saveSpatialSpeechMonitorGainDb(m_spatialSpeechMonitorGainDb);
     }
     m_monitorGainDirty = false;
 }
@@ -988,60 +885,33 @@ void NoiseReductionPage::saveBeamOutlineScale()
 
 void NoiseReductionPage::configure(bool persist)
 {
-    emit configureWorkerRequested(m_settings, AudioFrameDecoder::DefaultSampleRate);
-    if (persist && m_settingsStore) {
-        m_settingsStore->saveNoiseReduction(m_settings);
+    m_sidePreviewTimer.stop();
+    refreshDirectionStatus();
+    emit configureWorkerRequested(routedSettings(m_settings), AudioFrameDecoder::DefaultSampleRate);
+    if (persist) {
+        saveProcessingSettings();
     }
 }
 
-void NoiseReductionPage::setBandPassCutoffs(double low, double high)
+void NoiseReductionPage::saveProcessingSettings()
 {
-    const QSignalBlocker lowBlocker(m_bandPassLowSpin);
-    const QSignalBlocker highBlocker(m_bandPassHighSpin);
-    constexpr double maximum = BandPassFilter::maximumCutoffHz(AudioFrameDecoder::DefaultSampleRate);
-    high = std::clamp(std::round(high), 2.0, maximum);
-    low = std::clamp(std::round(low), 1.0, high - 1.0);
-    m_bandPassLowSpin->setRange(1, high - 1.0);
-    m_bandPassHighSpin->setRange(low + 1.0, maximum);
-    m_bandPassLowSpin->setValue(low);
-    m_bandPassHighSpin->setValue(high);
+    if (m_settingsStore) {
+        auto settings = m_settings;
+        settings.monitorGainDb = m_standardMonitorGainDb;
+        m_settingsStore->saveNoiseReduction(settings);
+    }
 }
 
 bool NoiseReductionPage::eventFilter(QObject *watched, QEvent *event)
 {
-    if ((watched == m_beamOutlineScale || watched == m_externalGain) && event->type() == QEvent::Hide) {
+    if ((watched == m_beamOutlineScale || watched == m_externalGain || watched == m_trebleSoftening
+         || watched == m_vowelRecovery) && event->type() == QEvent::Hide) {
         static_cast<ParameterSlider *>(watched)->setSliderDown(false);
     } else if (event->type() == QEvent::Wheel) {
         event->ignore();
         return true;
     }
     return QWidget::eventFilter(watched, event);
-}
-
-void NoiseReductionPage::refreshNodeSummaries()
-{
-    m_processingNodeList->setNodeSummary(
-        ProcessingNodeListWidget::SuppressionNodeId,
-        true, QStringLiteral("双点抑制"));
-    m_processingNodeList->setNodeSummary(
-        static_cast<int>(NoisePostProcessingNode::BandPass),
-        m_bandPassEnabledCheck->isChecked(),
-        QStringLiteral("%1–%2 Hz")
-            .arg(m_bandPassLowSpin->value(), 0, 'f', 0)
-            .arg(m_bandPassHighSpin->value(), 0, 'f', 0));
-    m_processingNodeList->setNodeSummary(
-        static_cast<int>(NoisePostProcessingNode::LogMmse),
-        m_logMmseEnabledCheck->isChecked(),
-        QStringLiteral("%1 点 · %2% 重叠")
-            .arg(m_logMmseFftSizeCombo->currentData().toInt())
-            .arg(m_logMmseOverlapSpin->value() * 100.0,
-                 0, 'f', 0));
-    m_processingNodeList->setNodeSummary(
-        static_cast<int>(
-            NoisePostProcessingNode::AutomaticGainControl),
-        m_agcEnabledCheck->isChecked(),
-        QStringLiteral("目标 %1 dBFS")
-            .arg(m_agcTargetSpin->value(), 0, 'f', 1));
 }
 
 } // namespace MicArray

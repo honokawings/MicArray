@@ -134,6 +134,7 @@ public:
     AudioAnalysisSettings audioAnalysis() const;
     LiveLocalizationSettings liveLocalization() const;
     NoiseReductionSettings noiseReduction() const;
+    bool hasSavedMonitorSource() const;
     bool hasSavedNoiseDirections() const;
     GainConfiguration gainConfiguration() const;
 
@@ -148,7 +149,10 @@ public:
     void saveLiveLocalizationGrid(QSize grid);
     void saveNoiseReduction(const NoiseReductionSettings &settings);
     void saveMonitorGainDb(double gainDb);
+    double spatialSpeechMonitorGainDb() const;
+    void saveSpatialSpeechMonitorGainDb(double gainDb);
     void saveExternalReferenceGainDb(double gainDb);
+    void saveExternalReferenceDeviceId(const QByteArray &id);
     void saveRawMonitorChannel(int channel);
     void saveBeamOutlineScalePercent(int percent);
     bool saveGainConfiguration(const GainConfiguration &configuration, QString *error = nullptr);

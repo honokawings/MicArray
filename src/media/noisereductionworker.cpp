@@ -127,6 +127,63 @@ QByteArray NoiseReductionWorker::pcm16WithGain(
     return pcm;
 }
 
+QByteArray NoiseReductionWorker::pcm16ForMonitor(const QVector<float> &samples, bool finish)
+{
+    if (m_settings.monitorSource != NoiseSignalSource::Denoised || !spatialSpeechActive()
+        || !SpatialSpeechProfile::isMarkerKey(m_settings.spatialSpeechProfilePath)) {
+        return pcm16WithGain(samples, m_settings.monitorGainDb);
+    }
+
+    // Limit only the gain-adjusted speaker feed. Leave the captured samples,
+    // spectrum and input to the speech processor untouched. A separate ring
+    // lets a peak in the next FFT hop ramp down the end of the current hop.
+    constexpr int delay = MonitorLimiter::LookAhead;
+    constexpr double ceiling = 0.94;
+    const double release = std::exp(-1.0 / (0.040 * MonitorLimiter::Rate));
+    const double gain = std::pow(10.0, m_settings.monitorGainDb / 20.0);
+    auto &state = m_monitorLimiter;
+    const qsizetype count = samples.size() + (finish ? delay : 0);
+    QByteArray pcm(2 * std::max<qsizetype>(0, count + state.pending - delay), Qt::Uninitialized);
+    char *next = pcm.data();
+    for (qsizetype i = 0; i < count; ++i) {
+        const double value = i < samples.size() && std::isfinite(samples[i]) ? samples[i] * gain : 0.0;
+        const double peak = std::abs(value);
+        const double required = peak > ceiling ? 1.0 - ceiling / peak : 0.0;
+        const int head = state.cursor;
+        if (required > 0.0) {
+            // Overlapping peaks take the stronger envelope, never their sum.
+            for (int j = 1; j < delay; ++j) {
+                const double t = double(j) / delay;
+                const double ramp = t * t * (3.0 - 2.0 * t);
+                auto &prior = state.reductions[(head + j) % delay];
+                prior = std::max(prior, required * ramp);
+            }
+        }
+        if (state.pending == delay) {
+            if (state.reductions[head] >= state.reduction && state.reductions[head] > 0.0) {
+                state.reduction = state.reductions[head];
+                state.hold = MonitorLimiter::Rate * 6 / 1000;
+            }
+            const double limited = state.signal[head] * (1.0 - state.reduction);
+            qToLittleEndian(qint16(std::lround(limited * 32768.0)), next);
+            next += 2;
+            if (state.hold > 0) {
+                --state.hold;
+            } else {
+                state.reduction *= release;
+                if (state.reduction < 1.e-7) state.reduction = 0.0;
+            }
+        } else {
+            ++state.pending;
+        }
+        state.signal[head] = value;
+        state.reductions[head] = required;
+        state.cursor = (head + 1) % delay;
+    }
+    if (finish) m_monitorLimiter = {};
+    return pcm;
+}
+
 void NoiseReductionWorker::setMonitorGainDb(double gainDb)
 {
     m_settings.monitorGainDb = std::isfinite(gainDb) ? std::clamp(gainDb, -60.0, 48.0) : 0.0;
@@ -140,7 +197,13 @@ void NoiseReductionWorker::setExternalReferenceGainDb(double gainDb)
 
 void NoiseReductionWorker::clearExternalReferencePcm()
 {
+    m_spatialSpeechFilter.clearExternalReference();
     m_referenceFormat = {};
+    m_b3StatusTime = -1;
+    m_lastFrameHadReference = false;
+    if (m_recordingToken) {
+        emit referenceBlockReady(m_recordingToken, {});
+    }
     m_partialReferenceFrame.clear();
     m_referenceSamples.clear();
     m_nextReferencePhase = 0;
@@ -149,14 +212,19 @@ void NoiseReductionWorker::clearExternalReferencePcm()
 void NoiseReductionWorker::updateExternalReferenceCapture()
 {
     clearExternalReferencePcm();
-    const bool capture = m_active && m_settings.enabled && m_settings.externalReferenceEnabled
-        && !m_monitorPaused && !m_streamFinished;
-    emit externalReferenceCaptureRequested(capture, m_settings.externalReferenceDeviceName, m_sampleRate);
+    const bool capture = !m_filePlayback && m_active && m_settings.enabled && m_settings.externalReferenceEnabled
+        && !m_monitorPaused && !m_streamFinished
+        && (!spatialSpeechActive() || SpatialSpeechProfile::isLiveKey(m_settings.spatialSpeechProfilePath));
+    emit externalReferenceCaptureRequested(capture, m_settings.externalReferenceDeviceName, m_sampleRate,
+                                            m_settings.externalReferenceDeviceId, spatialSpeechActive());
 }
 
 void NoiseReductionWorker::externalReferenceInputChanged()
 {
     clearExternalReferencePcm();
+    if (spatialSpeechActive()) {
+        return;
+    }
     resetReducedAudio();
     m_history[sourceIndex(NoiseSignalSource::SuppressionB2)].clear();
     m_lastPlotTimestamp = -1;
@@ -167,6 +235,8 @@ void NoiseReductionWorker::externalReferenceInputChanged()
 
 void NoiseReductionWorker::appendExternalReferencePcm(const QByteArray &pcm, const QAudioFormat &format)
 {
+    if (m_filePlayback || !format.isValid() || format.bytesPerFrame() <= 0 || !m_settings.externalReferenceEnabled
+        || !m_active || m_monitorPaused || m_streamFinished) return;
     if (m_referenceFormat != format) {
         clearExternalReferencePcm();
         m_referenceFormat = format;
@@ -176,7 +246,24 @@ void NoiseReductionWorker::appendExternalReferencePcm(const QByteArray &pcm, con
     const qsizetype completeBytes = m_partialReferenceFrame.size() / frameBytes * frameBytes;
     // Independent device clocks can drift. Retain the latest 50 ms of microphone audio.
     const size_t capacity = static_cast<size_t>(m_sampleRate / 20);
-    const auto appendSample = [this, capacity](float value) {
+    const bool live = spatialSpeechActive() && SpatialSpeechProfile::isLiveKey(m_settings.spatialSpeechProfilePath);
+    QVector<float> usb;
+    if (live) usb.reserve(completeBytes / frameBytes);
+    QByteArray track;
+    const bool save = live && m_recordingToken && m_sampleRate == AudioFrameDecoder::DefaultSampleRate;
+    if (save) track.reserve(2 * (completeBytes / frameBytes));
+    const auto appendSample = [this, capacity, live, &usb, &track, save](float value) {
+        if (save) {
+            // Archive the resampled microphone before the listener's input trim.
+            const auto sample = qint16(std::clamp(qRound(std::clamp(value, -1.f, 1.f) * 32768.f), -32768, 32767));
+            char le[2];
+            qToLittleEndian(sample, le);
+            track.append(le, 2);
+        }
+        if (live) {
+            usb.append(static_cast<float>(std::clamp(value * m_externalGain, -1.0, 1.0)));
+            return;
+        }
         if (m_referenceSamples.size() == capacity) {
             m_referenceSamples.pop_front();
         }
@@ -203,7 +290,39 @@ void NoiseReductionWorker::appendExternalReferencePcm(const QByteArray &pcm, con
         }
         m_previousReferenceSample = sample;
     }
+    if (live) m_spatialSpeechFilter.appendExternalReference(usb);
+    if (!track.isEmpty()) emit referenceBlockReady(m_recordingToken, track);
     m_partialReferenceFrame.remove(0, completeBytes);
+}
+
+void NoiseReductionWorker::setFilePlayback(bool playback)
+{
+    if (m_filePlayback == playback) return;
+    m_filePlayback = playback;
+    updateExternalReferenceCapture();
+}
+
+void NoiseReductionWorker::processSessionFrame(const QByteArray &payload, quint32 seconds,
+                                             quint32 micros, const QByteArray &reference)
+{
+    if (m_filePlayback && m_active && !m_shutdown && !m_monitorPaused && !m_streamFinished
+        && spatialSpeechActive() && m_settings.externalReferenceEnabled
+        && SpatialSpeechProfile::isLiveKey(m_settings.spatialSpeechProfilePath)) {
+        constexpr int count = AudioFrameDecoder::SamplesPerFrame;
+        if (reference.size() == 2 * count) {
+            std::array<float, count> samples;
+            for (int i = 0; i < count; ++i) {
+                const auto sample = qFromLittleEndian<qint16>(reference.constData() + 2 * i);
+                samples[i] = float(std::clamp(sample * (m_externalGain / 32768.), -1., 1.));
+            }
+            m_spatialSpeechFilter.appendExternalReference(samples);
+            m_lastFrameHadReference = true;
+        } else if (m_lastFrameHadReference) {
+            // A missing track segment cannot borrow samples from a different point in time.
+            clearExternalReferencePcm();
+        }
+    }
+    processRawFrame(payload, seconds, micros);
 }
 
 void NoiseReductionWorker::configure(
@@ -238,8 +357,15 @@ void NoiseReductionWorker::configure(
         m_settings.postProcessingOrder
             != settings.postProcessingOrder;
     const bool enabledChanged = m_settings.enabled != settings.enabled;
+    const bool profilePathChanged =
+        m_settings.spatialSpeechProfilePath != settings.spatialSpeechProfilePath;
+    const bool liveModeSwitch = profilePathChanged && m_spatialSpeechLoaded
+        && SpatialSpeechProfile::isLiveKey(m_settings.spatialSpeechProfilePath)
+        && SpatialSpeechProfile::isLiveKey(settings.spatialSpeechProfilePath);
     const bool referenceChanged = m_settings.externalReferenceEnabled != settings.externalReferenceEnabled
-        || (settings.externalReferenceEnabled && m_settings.externalReferenceDeviceName != settings.externalReferenceDeviceName);
+        || (settings.externalReferenceEnabled
+            && (m_settings.externalReferenceDeviceName != settings.externalReferenceDeviceName
+                || m_settings.externalReferenceDeviceId != settings.externalReferenceDeviceId));
     const bool monitorEnabledChanged =
         m_settings.monitorEnabled != settings.monitorEnabled;
     const bool monitorChanged =
@@ -255,6 +381,10 @@ void NoiseReductionWorker::configure(
     const bool monitorBufferChanged =
         m_settings.monitorBufferMilliseconds
             != sanitizedMonitorBufferMilliseconds;
+    if (liveModeSwitch && m_monitorLimiter.pending) {
+        // Live profile changes keep the existing playback FIFO.
+        writeMonitorSamples({}, true);
+    }
     m_settings = settings;
     m_settings.rawMonitorChannel = rawChannel;
     m_settings.postProcessingOrder =
@@ -265,6 +395,33 @@ void NoiseReductionWorker::configure(
     m_settings.monitorBufferMilliseconds =
         sanitizedMonitorBufferMilliseconds;
     m_sampleRate = sanitizedSampleRate;
+    if (profilePathChanged || inputModeChanged || sampleRateChanged || enabledChanged) {
+        QString error;
+        QSharedPointer<const SpatialSpeechProfile> profile;
+        if (!m_settings.spatialSpeechProfilePath.isEmpty() && m_settings.enabled) {
+            if (m_settings.inputMode != NoiseReductionInputMode::Raw48SoftwareBeamforming) {
+                error = QStringLiteral("实时谈话增强需要 48 路原始音频");
+            } else {
+                profile = SpatialSpeechProfile::isLiveKey(m_settings.spatialSpeechProfilePath)
+                    ? SpatialSpeechProfile::live(m_settings.spatialSpeechProfilePath != SpatialSpeechProfile::liveKey(),
+                                                 m_settings.spatialSpeechProfilePath == SpatialSpeechProfile::manualKey(),
+                                                 m_settings.spatialSpeechProfilePath == SpatialSpeechProfile::clarityKey())
+                    : SpatialSpeechProfile::load(m_settings.spatialSpeechProfilePath, &error);
+                if (profile && profile->sampleRate() != m_sampleRate) {
+                    error = QStringLiteral("实时谈话配置与当前音频采样率不一致");
+                    profile.clear();
+                }
+            }
+        }
+        m_spatialSpeechLoaded = !profile.isNull();
+        m_spatialSpeechFilter.setProfile(profile);
+        emit spatialSpeechProfileStatusChanged(
+            m_settings.spatialSpeechProfilePath, m_spatialSpeechLoaded, error);
+    }
+    m_spatialSpeechFilter.setDirection(settings.enhancedA.azimuthDegrees, settings.enhancedA.elevationDegrees);
+    m_spatialSpeechFilter.setReferences(settings.enhancedA, settings.suppressionB1, settings.suppressionB2,
+                                        settings.dualB1SuppressionCoefficient, settings.dualB2SuppressionCoefficient);
+    m_spatialSpeechFilter.setVoiceBalance(settings.trebleSofteningPercent, settings.vowelRecoveryPercent);
     if (sampleRateChanged || inputModeChanged || enabledChanged || steeringChanged) {
         m_beamformer.configure(m_sampleRate, m_settings.enhancedA, m_settings.suppressionB1, m_settings.suppressionB2);
     }
@@ -327,7 +484,7 @@ void NoiseReductionWorker::configure(
         m_automaticGainControl.reset();
     }
     const bool processingChanged =
-        sampleRateChanged || inputModeChanged || enabledChanged
+        sampleRateChanged || inputModeChanged || enabledChanged || (profilePathChanged && !liveModeSwitch)
         || algorithmChanged
         || modeChanged || bandPassChanged
         || logMmseChanged || automaticGainControlChanged
@@ -340,7 +497,7 @@ void NoiseReductionWorker::configure(
     if (referenceChanged) {
         externalReferenceInputChanged();
     }
-    if (referenceChanged || sampleRateChanged || enabledChanged) {
+    if (referenceChanged || sampleRateChanged || enabledChanged || inputModeChanged || (profilePathChanged && !liveModeSwitch)) {
         updateExternalReferenceCapture();
     }
     if (processingChanged || monitorChanged || rawOutputChanged || monitorEnabledChanged || monitorBufferChanged) {
@@ -420,25 +577,34 @@ void NoiseReductionWorker::setMonitorPaused(bool paused)
 void NoiseReductionWorker::finishMonitorStream()
 {
     m_streamFinished = true;
-    updateExternalReferenceCapture();
     publishElementLevels();
     if (!m_active || m_inputTimeline.empty()) {
+        if (m_active && m_monitorLimiter.pending) {
+            m_monitorFinishing = true;
+            writeMonitorSamples({}, true);
+        }
+        updateExternalReferenceCapture();
         return;
     }
     auto end = m_inputTimeline.back();
     end.sampleOffset += end.sampleCount;
-    m_inputTimeline.clear();
-    // Release the final incomplete FFT hop before draining the sound card.
-    // LogMMSE is a streaming filter with an additional one-window delay.
-    QVector<float> tail = m_reducer.finish();
-    if (m_settings.logMmse.enabled) {
-        tail.resize(tail.size() + m_settings.logMmse.fftSize);
+    QVector<float> tail;
+    if (spatialSpeechActive()) {
+        tail = completeSuppression(m_spatialSpeechFilter.flush());
+    } else {
+        // LogMMSE is a streaming filter with an additional one-window delay.
+        tail = m_reducer.finish();
+        if (m_settings.logMmse.enabled) {
+            tail.resize(tail.size() + m_settings.logMmse.fftSize);
+        }
+        tail = applyPostProcessing(std::move(tail), nullptr);
     }
-    tail = applyPostProcessing(std::move(tail), nullptr);
+    updateExternalReferenceCapture();
+    m_inputTimeline.clear();
     appendHistory(NoiseSignalSource::Denoised, tail);
     m_monitorFinishing = true;
     if (m_settings.monitorSource == NoiseSignalSource::Denoised) {
-        writeMonitorSamples(tail);
+        writeMonitorSamples(tail, true);
     }
     pumpMonitorOutput();
     publishPlot(segmentTimestampMicroseconds(end));
@@ -500,7 +666,7 @@ void NoiseReductionWorker::processRawFrame(
         input.channels[0].clear();
         appendRawChannel(payload, m_settings.rawMonitorChannel, input.channels[0]);
     }
-    if (m_settings.externalReferenceEnabled) {
+    if (!m_filePlayback && m_settings.externalReferenceEnabled && !spatialSpeechActive()) {
         for (auto &sample : input.channels[3]) {
             sample = 0.0f;
             if (!m_referenceSamples.empty()) {
@@ -518,21 +684,21 @@ void NoiseReductionWorker::processRawFrame(
     appendHistory(NoiseSignalSource::EnhancedA, input.channels.at(1));
     appendHistory(NoiseSignalSource::SuppressionB1, input.channels.at(2));
     appendHistory(NoiseSignalSource::SuppressionB2, input.channels.at(3));
-    QVector<float> denoised =
-        m_reducer.process(input.channels.at(1),
-                          input.channels.at(2),
-                          input.channels.at(3));
-    const std::deque<SampleTimestampSegment> capturedTimeline =
-        takeInputTimeline(denoised.size());
-    std::array<QVector<float>, 4> capturedStages;
-    if (m_recordingStageSet.contains(
-            NoiseReductionDataFlowStage::Suppression)) {
-        capturedStages.at(static_cast<size_t>(recordingStageIndex(
-            NoiseReductionDataFlowStage::Suppression))) = denoised;
+    QVector<float> denoised = completeSuppression(spatialSpeechActive()
+        ? m_spatialSpeechFilter.process(payload)
+        : m_reducer.process(input.channels.at(1), input.channels.at(2), input.channels.at(3)));
+    if (spatialSpeechActive() && SpatialSpeechProfile::isLiveKey(m_settings.spatialSpeechProfilePath)
+        && (m_b3StatusTime < 0 || timestamp < m_b3StatusTime || timestamp - m_b3StatusTime >= 200000)) {
+        m_b3StatusTime = timestamp;
+        if (m_settings.externalReferenceEnabled) {
+            emit b3MeasurementChanged(m_spatialSpeechFilter.referenceReceiving(),
+                                      m_spatialSpeechFilter.referenceLevelDbfs(), m_spatialSpeechFilter.referenceAttenuationDb());
+        }
+        if (SpatialSpeechProfile::isMarkerKey(m_settings.spatialSpeechProfilePath)) {
+            const auto parts = m_spatialSpeechFilter.directionCoverage();
+            emit directionCoverageChanged(parts[0], parts[1], parts[2]);
+        }
     }
-    denoised = applyPostProcessing(
-        std::move(denoised), &capturedStages);
-    publishRecordingFrame(capturedStages, capturedTimeline);
     appendHistory(NoiseSignalSource::Denoised, denoised);
     writeMonitorSamples(sourceSamples(m_settings.monitorSource, input, denoised));
 
@@ -654,12 +820,13 @@ NoiseReductionPlotSeries NoiseReductionWorker::plotSeries(
     return series;
 }
 
-void NoiseReductionWorker::writeMonitorSamples(const QVector<float> &samples)
+void NoiseReductionWorker::writeMonitorSamples(const QVector<float> &samples, bool finish)
 {
-    if (!m_settings.monitorEnabled || samples.isEmpty()) {
+    if (!m_settings.monitorEnabled || (samples.isEmpty() && !finish)) {
         return;
     }
-    const QByteArray pcm = pcm16WithGain(samples, m_settings.monitorGainDb);
+    const QByteArray pcm = pcm16ForMonitor(samples, finish);
+    if (pcm.isEmpty()) return;
     const qsizetype dropped = m_monitorBuffer.append(pcm);
     if (dropped > 0 && !m_monitorOverflowWarningActive) {
         emit warningRaised(
@@ -677,8 +844,15 @@ void NoiseReductionWorker::pumpMonitorOutput()
         m_monitorDrainTimer->stop();
         return;
     }
-    if (m_audioOutput == nullptr && (m_monitorFinishing || m_monitorBuffer.readyToStart())) {
-        ensureAudioOutput();
+    if (m_audioOutput == nullptr) {
+        // Start interactive listening after four speech hops at 48 kHz.
+        // Preserve the full FIFO capacity for bursts, respect a non-default
+        // user buffer, and never discard queued audio on a marker edit.
+        const bool interactive = m_settings.monitorSource == NoiseSignalSource::Denoised
+            && spatialSpeechActive() && SpatialSpeechProfile::isMarkerKey(m_settings.spatialSpeechProfilePath)
+            && m_settings.monitorBufferMilliseconds == 250;
+        const qsizetype prefill = interactive ? m_sampleRate * 80 / 1000 : 0;
+        if (m_monitorFinishing || m_monitorBuffer.readyToStart(prefill)) ensureAudioOutput();
     }
     if (m_audioOutput == nullptr || m_audioSink == nullptr) {
         m_monitorDrainTimer->stop();
@@ -748,6 +922,7 @@ void NoiseReductionWorker::closeAudioOutput()
     }
     m_audioSink.reset();
     m_audioOutputAttempted = false;
+    m_monitorLimiter = {};
     m_monitorBuffer.clear();
     m_monitorOverflowWarningActive = false;
 }
@@ -769,12 +944,39 @@ void NoiseReductionWorker::resetProcessing()
 void NoiseReductionWorker::resetReducedAudio()
 {
     m_reducer.reset();
+    m_spatialSpeechFilter.reset();
     m_bandPassFilter.reset();
     m_logMmseProcessor.reset();
     m_automaticGainControl.reset();
     m_history[sourceIndex(NoiseSignalSource::Denoised)].clear();
     m_inputTimeline.clear();
     clearRecordingBuffers();
+}
+
+bool NoiseReductionWorker::spatialSpeechActive() const
+{
+    return m_spatialSpeechLoaded;
+}
+
+QVector<float> NoiseReductionWorker::completeSuppression(QVector<float> samples)
+{
+    const auto capturedTimeline = takeInputTimeline(samples.size());
+    std::array<QVector<float>, 4> capturedStages;
+    if (spatialSpeechActive()) {
+        // The profile already contains the tone correction. Expose the same
+        // stream at the bypassed stages, just as for disabled postprocessors.
+        for (NoiseReductionDataFlowStage stage : m_recordingStages) {
+            capturedStages.at(static_cast<size_t>(recordingStageIndex(stage))) = samples;
+        }
+    } else {
+        if (m_recordingStageSet.contains(NoiseReductionDataFlowStage::Suppression)) {
+            capturedStages.at(static_cast<size_t>(recordingStageIndex(
+                NoiseReductionDataFlowStage::Suppression))) = samples;
+        }
+        samples = applyPostProcessing(std::move(samples), &capturedStages);
+    }
+    publishRecordingFrame(capturedStages, capturedTimeline);
+    return samples;
 }
 
 QVector<float> NoiseReductionWorker::applyPostProcessing(

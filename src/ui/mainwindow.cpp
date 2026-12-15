@@ -4,6 +4,7 @@
 #include "ui/developeraccess.h"
 #include "ui/displayformat.h"
 #include "ui/noisereductionpage.h"
+#include "media/audioframedecoder.h"
 
 #include <QAction>
 #include <QApplication>
@@ -400,6 +401,10 @@ void MainWindow::buildSourcePanel()
     auto *format = new QLabel(QStringLiteral("48 通道原始音频  ·  48 kHz  ·  视频"), m_liveActions);
     format->setWordWrap(true);
     recordLayout->addWidget(format);
+    m_recordReference = new QCheckBox(tr("同时录制参考麦克风 B3"), m_liveActions);
+    m_recordReference->setObjectName(QStringLiteral("recordReferenceTrack"));
+    m_recordReference->setToolTip(tr("在降噪处理页启用 B3 并选择参考麦克风。录制完成后可在回放中单独开关。"));
+    recordLayout->addWidget(m_recordReference);
     m_record = new QPushButton(QStringLiteral("开始录制…"), m_liveActions);
     m_record->setObjectName(QStringLiteral("recordButton"));
     recordLayout->addWidget(m_record);
@@ -419,6 +424,9 @@ void MainWindow::buildSourcePanel()
     fileLayout->addWidget(m_open);
     m_offlineFile = fileLabel(m_offlineActions);
     fileLayout->addWidget(m_offlineFile);
+    m_playReference = fileLabel(m_offlineActions);
+    m_playReference->setObjectName(QStringLiteral("fileReferenceInfo"));
+    fileLayout->addWidget(m_playReference);
     m_playError = fileLabel(m_offlineActions);
     m_playError->setObjectName(QStringLiteral("playbackFeedback"));
     fileLayout->addWidget(m_playError);
@@ -459,7 +467,8 @@ void MainWindow::editSliderDefaults()
     gain->setSingleStep(0.5);
     gain->setSuffix(tr(" dB"));
     gain->setValue(saved.monitorGainDb);
-    layout->addRow(tr("监听增益"), gain);
+    gain->setToolTip(tr("仅用于阵元和波束监听。降噪输出的增益单独保存，复位为 0 dB。"));
+    layout->addRow(tr("阵元与波束监听增益"), gain);
     auto *referenceGain = new QDoubleSpinBox(dialog);
     referenceGain->setObjectName(QStringLiteral("defaultExternalReferenceGain"));
     referenceGain->setDecimals(2);
@@ -634,12 +643,41 @@ void MainWindow::connectSignals()
             [this](LogLevel, const QString &, const QString &, const QString &line) {
                 m_logView->appendPlainText(line);
             });
+    connect(m_workspace, &NoiseReductionPage::referenceBlockReady, this,
+            [this](quint64 token, const QByteArray &block) {
+        if (!m_recorder.isRecording() || token != m_referenceToken || !m_recordReference->isChecked()) return;
+        // Capture and array callbacks arrive in different bursts. Bound skew and
+        // explicitly mark gaps rather than recycling old microphone samples.
+        constexpr int limit = AudioFrameDecoder::DefaultSampleRate / 10 * 2;
+        if (block.isEmpty() || m_referenceQueue.size() + block.size() > limit) {
+            m_referenceQueue.clear();
+            m_referencePrimed = false;
+        }
+        m_referenceQueue.append(block.right(limit));
+    });
     const auto liveFrame = [this](const HostFrame &frame) {
         if (offline() || m_client.state() != DeviceState::Connected) {
             return;
         }
         if (m_recorder.isRecording()) {
-            m_recorder.append(frame);
+            if (frame.type == FrameType::Audio && m_recordReference->isChecked()) {
+                HostFrame recorded = frame;
+                constexpr int bytes = AudioFrameDecoder::SamplesPerFrame * 2;
+                ++m_recordedArrayFrames;
+                // Prime for 25 ms. A gap has no track payload, not a synthetic zero sample.
+                if (m_referenceQueue.size() >= 6 * bytes) m_referencePrimed = true;
+                if (m_referencePrimed && m_referenceQueue.size() >= bytes && m_workspace->canRecordReference()) {
+                    recorded.recordedReference = m_referenceQueue.left(bytes);
+                    m_referenceQueue.remove(0, bytes);
+                    ++m_recordedReferenceFrames;
+                } else if (m_referencePrimed) {
+                    m_referencePrimed = false;
+                    m_referenceQueue.clear();
+                }
+                m_recorder.append(recorded);
+            } else {
+                m_recorder.append(frame);
+            }
         }
         processFrame(frame);
     };
@@ -658,6 +696,10 @@ void MainWindow::connectSignals()
                 m_source->setCurrentIndex(1);
             }
             setFileMessage(m_offlineFile, QFileInfo(path).fileName(), path);
+            setFileMessage(m_playReference, m_player.isSimulatedReference()
+                ? tr("模拟 B3 · 来自阵列，非参考麦实录")
+                : m_player.hasRecordedReference() ? tr("含参考麦克风 B3 实录")
+                                                : tr("无 B3 轨道 · 仅回放阵列和视频"));
             setFileMessage(m_playError, {});
             m_player.play();
             resetProcessing();
@@ -684,6 +726,7 @@ void MainWindow::connectSignals()
     connect(&m_recorder, &AvSessionRecorder::failed, this, [this](const QString &error) {
         setFileMessage(m_recordMessage, error);
         m_logger.error(QStringLiteral("record"), error);
+        stopReferenceRecording();
         updateTransport();
         QMessageBox::warning(this, QStringLiteral("录制失败"), error);
     });
@@ -811,6 +854,8 @@ void MainWindow::resetProcessing()
     m_nextVideo.reset();
     m_workspace->setActive(false);
     const bool hasFile = offline() && !m_playPath.isEmpty();
+    m_workspace->setSessionPlayback(offline(), hasFile && m_player.hasRecordedReference(),
+                                    hasFile && m_player.isSimulatedReference());
     if (hasFile) {
         // A stopped or paused file can show a seek preview without opening the microphone.
         m_workspace->setMonitorPaused(!m_player.isPlaying());
@@ -836,6 +881,7 @@ void MainWindow::updateTransport()
     const bool saving = m_recorder.isSaving();
     const bool opening = m_player.isOpening();
     m_source->setEnabled(!recording && !saving);
+    m_recordReference->setEnabled(!recording && !saving);
     m_record->setEnabled(!offline() && m_client.state() == DeviceState::Connected && !opening && !saving);
     m_record->setText(saving ? QStringLiteral("正在保存…") : recording ? QStringLiteral("停止并保存") : QStringLiteral("开始录制…"));
     m_record->setToolTip(m_client.state() == DeviceState::Connected ? QString() : QStringLiteral("请先连接设备"));
@@ -900,9 +946,17 @@ void MainWindow::toggleRecording()
         }
         const QString path = dialog->selectedFiles().value(0);
         QString error;
+        if (m_recordReference->isChecked() && !m_workspace->canRecordReference()) {
+            setFileMessage(m_recordMessage, tr("请在降噪处理页启用 B3 并选择已连接的麦克风，或取消同时录制 B3。"));
+            return;
+        }
         if (!m_recorder.start(path, &error)) {
             setFileMessage(m_recordMessage, error);
             return;
+        }
+        m_recordedArrayFrames = m_recordedReferenceFrames = 0;
+        if (m_recordReference->isChecked()) {
+            m_workspace->setReferenceRecording(++m_referenceToken);
         }
         m_recordPath = path;
         m_savedNotice->hide();
@@ -912,11 +966,20 @@ void MainWindow::toggleRecording()
     dialog->open();
 }
 
+void MainWindow::stopReferenceRecording()
+{
+    ++m_referenceToken;
+    m_workspace->setReferenceRecording(0);
+    m_referenceQueue.clear();
+    m_referencePrimed = false;
+}
+
 void MainWindow::finishRecording()
 {
     if (!m_recorder.isRecording()) {
         return;
     }
+    stopReferenceRecording();
     m_recorder.stopAsync();
     updateTransport();
 }
@@ -927,6 +990,7 @@ void MainWindow::flushRecording()
         return;
     }
     QString error;
+    stopReferenceRecording();
     m_recorder.stop(&error);
     recordingSaved(error);
 }
@@ -936,7 +1000,13 @@ void MainWindow::recordingSaved(const QString &error)
     if (error.isEmpty()) {
         m_lastRecording = m_recordPath;
         m_reviewRecording->setToolTip(m_recordPath);
-        setFileMessage(m_recordMessage, QStringLiteral("已保存 %1").arg(QFileInfo(m_recordPath).fileName()), m_recordPath);
+        QString saved = tr("已保存 %1").arg(QFileInfo(m_recordPath).fileName());
+        if (m_recordedArrayFrames > 0) {
+            saved += m_recordedReferenceFrames
+                ? tr("\nB3 有数据的帧占 %1%").arg(100. * m_recordedReferenceFrames / m_recordedArrayFrames, 0, 'f', 1)
+                : tr("\n未收到 B3，仅保存阵列和视频");
+        }
+        setFileMessage(m_recordMessage, saved, m_recordPath);
         if (m_workspace->functionTabs()->currentIndex() != 0) {
             m_savedNotice->setToolTip(m_recordPath);
             m_savedNotice->show();
@@ -1000,7 +1070,8 @@ void MainWindow::seekPlayback()
 void MainWindow::processFrame(const HostFrame &frame)
 {
     if (frame.type == FrameType::Audio) {
-        m_workspace->submitRawAudioFrame(frame.payload, frame.timestampSeconds, frame.timestampMicros);
+        m_workspace->submitRawAudioFrame(frame.payload, frame.timestampSeconds, frame.timestampMicros,
+                                         frame.recordedReference);
     } else if (frame.type == FrameType::Video) {
         if (m_decoding) {
             if (m_nextVideo && !offline()) {
